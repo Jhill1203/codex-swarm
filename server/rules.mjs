@@ -1,9 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { PLUGIN_ROOT } from "./version.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const PLUGIN_ROOT = path.resolve(__dirname, "..");
+export { PLUGIN_ROOT };
 
 export const MAX_RULES_BYTES = 24_000;
 export const MAX_WORKER_RULES_BYTES = 4_000;
@@ -88,6 +87,14 @@ function truncateUtf8Lines(text, maxBytes) {
 }
 
 export function extractWorkerRulesSection(body) {
+  return extractWorkerRulesSectionInfo(body).text;
+}
+
+/**
+ * Like extractWorkerRulesSection but also reports truncation metadata:
+ * `{ text, truncated, originalBytes, bytes }`.
+ */
+export function extractWorkerRulesSectionInfo(body) {
   const lines = normalizeText(body).split("\n");
   const collected = [];
   let active = false;
@@ -104,8 +111,10 @@ export function extractWorkerRulesSection(body) {
     if (active) collected.push(line);
   }
   const section = collected.join("\n").trim();
-  if (!section) return "";
-  return truncateUtf8Lines(section, MAX_WORKER_RULES_BYTES);
+  if (!section) return { text: "", truncated: false, originalBytes: 0, bytes: 0 };
+  const originalBytes = Buffer.byteLength(section, "utf8");
+  const text = truncateUtf8Lines(section, MAX_WORKER_RULES_BYTES);
+  return { text, truncated: originalBytes > MAX_WORKER_RULES_BYTES, originalBytes, bytes: Buffer.byteLength(text, "utf8") };
 }
 
 function stripBoldTitle(text) {
@@ -184,8 +193,8 @@ function writeAtomic(filePath, content) {
         break;
       }
     }
-    fs.writeFileSync(filePath, content, "utf8");
-    try { fs.rmSync(tmp, { force: true }); } catch {}
+    // Never fall back to a non-atomic in-place overwrite: keep the previous rules file intact.
+    throw lastErr || new Error(`Failed to write ${filePath}`);
   } catch (err) {
     try { fs.rmSync(tmp, { force: true }); } catch {}
     throw err;
@@ -207,12 +216,16 @@ export function getCustomRules(opts = {}) {
     try { updatedAt = fs.statSync(filePath).mtime.toISOString(); } catch {}
   }
   const body = stripFrontmatter(raw).body.trim();
+  const worker = extractWorkerRulesSectionInfo(body);
   return {
     path: filePath,
     exists,
     content: raw,
     body,
-    workerRules: extractWorkerRulesSection(body),
+    workerRules: worker.text,
+    workerRulesTruncated: worker.truncated,
+    workerRulesOriginalBytes: worker.originalBytes,
+    maxWorkerRulesBytes: MAX_WORKER_RULES_BYTES,
     items: parseRuleItems(body),
     bytes: Buffer.byteLength(raw, "utf8"),
     maxBytes: MAX_RULES_BYTES,
@@ -255,15 +268,22 @@ function buildBulletLines(rule, title) {
   return [`- ${prefix}${ruleLines[0]}`, ...ruleLines.slice(1).map((line) => `  ${line}`)];
 }
 
-function isDuplicateRule(body, rule, bulletLines) {
+/**
+ * Per-scope duplicate detection: a worker rule only collides with existing worker-section
+ * bullets/prose and a coordinator rule only with coordinator-scope content, so the same text may
+ * legitimately appear once in each section.
+ */
+function isDuplicateRule(body, rule, bulletLines, scope = "coordinator") {
   const keys = new Set();
   const add = (text) => { const key = normalizeRuleKey(text); if (key) keys.add(key); };
-  for (const block of collectBulletBlocks(body)) {
-    add(block.text);
-    add(stripBoldTitle(block.text));
+  for (const item of parseRuleItems(body)) {
+    if (item.section !== scope) continue;
+    add(item.text);
+    add(stripBoldTitle(item.text));
   }
   const lines = normalizeText(body).split("\n");
   let fence = null;
+  let section = "coordinator";
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const fenceLine = FENCE_RE.test(line);
@@ -271,6 +291,8 @@ function isDuplicateRule(body, rule, bulletLines) {
     fence = nextFenceState(line, fence);
     const inCode = wasInFence || fenceLine || fence !== null;
     if (inCode) continue;
+    if (WORKER_HEADING_RE.test(line)) { section = "worker"; continue; }
+    if (COORDINATOR_HEADING_RE.test(line) || SECTION_BOUNDARY_RE.test(line)) { section = "coordinator"; continue; }
     if (/^[-*]\s+/.test(line)) {
       let end = i + 1;
       while (end < lines.length && /^\s+\S/.test(lines[end]) && !FENCE_RE.test(lines[end])) end++;
@@ -278,6 +300,7 @@ function isDuplicateRule(body, rule, bulletLines) {
       continue;
     }
     if (/^\s+\S/.test(line)) continue;
+    if (section !== scope) continue;
     const trimmed = line.trim();
     if (!trimmed || ANY_HEADING_RE.test(trimmed)) continue;
     add(trimmed);
@@ -342,7 +365,7 @@ export function addCustomRule({ rule, title, scope = "coordinator" } = {}, opts 
   const filePath = resolveCustomRulesPath(opts);
   const current = getCustomRules(opts);
   const bulletLines = buildBulletLines(cleanedRule, title);
-  if (isDuplicateRule(current.body, cleanedRule, bulletLines)) {
+  if (isDuplicateRule(current.body, cleanedRule, bulletLines, scope)) {
     return { ...getCustomRules(opts), added: false, duplicate: true };
   }
   const heading = scope === "worker" ? WORKER_SECTION : COORDINATOR_SECTION;

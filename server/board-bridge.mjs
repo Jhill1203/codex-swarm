@@ -4,6 +4,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
+export const BRIDGE_IDLE_TIMEOUT_MS = 30_000;
+
 /**
  * Local Unix-socket (or Windows named-pipe) NDJSON RPC bridge so non-Codex
  * worker harnesses (Claude Code via stdio MCP, Pi & OMP via -e extension)
@@ -11,10 +13,12 @@ import path from "node:path";
  * with per-worker token authentication and ACL enforcement.
  */
 export class BoardBridge {
-  constructor({ onToolCall } = {}) {
+  constructor({ onToolCall, idleTimeoutMs = BRIDGE_IDLE_TIMEOUT_MS } = {}) {
     this.onToolCall = onToolCall || null;
+    this.idleTimeoutMs = Number.isInteger(idleTimeoutMs) && idleTimeoutMs > 0 ? idleTimeoutMs : BRIDGE_IDLE_TIMEOUT_MS;
     this.tokens = new Map(); // token -> { swarmId, workerName }
     this.workerTokens = new Map(); // `${swarmId}:${workerName}` -> token
+    this.sockets = new Set();
     this.server = null;
     this.socketPath = null;
     this._starting = null;
@@ -84,19 +88,47 @@ export class BoardBridge {
   #handleConnection(conn) {
     let buf = "";
     let handled = false;
+    let destroyTimer = null;
+    this.sockets.add(conn);
+    conn.once("close", () => {
+      if (destroyTimer) { clearTimeout(destroyTimer); destroyTimer = null; }
+      this.sockets.delete(conn);
+    });
+    const scheduleDestroy = (delayMs = 1_000) => {
+      if (destroyTimer || conn.destroyed) return;
+      destroyTimer = setTimeout(() => {
+        destroyTimer = null;
+        try { conn.destroy(); } catch {}
+      }, delayMs);
+      destroyTimer.unref?.();
+    };
     const send = (obj) => {
       try {
-        conn.end(JSON.stringify(obj) + "\n");
+        if (!conn.destroyed) conn.end(JSON.stringify(obj) + "\n");
       } catch {}
     };
     conn.setEncoding("utf8");
     conn.on("error", () => {});
+    // Idle timeout: hung or silent clients cannot leak sockets. The timer is re-armed by any
+    // socket activity; while a tool call is in flight the socket is idle by design, so only
+    // destroy idle sockets that have not yet delivered a complete request line.
+    conn.setTimeout(this.idleTimeoutMs, () => {
+      if (!handled) {
+        handled = true;
+        try { conn.end(JSON.stringify({ success: false, text: `Bridge request idle timeout (${this.idleTimeoutMs}ms).` }) + "\n"); } catch {}
+        scheduleDestroy(1_000);
+      } else if (conn.writableEnded) {
+        try { conn.destroy(); } catch {}
+      }
+    });
     conn.on("data", (chunk) => {
       if (handled) return;
       buf += chunk;
       if (buf.length > 4 * 1024 * 1024) {
         handled = true;
+        conn.pause();
         send({ success: false, text: "Bridge payload too large." });
+        scheduleDestroy(500);
         return;
       }
       const nl = buf.indexOf("\n");
@@ -132,6 +164,9 @@ export class BoardBridge {
   }
 
   async close() {
+    if (this._starting) {
+      try { await this._starting; } catch {}
+    }
     this.tokens.clear();
     this.workerTokens.clear();
     const srv = this.server;
@@ -139,10 +174,20 @@ export class BoardBridge {
     this.server = null;
     this.socketPath = null;
     if (srv) {
-      await new Promise((resolve) => {
+      const closed = new Promise((resolve) => {
         try { srv.close(() => resolve()); } catch { resolve(); }
       });
+      // Drain: half-close active sockets, then hard-destroy any that linger so close() always resolves.
+      for (const s of this.sockets) { try { s.end(); } catch {} }
+      const killer = setTimeout(() => {
+        for (const s of this.sockets) { try { s.destroy(); } catch {} }
+      }, 250);
+      killer.unref?.();
+      await closed;
+      clearTimeout(killer);
     }
+    for (const s of this.sockets) { try { s.destroy(); } catch {} }
+    this.sockets.clear();
     if (sock && process.platform !== "win32") {
       try { fs.unlinkSync(sock); } catch {}
     }

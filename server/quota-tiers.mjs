@@ -97,14 +97,10 @@ function writeSettings(dataDir, settings) {
         break;
       }
     }
-    try {
-      fs.writeFileSync(file, payload, "utf8");
-      return;
-    } catch (fallbackErr) {
-      throw lastErr || fallbackErr;
-    }
+    // Never fall back to a non-atomic in-place overwrite: keep the previous settings intact.
+    throw lastErr || new Error(`Failed to write ${file}`);
   } finally {
-    fs.rmSync(tmp, { force: true });
+    try { fs.rmSync(tmp, { force: true }); } catch {}
   }
 }
 
@@ -124,39 +120,53 @@ export function normalizeMaxConcurrent(raw) {
   return raw;
 }
 
+const warnedEnvValues = new Set();
+
+/**
+ * Strictly parses CODEX_SWARM_MAX_CONCURRENT. Returns { value, warning }:
+ * - unset / empty / "auto"-style -> { value: null, warning: null }
+ * - integer 1..64 -> value
+ * - integer > 64 -> clamped to 64 with a warning
+ * - anything else ("abc", "0", "-3", "4.5", "12abc") -> ignored with an explicit warning (never silent)
+ */
+export function parseMaxConcurrentEnv(envRaw = process.env.CODEX_SWARM_MAX_CONCURRENT) {
+  if (envRaw === undefined || envRaw === null) return { value: null, warning: null };
+  const trimmed = String(envRaw).trim().toLowerCase();
+  if (!trimmed || ["auto", "tier", "default"].includes(trimmed)) return { value: null, warning: null };
+  if (!/^\d+$/.test(trimmed)) {
+    return { value: null, warning: `Ignoring invalid CODEX_SWARM_MAX_CONCURRENT="${envRaw}" (expected an integer 1-${MAX_CONCURRENT_LIMIT}).` };
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (parsed < 1) {
+    return { value: null, warning: `Ignoring invalid CODEX_SWARM_MAX_CONCURRENT="${envRaw}" (must be >= 1).` };
+  }
+  if (parsed > MAX_CONCURRENT_LIMIT) {
+    return { value: MAX_CONCURRENT_LIMIT, warning: `CODEX_SWARM_MAX_CONCURRENT="${envRaw}" exceeds ${MAX_CONCURRENT_LIMIT}; clamped to ${MAX_CONCURRENT_LIMIT}.` };
+  }
+  return { value: parsed, warning: null };
+}
+
+function warnOnce(message) {
+  if (!message || warnedEnvValues.has(message)) return;
+  warnedEnvValues.add(message);
+  try { process.stderr.write(`[codex-swarm] ${message}\n`); } catch {}
+}
+
 export function getMaxConcurrentConfig(dataDir = null, quotaTier = null) {
   const tier = quotaTier ?? getQuotaTierConfig(dataDir);
   const savedRaw = dataDir ? readSettings(dataDir).maxConcurrent : undefined;
   const customMaxConcurrent = savedRaw === undefined || savedRaw === null ? null : normalizeMaxConcurrent(savedRaw);
-  const envRaw = process.env.CODEX_SWARM_MAX_CONCURRENT;
-  if (envRaw !== undefined) {
-    const parsed = Number.parseInt(envRaw, 10);
-    if (Number.isInteger(parsed) && parsed >= 1) {
-      return {
-        maxConcurrent: Math.min(parsed, MAX_CONCURRENT_LIMIT),
-        source: "env",
-        tierDefault: tier.maxConcurrent,
-        customMaxConcurrent,
-        limit: MAX_CONCURRENT_LIMIT,
-      };
-    }
+  const env = parseMaxConcurrentEnv(process.env.CODEX_SWARM_MAX_CONCURRENT);
+  const envWarning = env.warning;
+  warnOnce(envWarning);
+  const base = { tierDefault: tier.maxConcurrent, limit: MAX_CONCURRENT_LIMIT, ...(envWarning ? { envWarning } : {}) };
+  if (env.value !== null) {
+    return { maxConcurrent: env.value, source: "env", customMaxConcurrent, ...base };
   }
   if (customMaxConcurrent !== null) {
-    return {
-      maxConcurrent: customMaxConcurrent,
-      source: "settings",
-      tierDefault: tier.maxConcurrent,
-      customMaxConcurrent,
-      limit: MAX_CONCURRENT_LIMIT,
-    };
+    return { maxConcurrent: customMaxConcurrent, source: "settings", customMaxConcurrent, ...base };
   }
-  return {
-    maxConcurrent: tier.maxConcurrent,
-    source: "tier",
-    tierDefault: tier.maxConcurrent,
-    customMaxConcurrent: null,
-    limit: MAX_CONCURRENT_LIMIT,
-  };
+  return { maxConcurrent: tier.maxConcurrent, source: "tier", customMaxConcurrent: null, ...base };
 }
 
 export function getMaxConcurrent(dataDir = null, quotaTier = null) {
