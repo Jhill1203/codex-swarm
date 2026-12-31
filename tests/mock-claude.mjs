@@ -20,12 +20,20 @@ const resumeId = argVal("--resume");
 const isFork = argv.includes("--fork-session");
 const model = argVal("--model") || "claude-sonnet-4-6";
 const effort = argVal("--effort") || "medium";
+const promptFile = argVal("--append-system-prompt-file");
+const promptFileContent = promptFile && fs.existsSync(promptFile) ? fs.readFileSync(promptFile, "utf8") : null;
 const sessionId = (!resumeId || isFork) ? `claude-sess-${crypto.randomBytes(4).toString("hex")}` : resumeId;
 
-const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+const emit = (obj, noNewline = false) => process.stdout.write(JSON.stringify(obj) + (noNewline ? "" : "\n"));
 
 if (process.env.MOCK_CLAUDE_LOG) {
-  fs.appendFileSync(process.env.MOCK_CLAUDE_LOG, JSON.stringify({ argv, cwd: process.cwd(), sessionId, resumeId, isFork, model, effort }) + "\n");
+  fs.appendFileSync(process.env.MOCK_CLAUDE_LOG, JSON.stringify({
+    argv, cwd: process.cwd(), sessionId, resumeId, isFork, model, effort,
+    promptFile, promptFileLength: promptFileContent ? promptFileContent.length : 0,
+    hasForeignHfToken: Boolean(process.env.HF_TOKEN),
+    hasForeignHfHubToken: Boolean(process.env.HUGGINGFACE_HUB_TOKEN),
+    hasForeignOpenAiKey: Boolean(process.env.OPENAI_API_KEY),
+  }) + "\n");
 }
 
 async function callMcpTool(tool, args) {
@@ -36,6 +44,7 @@ async function callMcpTool(tool, args) {
   return new Promise((resolve, reject) => {
     const child = spawn(srv.command, srv.args || [], {
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
       env: { ...process.env, ...(srv.env || {}) },
     });
     let out = "";
@@ -100,19 +109,23 @@ rl.on("line", async (line) => {
   }
 
   // Directive: [[POST:message]]
-  for (const m of text.matchAll(/\[\[POST:([^\]]+)\]\]/g)) {
+  for (const m of text.matchAll(/\[\[POST:([\s\S]*?)\]\]/g)) {
     const tid = `tu-${crypto.randomBytes(3).toString("hex")}`;
     emit({ type: "assistant", message: { model, content: [{ type: "tool_use", id: tid, name: "mcp__swarm__post_message", input: { text: m[1] } }] } });
     const res = await callMcpTool("post_message", { text: m[1] });
     emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: tid, is_error: res.isError, content: res.text }] } });
   }
 
-  const replyMatch = text.match(/\[\[REPLY:([^\]]+)\]\]/);
+  const replyMatch = text.match(/\[\[REPLY:([\s\S]*?)\]\]/);
   const baseReply = replyMatch ? replyMatch[1] : `CLAUDE_DONE(${model}/${effort})`;
   const finalText = steered.length ? `${baseReply} [steered:${steered.join("|")}]` : baseReply;
 
+  const liveModelMatch = text.match(/\[\[LIVE_MODEL:([^\]]+)\]\]/);
+  const effectiveModel = liveModelMatch ? liveModelMatch[1].trim() : model;
+  const noTrailingNewline = text.includes("[[NO_TRAILING_NEWLINE]]");
+
   emit({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: finalText } } });
-  emit({ type: "assistant", message: { model, content: [{ type: "text", text: finalText }] } });
+  emit({ type: "assistant", message: { model: effectiveModel, content: [{ type: "text", text: finalText }] } });
   emit({
     type: "result",
     subtype: "success",
@@ -120,6 +133,7 @@ rl.on("line", async (line) => {
     session_id: sessionId,
     result: finalText,
     usage: { input_tokens: 120, cache_read_input_tokens: 40, cache_creation_input_tokens: 10, output_tokens: 35 },
-  });
+  }, noTrailingNewline);
   busy = false;
+  if (noTrailingNewline) process.exit(0);
 });

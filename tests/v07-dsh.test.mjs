@@ -19,6 +19,11 @@ function mkTmp(prefix) {
 }
 
 function makeExecutableWrapper(dir, name, scriptPath) {
+  if (process.platform === "win32") {
+    const wrapper = path.join(dir, name.endsWith(".cmd") ? name : `${name}.cmd`);
+    fs.writeFileSync(wrapper, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, "utf8");
+    return wrapper;
+  }
   const wrapper = path.join(dir, name);
   fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { mode: 0o755 });
   return wrapper;

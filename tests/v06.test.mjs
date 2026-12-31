@@ -21,9 +21,26 @@ const MOCK_APP_SERVER = path.resolve(import.meta.dirname, "mock-app-server.mjs")
 const MCP_SERVER = path.resolve(import.meta.dirname, "..", "server", "mcp-server.mjs");
 const DASHBOARD_HTML = path.resolve(import.meta.dirname, "..", "ui", "dist", "dashboard.html");
 
+const cleanupsByTest = new WeakMap();
+function onCleanup(t, fn) {
+  let stack = cleanupsByTest.get(t);
+  if (!stack) {
+    stack = [];
+    cleanupsByTest.set(t, stack);
+    t.after(async () => {
+      let firstErr = null;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        try { await stack[i](); } catch (err) { if (!firstErr) firstErr = err; }
+      }
+      if (firstErr) throw firstErr;
+    });
+  }
+  stack.push(fn);
+}
+
 function makeTempDir(t, prefix = "codex-swarm-v06-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  onCleanup(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   return dir;
 }
 
@@ -40,10 +57,21 @@ function initGitRepo(dir) {
   run(["commit", "-m", "init"]);
 }
 
+function makeExecutableWrapper(dir, name, scriptPath) {
+  if (process.platform === "win32") {
+    const wrapper = path.join(dir, name.endsWith(".cmd") ? name : `${name}.cmd`);
+    fs.writeFileSync(wrapper, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, "utf8");
+    return wrapper;
+  }
+  const wrapper = path.join(dir, name);
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { mode: 0o755 });
+  return wrapper;
+}
+
 function makeMockPureCodex(dir, body) {
-  const bin = path.join(dir, "mock-pure-codex.mjs");
+  const script = path.join(dir, "mock-pure-codex.mjs");
   fs.writeFileSync(
-    bin,
+    script,
     `#!/usr/bin/env node
 import fs from "node:fs";
 const prompt = fs.readFileSync(0, "utf8");
@@ -55,13 +83,15 @@ ${body}
 `,
     { mode: 0o755 }
   );
-  return bin;
+  return makeExecutableWrapper(dir, "mock-pure-codex", script);
 }
 
 function createRuntime(t, dataDir, opts = {}) {
-  const appServer = new AppServerClient({ codexBin: opts.codexBin || MOCK_APP_SERVER });
+  const binDir = opts.codexBin ? null : makeTempDir(t, "codex-swarm-v06-bin-");
+  const codexBin = opts.codexBin || makeExecutableWrapper(binDir, "mock-codex", MOCK_APP_SERVER);
+  const appServer = new AppServerClient({ codexBin });
   const rt = new SwarmRuntime(dataDir, { appServer, ...opts });
-  t.after(async () => { await rt.close(); });
+  onCleanup(t, async () => { await rt.close(); });
   return rt;
 }
 

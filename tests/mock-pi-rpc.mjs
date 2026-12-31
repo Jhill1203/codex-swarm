@@ -114,11 +114,14 @@ rl.on("line", async (line) => {
   if (cmd.type === "prompt") {
     activeSteers = [];
     activeAborted = false;
+    const text = String(cmd.message || "");
+    if (text.includes("[[HANDLED_PROMPT]]")) {
+      emit({ id: cmd.id, type: "response", command: "prompt", success: true, agentInvoked: false, disposition: "handled" });
+      return;
+    }
     emit({ id: cmd.id, type: "response", command: "prompt", success: true });
     emit({ type: "agent_start" });
     emit({ type: "turn_start" });
-
-    const text = String(cmd.message || "");
 
     for (const m of text.matchAll(/\[\[WRITE:([^=\]]+)=([^\]]*)\]\]/g)) {
       const target = path.resolve(process.cwd(), m[1].trim());
@@ -146,7 +149,7 @@ rl.on("line", async (line) => {
       return;
     }
 
-    for (const m of text.matchAll(/\[\[POST:([^\]]+)\]\]/g)) {
+    for (const m of text.matchAll(/\[\[POST:([\s\S]*?)\]\]/g)) {
       const tool = registeredTools.get("post_message");
       emit({ type: "tool_execution_start", toolCallId: "tc-p", toolName: "post_message", args: { text: m[1] } });
       const res = tool
@@ -155,7 +158,7 @@ rl.on("line", async (line) => {
       emit({ type: "tool_execution_end", toolCallId: "tc-p", toolName: "post_message", isError: Boolean(res.isError), result: res });
     }
 
-    const replyMatch = text.match(/\[\[REPLY:([^\]]+)\]\]/);
+    const replyMatch = text.match(/\[\[REPLY:([\s\S]*?)\]\]/);
     const baseReply = replyMatch ? replyMatch[1] : `${isOmp ? "OMP" : "PI"}_DONE(${modelArg}/${thinkingArg})`;
     const finalText = activeSteers.length ? `${baseReply} [steered:${activeSteers.join("|")}]` : baseReply;
 
@@ -165,7 +168,22 @@ rl.on("line", async (line) => {
     emit({ type: "message_end", message: msg });
     emit({ type: "turn_end", message: msg });
     emit({ type: "agent_end", messages: [msg] });
-    if (isOmp) emit({ type: "prompt_result", id: cmd.id, status: "completed" });
-    else emit({ type: "agent_settled", aborted: false });
+    if (text.includes("[[LEGACY_NO_SETTLE]]")) {
+      return;
+    }
+    const deferMatch = text.match(/\[\[DEFER_SETTLE:(\d+)\]\]/);
+    if (deferMatch) {
+      emit({ type: "prompt_result", id: cmd.id, status: "completed", sessionSettled: false });
+      await new Promise((r) => setTimeout(r, Number(deferMatch[1])));
+      emit({ type: "session_settled", id: cmd.id, aborted: false });
+      return;
+    }
+    if (isOmp) {
+      emit({ type: "prompt_result", id: cmd.id, status: "completed" });
+      if (text.includes("[[DUP_SETTLE]]")) emit({ type: "session_settled", id: cmd.id, aborted: false });
+    } else {
+      emit({ type: "agent_settled", aborted: false });
+      if (text.includes("[[DUP_SETTLE]]")) emit({ type: "agent_settled", aborted: false });
+    }
   }
 });

@@ -49,6 +49,7 @@ async function callMcpTool(tool, args) {
   return new Promise((resolve, reject) => {
     const child = spawn(mcpSwarm.command, mcpSwarm.args || [], {
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
       env: { ...process.env, ...(mcpSwarm.env || {}) },
     });
     const rl = readline.createInterface({ input: child.stdout });

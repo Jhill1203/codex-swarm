@@ -22,6 +22,7 @@ import {
   stripFrontmatter,
 } from "../server/rules.mjs";
 import { SwarmRuntime } from "../server/runtime.mjs";
+import { PLUGIN_VERSION } from "../server/version.mjs";
 
 const MCP_SERVER = path.resolve(import.meta.dirname, "..", "server", "mcp-server.mjs");
 
@@ -453,7 +454,7 @@ test("5. codex_rules, app_get_rules, app_save_rules, and CLI dispatcher via exec
   assert.match(cliAliasAdd.stdout, /Added rule/);
   const cliHelp = spawnSync(process.execPath, [MCP_SERVER, "--cli", "--help"], { encoding: "utf8" });
   assert.equal(cliHelp.status, 0, cliHelp.stderr);
-  assert.match(cliHelp.stdout, /^codex-swarm v0\.7\.1 CLI/);
+  assert.match(cliHelp.stdout, new RegExp(`^codex-swarm v${PLUGIN_VERSION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} CLI`));
 });
 
 test("6. SwarmRuntime injects custom worker rules into non-pure workers only, never pure workers", async () => {

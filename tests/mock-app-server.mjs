@@ -9,10 +9,23 @@ if (process.env.MOCK_REJECT_DISABLE_APPS === "1" && process.argv.includes("--dis
 }
 
 const STATE_FILE = process.env.MOCK_STATE_FILE || null;
+const RPC_LOG_FILE = process.env.MOCK_RPC_LOG || null;
 const DEFAULT_MODEL = process.env.MOCK_DEFAULT_MODEL || "gpt-6.3-astra";
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"].map((reasoningEffort) => ({ reasoningEffort, description: reasoningEffort }));
 const threads = new Map(), failOnceSeen = new Set(), activeTurns = new Map(), pendingReqs = new Map();
 let experimentalApi = false, nextServerId = 0;
+
+const logRpc = (method, params) => {
+  if (!RPC_LOG_FILE) return;
+  try {
+    fs.appendFileSync(RPC_LOG_FILE, JSON.stringify({
+      method,
+      params,
+      hfTokenPresent: Boolean(process.env.HF_TOKEN),
+      localKeyPresent: Boolean(process.env.LOCAL_LLM_API_KEY),
+    }) + "\n", "utf8");
+  } catch {}
+};
 
 if (STATE_FILE && fs.existsSync(STATE_FILE)) {
   const data = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
@@ -75,6 +88,18 @@ async function runTurn(thread, turnId, promptText) {
       () => notify("item/commandExecution/outputDelta", { threadId: thread.id, turnId, itemId: base.id, delta: `ran ${cmd}\n` }));
   }
 
+  const hungCmd = /\[\[HUNG_CMD:([^\]]+)\]\]/.exec(promptText)?.[1];
+  if (hungCmd && !ctx.interrupted) {
+    const base = { type: "commandExecution", id: `hung-${randomUUID().slice(0, 6)}`, command: hungCmd, cwd: thread.cwd, commandActions: [], status: "inProgress" };
+    notify("item/started", { threadId: thread.id, turnId, startedAtMs: Date.now(), item: base });
+  }
+
+  if (promptText.includes("[[CRASH_SERVER]]")) {
+    setTimeout(() => process.exit(1), 50);
+    await new Promise((r) => { const t = setTimeout(r, 2000); ctx.cancelSleep = () => { clearTimeout(t); r(); }; });
+    return;
+  }
+
   let toolCount = 0;
   for (const m of promptText.matchAll(/\[\[TOOL:([^:\]]+):([\s\S]*?)\]\]/g)) {
     if (ctx.interrupted || !thread.dynamicTools.some((t) => t.name === m[1])) continue;
@@ -115,8 +140,13 @@ async function runTurn(thread, turnId, promptText) {
 
   const msgItem = { type: "agentMessage", id: `msg-${randomUUID().slice(0, 8)}`, text: replyText, phase: "final_answer" };
   emitPair(thread.id, turnId, { ...msgItem, text: "" }, msgItem, () => notify("item/agentMessage/delta", { threadId: thread.id, turnId, itemId: msgItem.id, delta: replyText }));
-  const tok = { totalTokens: 120, inputTokens: 100, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 20, reasoningOutputTokens: 0 };
-  notify("thread/tokenUsage/updated", { threadId: thread.id, turnId, tokenUsage: { total: tok, last: tok, modelContextWindow: 258400 } });
+  const lastTok = { totalTokens: 120, inputTokens: 100, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 20, reasoningOutputTokens: 0 };
+  thread.usage = thread.usage || { totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 };
+  thread.usage.inputTokens += lastTok.inputTokens;
+  thread.usage.outputTokens += lastTok.outputTokens;
+  thread.usage.totalTokens += lastTok.totalTokens;
+  saveState();
+  notify("thread/tokenUsage/updated", { threadId: thread.id, turnId, tokenUsage: { total: { ...thread.usage }, last: lastTok, modelContextWindow: 258400 } });
   finish("completed", { type: "idle" }, { items: [msgItem], itemsView: "summary" });
 }
 
@@ -129,28 +159,38 @@ const getThread = (id, tid) => threads.get(tid) || (fail(id, -32600, `thread not
 const steerExisting = (threadId, existing, input) => { const text = joinInput(input); existing.steered.push(text); emitUser(threadId, existing.id, text); };
 
 const HANDLERS = {
-  initialize: (id, p) => { experimentalApi = Boolean(p?.capabilities?.experimentalApi); ok(id, { userAgent: "mock-codex-app-server/0.177.4", platformFamily: "unix", platformOs: "macos" }); },
-  "model/list": (id) => ok(id, { data: [makeModel("gpt-6.2-sol", true), makeModel("gpt-6.3-astra", false)], nextCursor: null }),
+  initialize: (id, p) => { logRpc("initialize", p); experimentalApi = Boolean(p?.capabilities?.experimentalApi); ok(id, { userAgent: "mock-codex-app-server/0.177.4", platformFamily: "unix", platformOs: "macos" }); },
+  "model/list": (id, p) => {
+    logRpc("model/list", p);
+    if (process.env.MOCK_PAGINATED_MODELS === "1") {
+      if (!p?.cursor) return ok(id, { data: [makeModel("gpt-6.2-sol", true), makeModel("gpt-6.3-astra", false)], nextCursor: "page-2" });
+      if (p.cursor === "page-2") return ok(id, { data: [makeModel("gpt-6.4-paginated", false)], nextCursor: null });
+    }
+    ok(id, { data: [makeModel("gpt-6.2-sol", true), makeModel("gpt-6.3-astra", false)], nextCursor: null });
+  },
   "account/rateLimits/read": (id) => process.env.MOCK_FAIL_RATE_LIMITS === "1" ? fail(id, -32000, "rateLimits proxy error") : ok(id, { ordinaryUsageAllowed: true, rateLimits: { primary: { usedPercent: 12 }, secondary: { usedPercent: 5 } } }),
   "thread/start": (id, p) => {
+    logRpc("thread/start", p);
     if (p.dynamicTools && !experimentalApi) return fail(id, -32600, "dynamicTools requires experimentalApi");
-    const t = createThread({ cwd: p.cwd || process.cwd(), sandbox: p.sandbox || "read-only", model: p.model || DEFAULT_MODEL, dynamicTools: p.dynamicTools || [] });
-    ok(id, threadReply(t, { modelProvider: "mock", approvalPolicy: p.approvalPolicy || "never", approvalsReviewer: "user", cwd: t.cwd, reasoningEffort: "low" }));
+    const t = createThread({ cwd: p.cwd || process.cwd(), sandbox: p.sandbox || "read-only", model: p.model || DEFAULT_MODEL, modelProvider: p.modelProvider || "mock", config: p.config || null, dynamicTools: p.dynamicTools || [] });
+    ok(id, threadReply(t, { modelProvider: t.modelProvider, approvalPolicy: p.approvalPolicy || "never", approvalsReviewer: "user", cwd: t.cwd, reasoningEffort: "low" }));
   },
   "thread/fork": (id, p) => {
+    logRpc("thread/fork", p);
     const parent = getThread(id, p.threadId);
     if (!parent) return;
-    const child = createThread({ cwd: p.cwd || parent.cwd, sandbox: p.sandbox || parent.sandbox, model: p.model || parent.model, dynamicTools: [...parent.dynamicTools], history: [...parent.history], forkParent: parent.id });
+    const child = createThread({ cwd: p.cwd || parent.cwd, sandbox: p.sandbox || parent.sandbox, model: p.model || parent.model, modelProvider: p.modelProvider || parent.modelProvider || "mock", config: p.config || parent.config || null, dynamicTools: [...parent.dynamicTools], history: [...parent.history], forkParent: parent.id });
     parent.children.add(child.id);
     saveState();
-    ok(id, threadReply(child));
+    ok(id, threadReply(child, { modelProvider: child.modelProvider }));
   },
   "thread/resume": (id, p) => {
+    logRpc("thread/resume", p);
     const t = getThread(id, p.threadId);
     if (!t) return;
-    Object.assign(t, { ...(p.model && { model: p.model }), ...(p.cwd && { cwd: p.cwd }), ...(p.sandbox && { sandbox: p.sandbox }) });
+    Object.assign(t, { ...(p.model && { model: p.model }), ...(p.modelProvider && { modelProvider: p.modelProvider }), ...(p.config && { config: p.config }), ...(p.cwd && { cwd: p.cwd }), ...(p.sandbox && { sandbox: p.sandbox }) });
     saveState();
-    ok(id, threadReply(t));
+    ok(id, threadReply(t, { modelProvider: t.modelProvider || "mock" }));
   },
   "thread/delete": (id, p) => {
     const t = getThread(id, p.threadId);
