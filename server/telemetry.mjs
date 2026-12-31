@@ -3,16 +3,35 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { fileURLToPath } from "node:url";
+import { redactSecrets } from "./providers.mjs";
+import { PLUGIN_ROOT, PLUGIN_VERSION } from "./version.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PLUGIN_ROOT = path.resolve(__dirname, "..");
-
-export const TELEMETRY_SCHEMA_VERSION = 2;
+export const TELEMETRY_SCHEMA_VERSION = 3;
 export const DEFAULT_COMPRESS_MIN_BYTES = 256 * 1024;
 const STARTUP_RITUAL_RE = /\bRTK\.md\b|mem-search|claude-mem/i;
 const INTERACTIVE_CMD_RE = /\bpython3?\b[^\n]*\s-i\b|for\s+\w+\s+in\s+sys\.stdin\b|\bstty\s+-echo\b/i;
 const BENIGN_WARNING_RE = /under-development features enabled:/i;
+const SECRET_TOKEN_RE = /hf_[A-Za-z0-9]{20,}/g;
+const ERROR_MESSAGE_MAX_CHARS = 240;
+const OPS_FILE_RE = /^ops-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+
+export function sanitizeErrorMessage(message, maxChars = ERROR_MESSAGE_MAX_CHARS) {
+  if (message === null || message === undefined) return null;
+  const raw = message instanceof Error ? message.message : String(message);
+  const redacted = redactSecrets(raw).replace(SECRET_TOKEN_RE, "[REDACTED]");
+  if (!redacted) return null;
+  return redacted.length > maxChars ? redacted.slice(0, maxChars) : redacted;
+}
+
+function normalizeUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  return {
+    input_tokens: Number(usage.input_tokens ?? usage.inputTokens ?? 0) || 0,
+    cached_input_tokens: Number(usage.cached_input_tokens ?? usage.cachedInputTokens ?? 0) || 0,
+    output_tokens: Number(usage.output_tokens ?? usage.outputTokens ?? 0) || 0,
+    reasoning_output_tokens: Number(usage.reasoning_output_tokens ?? usage.reasoningOutputTokens ?? 0) || 0,
+  };
+}
 
 let cachedBuildInfo = null;
 
@@ -20,18 +39,14 @@ export function getBuildInfo() {
   if (cachedBuildInfo) return cachedBuildInfo;
   let pluginVersion = "unknown";
   let gitHead = null;
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "plugin.json"), "utf8"));
-    if (pkg?.version) pluginVersion = String(pkg.version);
-  } catch {
-    // ignore
-  }
+  if (PLUGIN_VERSION) pluginVersion = String(PLUGIN_VERSION);
   try {
     gitHead = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
       cwd: PLUGIN_ROOT,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 1500,
+      windowsHide: true,
     }).trim() || null;
   } catch {
     // ignore
@@ -245,17 +260,16 @@ export function recordRuntimeTurnTelemetry(dataDir, {
   queuedAt = null, startedAt = null, firstProgressAt = null, finishedAt = null,
   promptBytes = 0, commandCount = 0, startupRitualCount = 0, interactiveHangSuspected = false,
   peerWakeStreak = 0, usage = null, usageComplete = false, transcriptFile = null, compress = true,
+  modelProvider = null, policyBlocked = false, slotGrantedAt = null, usageIsDelta = false,
+  cumulativeUsage = null, errorMessage = null,
 } = {}) {
   try {
     if (!dataDir || !swarmId || !workerName) return null;
     const build = getBuildInfo();
     const doneAt = finishedAt || new Date().toISOString();
-    const normUsage = usage ? {
-      input_tokens: Number(usage.input_tokens ?? usage.inputTokens ?? 0),
-      cached_input_tokens: Number(usage.cached_input_tokens ?? usage.cachedInputTokens ?? 0),
-      output_tokens: Number(usage.output_tokens ?? usage.outputTokens ?? 0),
-      reasoning_output_tokens: Number(usage.reasoning_output_tokens ?? usage.reasoningOutputTokens ?? 0),
-    } : null;
+    const normUsage = normalizeUsage(usage);
+    const normCumulative = normalizeUsage(cumulativeUsage);
+    const runStart = slotGrantedAt || startedAt;
     let eventsBytes = fileSizeSafe(transcriptFile);
     let eventsDiskBytes = eventsBytes;
     let eventsCompressed = false;
@@ -293,9 +307,12 @@ export function recordRuntimeTurnTelemetry(dataDir, {
       startedAt,
       firstProgressAt,
       finishedAt: doneAt,
-      queueDelayMs: msBetween(queuedAt, startedAt),
-      durationMs: msBetween(startedAt, doneAt),
-      timeToFirstProgressMs: msBetween(startedAt, firstProgressAt),
+      slotGrantedAt: slotGrantedAt || null,
+      queueDelayMs: msBetween(queuedAt, runStart),
+      durationMs: msBetween(runStart, doneAt),
+      timeToFirstProgressMs: msBetween(runStart, firstProgressAt),
+      modelProvider: modelProvider || null,
+      policyBlocked: Boolean(policyBlocked),
       promptBytes: Number(promptBytes) || 0,
       eventsBytes,
       eventsDiskBytes,
@@ -306,8 +323,11 @@ export function recordRuntimeTurnTelemetry(dataDir, {
       peerWakeStreak: Number(peerWakeStreak) || 0,
       outcome,
       errorKind: outcome === "succeeded" ? null : errorKind,
+      errorMessage: outcome === "succeeded" ? null : sanitizeErrorMessage(errorMessage),
       retryCount: Number(retryCount) || 0,
       usage: normUsage,
+      usageIsDelta: Boolean(usageIsDelta),
+      cumulativeUsage: normCumulative,
       usageComplete: Boolean(usageComplete && normUsage),
       cacheHitRate: computeCacheHitRate(normUsage),
     };
@@ -438,6 +458,8 @@ export function recordOpTelemetry(dataDir, {
   args = {},
   resultMeta = {},
   responseBytes = 0,
+  errorMessage = null,
+  wireBytes = null,
 } = {}) {
   try {
     if (!dataDir || !tool) return false;
@@ -463,6 +485,10 @@ export function recordOpTelemetry(dataDir, {
       mergeCheckStatus: resultMeta.mergeCheckStatus ?? undefined,
       overlapCount: resultMeta.overlapCount ?? undefined,
       responseBytes: Number(responseBytes) || 0,
+      wireBytes: wireBytes !== null && wireBytes !== undefined && Number.isFinite(Number(wireBytes))
+        ? Number(wireBytes)
+        : undefined,
+      errorMessage: ok ? undefined : (sanitizeErrorMessage(errorMessage) ?? undefined),
     };
     const file = path.join(telemetryDir(dataDir), `ops-${utcDateStamp(ts)}.jsonl`);
     return appendJsonlBestEffort(file, entry);
@@ -478,7 +504,14 @@ function readJsonSafeLocal(p) {
 function readJsonlFile(filePath) {
   const out = [];
   if (!fs.existsSync(filePath)) return out;
-  for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
+  let text;
+  try {
+    const raw = fs.readFileSync(filePath);
+    text = (filePath.endsWith(".gz") ? zlib.gunzipSync(raw) : raw).toString("utf8");
+  } catch {
+    return out;
+  }
+  for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try { out.push(JSON.parse(trimmed)); } catch { /* ignore */ }
@@ -604,11 +637,9 @@ export function backfillHistoricalTelemetry(dataDir) {
   return { indexed: added.length, skippedExisting, file: outPath };
 }
 
-export function compactHistoricalLogs(dataDir, { minBytes = DEFAULT_COMPRESS_MIN_BYTES, dryRun = false } = {}) {
+export function compactHistoricalLogs(dataDir, { minBytes = DEFAULT_COMPRESS_MIN_BYTES, dryRun = false, includeOps = true } = {}) {
   const swarmsRoot = path.join(dataDir, "swarms");
-  if (!fs.existsSync(swarmsRoot)) {
-    return { dryRun, scanned: 0, compressed: 0, skippedActive: 0, savedBytes: 0, rawBytes: 0, compressedBytes: 0 };
-  }
+  const swarmIds = fs.existsSync(swarmsRoot) ? fs.readdirSync(swarmsRoot) : [];
   let scanned = 0;
   let compressed = 0;
   let skippedActive = 0;
@@ -616,7 +647,7 @@ export function compactHistoricalLogs(dataDir, { minBytes = DEFAULT_COMPRESS_MIN
   let compressedBytes = 0;
   let savedBytes = 0;
 
-  for (const swarmId of fs.readdirSync(swarmsRoot)) {
+  for (const swarmId of swarmIds) {
     const sDir = path.join(swarmsRoot, swarmId);
     const workersDir = path.join(sDir, "workers");
     if (fs.existsSync(workersDir)) {
@@ -687,7 +718,43 @@ export function compactHistoricalLogs(dataDir, { minBytes = DEFAULT_COMPRESS_MIN
       }
     }
   }
-  return { dryRun, scanned, compressed, skippedActive, rawBytes, compressedBytes, savedBytes };
+  // Aged MCP op telemetry (telemetry/ops-YYYY-MM-DD.jsonl older than today UTC).
+  // turns-*.jsonl ledgers are never touched.
+  let opsScanned = 0;
+  let opsCompressed = 0;
+  const tDir = telemetryDir(dataDir);
+  if (includeOps && fs.existsSync(tDir)) {
+    const today = utcDateStamp(new Date());
+    let files = [];
+    try { files = fs.readdirSync(tDir); } catch { files = []; }
+    for (const f of files) {
+      const m = OPS_FILE_RE.exec(f);
+      if (!m) continue;
+      opsScanned++;
+      if (m[1] >= today) continue;
+      const full = path.join(tDir, f);
+      // Never clobber an existing archive; summarizeTelemetry reads both forms.
+      if (fs.existsSync(`${full}.gz`)) continue;
+      const size = fileSizeSafe(full);
+      if (minBytes <= 0 || size < minBytes) continue;
+      if (dryRun) {
+        opsCompressed++;
+        rawBytes += size;
+        const estGz = Math.round(size * 0.16);
+        compressedBytes += estGz;
+        savedBytes += Math.max(0, size - estGz);
+      } else {
+        const res = compressEventsFile(full, { minBytes });
+        if (res.compressed) {
+          opsCompressed++;
+          rawBytes += res.rawBytes;
+          compressedBytes += res.compressedBytes;
+          savedBytes += res.savedBytes;
+        }
+      }
+    }
+  }
+  return { dryRun, scanned, compressed, skippedActive, rawBytes, compressedBytes, savedBytes, opsScanned, opsCompressed };
 }
 
 function percentile(sorted, p) {
@@ -704,6 +771,56 @@ function countBy(items, fn) {
     map[key] = (map[key] || 0) + 1;
   }
   return map;
+}
+
+// Records written by recordRuntimeTurnTelemetry before usageIsDelta existed store
+// CUMULATIVE thread usage; legacy recordTurnTelemetry exec/resume records (no
+// backend/harness fields) and backfill records are already per-turn.
+function isCumulativeRuntimeRecord(rec) {
+  if (!rec || rec.usageIsDelta === true) return false;
+  if (rec.source === "backfill") return false;
+  return rec.backend !== undefined || rec.harness !== undefined;
+}
+
+function computeEffectiveTurnUsage(turns, baselineRecs = []) {
+  const eff = new Map();
+  const groups = new Map();
+  const addToGroup = (rec, counted) => {
+    const key = `${rec.swarmId}::${rec.workerName}::${rec.threadId ?? ""}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ rec, counted });
+  };
+  for (const t of turns) {
+    const u = normalizeUsage(t.usage);
+    if (!u) continue;
+    if (isCumulativeRuntimeRecord(t)) addToGroup(t, true);
+    else eff.set(t, u);
+  }
+  for (const b of baselineRecs) {
+    if (normalizeUsage(b.usage)) addToGroup(b, false);
+  }
+  const fields = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"];
+  for (const group of groups.values()) {
+    group.sort((a, b) => {
+      const d = (Number(a.rec.turn) || 0) - (Number(b.rec.turn) || 0);
+      if (d) return d;
+      return (Date.parse(a.rec.ts || "") || 0) - (Date.parse(b.rec.ts || "") || 0);
+    });
+    let prev = null;
+    for (const { rec, counted } of group) {
+      const cur = normalizeUsage(rec.usage);
+      let delta;
+      if (!prev || cur.input_tokens < prev.input_tokens || cur.output_tokens < prev.output_tokens) {
+        delta = cur; // first observation or counter reset: fresh baseline
+      } else {
+        delta = {};
+        for (const k of fields) delta[k] = Math.max(0, cur[k] - prev[k]);
+      }
+      if (counted) eff.set(rec, delta);
+      prev = cur;
+    }
+  }
+  return eff;
 }
 
 function scanDiskFootprint(dataDir) {
@@ -741,6 +858,8 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
   const cutoffMs = days > 0 ? Date.now() - days * 86_400_000 : 0;
   const turnsByKey = new Map();
   const ops = [];
+  // Out-of-window cumulative runtime records, kept only as delta baselines.
+  const baselineRecs = [];
 
   if (fs.existsSync(tDir)) {
     const files = fs.readdirSync(tDir).sort();
@@ -749,12 +868,15 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
         if (!includeBackfill && f === "turns-backfill.jsonl") continue;
         for (const rec of readJsonlFile(path.join(tDir, f))) {
           const tsMs = Date.parse(rec.ts || rec.finishedAt || rec.startedAt || "");
-          if (cutoffMs && Number.isFinite(tsMs) && tsMs < cutoffMs) continue;
+          if (cutoffMs && Number.isFinite(tsMs) && tsMs < cutoffMs) {
+            if (isCumulativeRuntimeRecord(rec)) baselineRecs.push(rec);
+            continue;
+          }
           const key = `${rec.swarmId}::${rec.workerName}::${rec.turn}`;
           // Prefer real-time ledger records over backfill duplicates.
           if (!turnsByKey.has(key) || rec.source === "ledger") turnsByKey.set(key, rec);
         }
-      } else if (f.startsWith("ops-") && f.endsWith(".jsonl")) {
+      } else if (f.startsWith("ops-") && (f.endsWith(".jsonl") || f.endsWith(".jsonl.gz"))) {
         for (const rec of readJsonlFile(path.join(tDir, f))) {
           const tsMs = Date.parse(rec.ts || "");
           if (cutoffMs && Number.isFinite(tsMs) && tsMs < cutoffMs) continue;
@@ -784,13 +906,26 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
   let retriedTurns = 0;
   let retriedRecovered = 0;
 
+  const effUsage = computeEffectiveTurnUsage(turns, baselineRecs);
+  const providerTokens = {};
+  let policyBlocked = 0;
+
   for (const t of turns) {
-    if (t.usage) {
-      inputTokens += Number(t.usage.input_tokens || 0);
-      cachedTokens += Number(t.usage.cached_input_tokens || 0);
-      outputTokens += Number(t.usage.output_tokens || 0);
-      reasoningTokens += Number(t.usage.reasoning_output_tokens || 0);
+    const u = effUsage.get(t);
+    if (u) {
+      inputTokens += u.input_tokens;
+      cachedTokens += u.cached_input_tokens;
+      outputTokens += u.output_tokens;
+      reasoningTokens += u.reasoning_output_tokens;
     }
+    const prov = t.modelProvider ? String(t.modelProvider) : "unset";
+    const pt = providerTokens[prov] || (providerTokens[prov] = { turns: 0, inputTokens: 0, outputTokens: 0 });
+    pt.turns++;
+    if (u) {
+      pt.inputTokens += u.input_tokens;
+      pt.outputTokens += u.output_tokens;
+    }
+    if (t.policyBlocked === true || t.errorKind === "policy_blocked") policyBlocked++;
     if ((t.startupRitualCount || 0) > 0) startupRitualTurns++;
     if (t.interactiveHangSuspected) interactiveHangTurns++;
     if ((t.stallCount || 0) > 0 || (t.maxSilenceSec || 0) >= 300) stallTurns++;
@@ -809,6 +944,7 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
   const efforts = countBy(turns, (t) => t.reasoningEffort);
   const sandboxes = countBy(turns, (t) => t.sandbox);
   const origins = countBy(turns, (t) => t.dispatchOrigin);
+  const providers = countBy(turns, (t) => t.modelProvider);
   const worktreeCount = turns.filter((t) => t.worktree).length;
   const autoWorktreeCount = turns.filter((t) => t.autoWorktree).length;
   const pureCount = turns.filter((t) => t.pure).length;
@@ -817,6 +953,17 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
 
   const opTools = countBy(ops, (o) => o.tool);
   const opErrors = ops.filter((o) => !o.ok).length;
+  const errorMessageCounts = {};
+  for (const o of ops) {
+    if (o.ok || !o.errorMessage) continue;
+    const msg = String(o.errorMessage);
+    errorMessageCounts[msg] = (errorMessageCounts[msg] || 0) + 1;
+  }
+  const opErrorMessages = Object.fromEntries(
+    Object.entries(errorMessageCounts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 10)
+  );
+  const wireOps = ops.filter((o) => typeof o.wireBytes === "number" && Number.isFinite(o.wireBytes));
+  const opWireBytes = wireOps.length ? wireOps.reduce((s, o) => s + o.wireBytes, 0) : null;
   const dashboardOps = ops.filter((o) => o.tool === "swarm_dashboard" || o.tool === "app_get_state");
   const selectionSources = countBy(dashboardOps.filter((o) => o.selectionSource), (o) => o.selectionSource);
   const disk = scanDiskFootprint(dataDir);
@@ -853,6 +1000,9 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
     },
     outcomes,
     errorKinds,
+    policyBlocked,
+    providers,
+    providerTokens,
     retries: { totalRetries, retriedTurns, retriedRecovered },
     latencyMs: {
       totalWorkerSec: Math.round(durations.reduce((s, v) => s + v, 0) / 1000),
@@ -894,6 +1044,9 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
     ops: {
       byTool: opTools,
       dashboardSelectionSources: selectionSources,
+      errorMessages: opErrorMessages,
+      wireBytes: opWireBytes,
+      wireBytesOps: wireOps.length,
     },
     disk,
     anomalies,
@@ -912,9 +1065,16 @@ export function formatTelemetrySummary(s) {
     `- Tokens: in=${s.tokens.inputTokens.toLocaleString()} (cache=${s.tokens.cacheHitRate != null ? `${(s.tokens.cacheHitRate * 100).toFixed(2)}%` : "—"}, uncached=${s.tokens.uncachedInputTokens.toLocaleString()}) out=${s.tokens.outputTokens.toLocaleString()}`,
     `- Hygiene: startupRituals=${s.hygiene.startupRitualTurns} (${pct(s.hygiene.startupRitualTurns, s.counts.turns)}), interactiveHangs=${s.hygiene.interactiveHangTurns}, stalls=${s.hygiene.stallTurns}, deferredBoard=${s.hygiene.deferredBoardTurns}`,
     `- Adoption: harnesses=${JSON.stringify(s.adoption.harnesses || { codex: s.counts.turns })} | efforts=${JSON.stringify(s.adoption.efforts)} | sandboxes=${JSON.stringify(s.adoption.sandboxes)} | worktree=${s.adoption.worktreeTurns} (auto=${s.adoption.autoWorktreeTurns}) | pure=${s.adoption.pureTurns} | isolated=${s.adoption.isolatedTurns} | verifyCmd=${s.adoption.verifyCmdTurns}`,
-    `- Ops: dashboardSelection=${JSON.stringify(s.ops.dashboardSelectionSources)} | tools=${JSON.stringify(s.ops.byTool)}`,
-    `- Disk: total=${mb(s.disk.totalBytes)} | rawEvents=${mb(s.disk.rawEventsBytes)} (${s.disk.rawEventsFiles} files) | gzEvents=${mb(s.disk.gzEventsBytes)} (${s.disk.gzEventsFiles} files)`,
+    `- Ops: dashboardSelection=${JSON.stringify(s.ops.dashboardSelectionSources)} | tools=${JSON.stringify(s.ops.byTool)}${s.ops.wireBytes != null ? ` | wire=${mb(s.ops.wireBytes)}` : ""}`,
   ];
+  if (s.providers && Object.keys(s.providers).length) {
+    lines.splice(lines.length - 1, 0, `- Providers: ${JSON.stringify(s.providers)} | policyBlocked=${s.policyBlocked ?? 0}`);
+  }
+  if (s.ops.errorMessages && Object.keys(s.ops.errorMessages).length) {
+    lines.push(`- Op errors: ${JSON.stringify(s.ops.errorMessages)}`);
+  }
+  lines.push(    `- Disk: total=${mb(s.disk.totalBytes)} | rawEvents=${mb(s.disk.rawEventsBytes)} (${s.disk.rawEventsFiles} files) | gzEvents=${mb(s.disk.gzEventsBytes)} (${s.disk.gzEventsFiles} files)`,
+  );
   if (s.anomalies.length) {
     lines.push("- Anomalies:");
     for (const a of s.anomalies) lines.push(`  ! ${a}`);

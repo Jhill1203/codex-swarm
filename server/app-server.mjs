@@ -5,8 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
+import { buildCodexPureProviderArgs, listProviderPresets, normalizeProviderId, redactSecrets, resolveProviderEnv } from "./providers.mjs";
+import { PLUGIN_VERSION } from "./version.mjs";
 
 const HOME = os.homedir();
+const IS_WIN = process.platform === "win32";
 const BIN_DIRS = [path.join(HOME, ".npm-global/bin"), path.join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"];
 const MODEL_ALIASES = new Map(Object.entries({
   "auto/gpt-6.3-astra": ["group/gpt-6.3-astra", "group/astra6.3", "group/astra-6.3", "auto/astra6.3", "auto/astra-6.3", "astra6.3-group", "gpt-6.3-astra-group"],
@@ -26,6 +29,8 @@ export const PURE_CODEX_FLAGS = Object.freeze([
   "--disable", "plugins",
 ]);
 
+const POLICY_CODES = new Set(["cyberPolicy", "cyber_policy"]);
+const POLICY_RE = /\bcyber[\s_-]?policy\b/i;
 const HARD_QUOTA_CODES = new Set(["usageLimitExceeded", "insufficientQuota"]);
 const HARD_QUOTA_RE = /you['’]ve hit your usage limit|usage cap reached|insufficient_quota|try again at\s+\S|purchase more credits|out of credits|credit balance is too low|billing.*(?:limit|disabled|required)/i;
 const RATE_LIMIT_CODES = new Set(["rateLimitExceeded"]);
@@ -44,13 +49,87 @@ export const childEnv = (extra = {}) => ({
   ...extra,
 });
 
-export function resolveCodexBin() {
-  if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) return process.env.CODEX_BIN;
-  const hit = BIN_DIRS.map((d) => path.join(d, process.platform === "win32" ? "codex.exe" : "codex")).find((c) => fs.existsSync(c));
+const isFile = (p) => { try { return Boolean(p) && fs.statSync(p).isFile(); } catch { return false; } };
+
+/** Candidate native codex.exe locations inside an npm global prefix (Windows vendor layouts). */
+function npmVendorCodexCandidates(npmRoots) {
+  if (!IS_WIN) return [];
+  const arches = process.arch === "arm64"
+    ? [["codex-win32-arm64", "aarch64-pc-windows-msvc"], ["codex-win32-x64", "x86_64-pc-windows-msvc"]]
+    : [["codex-win32-x64", "x86_64-pc-windows-msvc"]];
+  const out = [];
+  for (const root of npmRoots.filter(Boolean)) {
+    const pkg = path.join(root, "node_modules", "@openai", "codex");
+    for (const [sub, triple] of arches) {
+      out.push(
+        path.join(pkg, "node_modules", "@openai", sub, "vendor", triple, "bin", "codex.exe"),
+        path.join(pkg, "node_modules", "@openai", sub, "vendor", triple, "codex", "codex.exe"),
+        path.join(pkg, "vendor", triple, "bin", "codex.exe"),
+        path.join(pkg, "vendor", triple, "codex", "codex.exe"),
+      );
+    }
+  }
+  return out;
+}
+
+function defaultNpmRoots() {
+  return [
+    process.env.APPDATA ? path.join(process.env.APPDATA, "npm") : null,
+    IS_WIN ? path.join(HOME, "AppData", "Roaming", "npm") : null,
+    process.env.npm_config_prefix || process.env.NPM_CONFIG_PREFIX || null,
+  ];
+}
+
+function computeCodexBin(envBin) {
+  if (envBin) {
+    if (isFile(envBin)) {
+      // An npm shim (codex.cmd / extensionless sh script) cannot be spawned without a shell on Windows;
+      // resolve it to the vendored native codex.exe next to it when possible.
+      if (IS_WIN && !/\.(exe|com)$/i.test(envBin)) {
+        const native = npmVendorCodexCandidates([path.dirname(envBin)]).find(isFile);
+        if (native) return native;
+      }
+      return envBin;
+    }
+  }
+  const vendor = npmVendorCodexCandidates(defaultNpmRoots()).find(isFile);
+  if (vendor) return vendor;
+  const hit = BIN_DIRS.map((d) => path.join(d, IS_WIN ? "codex.exe" : "codex")).find(isFile);
   if (hit) return hit;
-  const cmd = process.platform === "win32" ? "where.exe" : "which";
-  const which = spawnSync(cmd, ["codex"], { encoding: "utf8", env: childEnv() });
-  return which.status === 0 && which.stdout.trim() ? which.stdout.trim().split(/\r?\n/)[0].trim() : "codex";
+  const which = spawnSync(IS_WIN ? "where.exe" : "which", ["codex"], { encoding: "utf8", env: childEnv(), windowsHide: true, timeout: 5_000 });
+  const lines = which.status === 0 ? String(which.stdout || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+  if (!IS_WIN) return lines[0] || "codex";
+  const exe = lines.find((l) => /\.(exe|com)$/i.test(l) && isFile(l));
+  if (exe) return exe;
+  // Only npm shims on PATH: map their directory to the vendored native binary.
+  for (const shim of lines) {
+    const native = npmVendorCodexCandidates([path.dirname(shim)]).find(isFile);
+    if (native) return native;
+  }
+  // Never return extensionless/.cmd shims (spawn without shell would fail); let libuv resolve codex.exe.
+  return "codex";
+}
+
+let _codexBinCache = null;
+/**
+ * Shared Codex binary resolution: CODEX_BIN -> npm vendored codex.exe (%APPDATA%\npm\node_modules\@openai\codex\...)
+ * -> BIN_DIRS -> where.exe/which (preferring .exe over extensionless / .cmd shims). Memoized per CODEX_BIN+PATH.
+ */
+export function resolveCodexBin({ fresh = false } = {}) {
+  const envBin = (process.env.CODEX_BIN || "").trim() || null;
+  const key = `${envBin || ""}|${process.env.PATH || ""}|${process.env.APPDATA || ""}`;
+  if (!fresh && _codexBinCache?.key === key && (_codexBinCache.value === "codex" || isFile(_codexBinCache.value))) return _codexBinCache.value;
+  const value = computeCodexBin(envBin);
+  _codexBinCache = { key, value };
+  return value;
+}
+
+/** Child env for codex processes, honoring an explicit CODEX_HOME and per-provider secret env (never logged). */
+export function codexChildEnv({ codexHome = null, providerEnv = null } = {}) {
+  return childEnv({
+    ...(codexHome ? { CODEX_HOME: codexHome } : {}),
+    ...(providerEnv && typeof providerEnv === "object" ? providerEnv : {}),
+  });
 }
 
 export function isRoutingGroupModel(model) {
@@ -147,13 +226,38 @@ function cleanDiagnosticText(text) {
  * Hard quota exhaustion (usageLimitExceeded / usage cap reached / insufficient_quota) NEVER retries.
  */
 export function classifyTurnError(turnError) {
+  const cls = classifyTurnErrorInner(turnError);
+  const safeMsg = redactSecrets(cls.message);
+  if (!turnError || typeof turnError !== "object") return { ...cls, message: safeMsg };
+  // Preserve structured RPC error codes/details (JSON-RPC code, data) for diagnostics.
+  const rpc = turnError.rpcError && typeof turnError.rpcError === "object" ? turnError.rpcError : null;
+  const rpcCode = rpc?.code ?? (typeof turnError.rpcCode === "number" ? turnError.rpcCode : null);
+  let details = turnError.additionalDetails ?? rpc?.data ?? null;
+  if (details != null && typeof details !== "string") { try { details = JSON.stringify(details); } catch { details = String(details); } }
+  const safeDetails = details ? redactSecrets(String(details)).slice(0, 500) : null;
+  return {
+    ...cls,
+    message: safeMsg,
+    ...(rpcCode != null ? { rpcCode } : {}),
+    ...(safeDetails ? { details: safeDetails } : {}),
+  };
+}
+
+function classifyTurnErrorInner(turnError) {
   const rawMessage = typeof turnError === "string"
     ? turnError
     : String(turnError?.message || turnError?.additionalDetails || "Turn failed");
   const message = cleanDiagnosticText(rawMessage) || rawMessage;
   const hay = `${message} ${turnError?.additionalDetails || ""}`;
-  const info = turnError && typeof turnError === "object" ? turnError.codexErrorInfo : null;
+  let info = turnError && typeof turnError === "object" ? turnError.codexErrorInfo : null;
+  if (info == null && turnError && typeof turnError === "object") info = turnError.rpcError?.data?.codexErrorInfo ?? null;
 
+  // Safety/cyber policy refusals are deterministic for a given thread: never retry, require reset_thread.
+  if ((typeof info === "string" && POLICY_CODES.has(info)) ||
+      (info && typeof info === "object" && Object.keys(info).some((k) => POLICY_CODES.has(k))) ||
+      POLICY_RE.test(hay)) {
+    return { retryable: false, kind: "policy_blocked", code: "cyberPolicy", message };
+  }
   // Hard quota always fails fast (0 short retries), even if wrapped in 429 or text.
   if (HARD_QUOTA_RE.test(hay)) {
     return { retryable: false, kind: "hard_quota", code: typeof info === "string" ? info : "hard_quota", message };
@@ -216,8 +320,15 @@ export function resolveCodexEffort(effort, model, { codexHome } = {}) {
   return supported[0];
 }
 
-export function buildPureExecArgs({ cwd, sandbox = "read-only", model = null, effort = null, lastMessageFile, skipGitRepoCheck = false, addDirs = [] }) {
+export function buildPureExecArgs({
+  cwd, sandbox = "read-only", model = null, effort = null, lastMessageFile, skipGitRepoCheck = false, addDirs = [],
+  modelProvider = null, providerArgs = null,
+}) {
   const args = ["exec", ...PURE_CODEX_FLAGS, "--json", "-o", lastMessageFile, "-C", cwd];
+  // Provider config is passed as repeated `-c` TOML overrides (still honored under --ignore-user-config);
+  // secrets are passed ONLY through the child env (env_key), never argv.
+  const pArgs = Array.isArray(providerArgs) ? providerArgs : (modelProvider ? buildCodexPureProviderArgs(modelProvider) : []);
+  args.push(...pArgs);
   if (sandbox) args.push("-s", sandbox);
   if (model) args.push("-m", model);
   if (effort) args.push("-c", `model_reasoning_effort=${effort}`);
@@ -237,15 +348,20 @@ export function buildPureExecArgs({ cwd, sandbox = "read-only", model = null, ef
 export async function runPureExecTurn({
   codexBin = null, cwd, sandbox = "read-only", model = null, effort = null,
   prompt, lastMessageFile, skipGitRepoCheck = false, addDirs = [], signal = null,
-  onEvent = null,
+  onEvent = null, modelProvider = null, codexHome = null, providerArgs = null, providerEnv = null,
 }) {
   const bin = codexBin || resolveCodexBin();
-  const args = buildPureExecArgs({ cwd, sandbox, model, effort, lastMessageFile, skipGitRepoCheck, addDirs });
+  const provider = modelProvider ? normalizeProviderId(modelProvider) : null;
+  const args = buildPureExecArgs({ cwd, sandbox, model, effort, lastMessageFile, skipGitRepoCheck, addDirs, modelProvider: provider, providerArgs });
+  const secretEnv = providerEnv || (provider ? resolveProviderEnv(provider).env : null);
   fs.mkdirSync(path.dirname(lastMessageFile), { recursive: true });
   fs.rmSync(lastMessageFile, { force: true });
 
   return new Promise((resolve) => {
-    const child = spawn(bin, args, { cwd, env: childEnv(), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(bin, args, {
+      cwd, env: codexChildEnv({ codexHome: codexHome || process.env.CODEX_HOME || null, providerEnv: secretEnv }),
+      stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+    });
     const decoder = new StringDecoder("utf8");
     let pending = "";
     let stderrTail = "";
@@ -255,12 +371,20 @@ export async function runPureExecTurn({
     let finalAnswer = "";
     let lastAgentText = "";
     let terminalError = null;
+    let terminalErrorInfo = null;
     let errors = [];
     let aborted = false;
 
     const onAbort = () => {
       aborted = true;
       try { child.kill("SIGTERM"); } catch {}
+      if (IS_WIN && child.pid) {
+        const t = setTimeout(() => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          try { spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {}); } catch {}
+        }, 1_500);
+        t.unref?.();
+      }
     };
     if (signal?.aborted) onAbort();
     else signal?.addEventListener("abort", onAbort, { once: true });
@@ -288,6 +412,7 @@ export async function runPureExecTurn({
       } else if (ev.type === "turn.failed") {
         const msg = ev.error?.message || (typeof ev.error === "string" ? ev.error : ev.message) || "Turn failed";
         terminalError = cleanDiagnosticText(msg) || msg;
+        if (ev.error && typeof ev.error === "object" && ev.error.codexErrorInfo) terminalErrorInfo = ev.error.codexErrorInfo;
       } else if (ev.type === "error") {
         const msg = cleanDiagnosticText(ev.message || ev.error?.message || "");
         if (msg && !msg.includes("is ignoring")) errors.push(msg);
@@ -304,6 +429,7 @@ export async function runPureExecTurn({
           onEvent?.({
             type: "item", phase,
             item: {
+              id: item.id || null,
               type: "commandExecution",
               command: item.command || item.cmd || "",
               status: item.status || (phase === "completed" ? "completed" : "inProgress"),
@@ -312,11 +438,11 @@ export async function runPureExecTurn({
             },
           });
         } else if (item.type === "file_change") {
-          onEvent?.({ type: "item", phase, item: { type: "fileChange", status: item.status || "completed", changes: item.changes || [] } });
+          onEvent?.({ type: "item", phase, item: { id: item.id || null, type: "fileChange", status: item.status || "completed", changes: item.changes || [] } });
         } else if (item.type === "agent_message" && phase === "completed" && typeof item.text === "string") {
           lastAgentText = item.text;
           if (item.phase === "final_answer") finalAnswer = item.text;
-          onEvent?.({ type: "item", phase, item: { type: "agentMessage", text: item.text, phase: item.phase || null } });
+          onEvent?.({ type: "item", phase, item: { id: item.id || null, type: "agentMessage", text: item.text, phase: item.phase || null } });
         }
       }
     };
@@ -350,7 +476,7 @@ export async function runPureExecTurn({
       const errMsg = spawnErr?.message || terminalError || errors.at(-1) ||
         cleanDiagnosticText(stderrTail).split(/\r?\n/).at(-1) ||
         `Pure codex exec exited with code ${code ?? -1}`;
-      resolve({ status: "failed", error: { message: errMsg }, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false });
+      resolve({ status: "failed", error: { message: errMsg, ...(terminalErrorInfo ? { codexErrorInfo: terminalErrorInfo } : {}) }, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false });
     });
   });
 }
@@ -363,6 +489,10 @@ export class AppServerClient extends EventEmitter {
     this.codexHome = opts.codexHome ?? null;
     this.disableApps = opts.disableApps ?? true;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
+    // Optional () => env object merged into the app-server child env at each spawn (provider secrets; never logged).
+    this.envProvider = typeof opts.envProvider === "function" ? opts.envProvider : null;
+    this.procGeneration = 0;
+    this._extraEnv = {}; this._spawnEnvKeys = new Map(); this._modelCache = new Map();
     this.proc = null; this._rl = null; this.ready = false;
     this.loadedThreads = new Set(); this.stderrTail = [];
     this._starting = null; this._closed = false; this._nextId = 1; this._pending = new Map();
@@ -378,7 +508,42 @@ export class AppServerClient extends EventEmitter {
   _cleanupProc(proc, rl) {
     try { rl?.close(); } catch {}
     try { proc?.stdin?.end(); proc?.kill("SIGTERM"); } catch {}
+    if (IS_WIN && proc?.pid && proc.exitCode === null) {
+      // Tear down the whole process tree (codex spawns shells/sandbox helpers) without flashing consoles.
+      try { spawn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {}); } catch {}
+    }
     try { proc?.stdout?.destroy?.(); proc?.stderr?.destroy?.(); proc?.unref?.(); } catch {}
+  }
+
+  _secretEnv() {
+    let provided = {};
+    try { provided = this.envProvider ? (this.envProvider() || {}) : {}; } catch { provided = {}; }
+    return { ...provided, ...this._extraEnv };
+  }
+
+  /**
+   * Ensure the persistent app-server child env contains the given provider env (e.g. HF_TOKEN).
+   * If the running process lacks it, it is recycled when `canRestart` (no live Codex turns), else throws.
+   */
+  async ensureEnv(env = {}, { canRestart = false } = {}) {
+    const entries = Object.entries(env || {}).filter(([k, v]) => k && typeof v === "string" && v);
+    if (!entries.length) return { restarted: false };
+    for (const [k, v] of entries) this._extraEnv[k] = v;
+    if (this._starting) await this._starting.catch(() => {});
+    if (!this.proc) return { restarted: false };
+    const stale = entries.some(([k, v]) => this._spawnEnvKeys.get(k) !== v);
+    if (!stale) return { restarted: false };
+    if (!canRestart) {
+      const err = new Error(`codex app-server was started before provider credentials (${entries.map(([k]) => k).join(", ")}) were available; retry once other Codex workers are idle.`);
+      err.code = "PROVIDER_ENV_STALE";
+      throw err;
+    }
+    const prev = this._detachProc();
+    this._modelCache.clear();
+    if (prev) this._cleanupProc(prev.proc, prev.rl);
+    for (const p of this._pending.values()) p.reject(new Error("codex app-server recycled for provider credentials"));
+    this._pending.clear();
+    return { restarted: true };
   }
 
   async ensureReady() {
@@ -400,7 +565,13 @@ export class AppServerClient extends EventEmitter {
   async _spawnAndHandshake(disableApps) {
     if (this._closed) throw new Error("AppServerClient is closed");
     const args = ["app-server", "--stdio", ...(disableApps ? ["--disable", "apps"] : [])];
-    const proc = spawn(this.codexBin || resolveCodexBin(), args, { stdio: ["pipe", "pipe", "pipe"], env: childEnv() });
+    const secretEnv = this._secretEnv();
+    const gen = ++this.procGeneration;
+    const proc = spawn(this.codexBin || resolveCodexBin(), args, {
+      stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+      env: codexChildEnv({ codexHome: this.codexHome || null, providerEnv: secretEnv }),
+    });
+    this._spawnEnvKeys = new Map(Object.entries(secretEnv).filter(([, v]) => typeof v === "string"));
     const rl = readline.createInterface({ input: proc.stdout });
     this.proc = proc;
     this._rl = rl;
@@ -412,7 +583,7 @@ export class AppServerClient extends EventEmitter {
         if (line.trim()) { this.stderrTail.push(line.trim()); if (this.stderrTail.length > 30) this.stderrTail.shift(); }
       }
     });
-    rl.on("line", (line) => { if (line.trim()) { try { this._handleMessage(JSON.parse(line)); } catch {} } });
+    rl.on("line", (line) => { if (line.trim()) { try { this._handleMessage(JSON.parse(line), gen); } catch {} } });
     const onDisconnect = (reason) => {
       if (!this._detachProc(proc)) return;
       try { rl.close(); } catch {}
@@ -420,13 +591,13 @@ export class AppServerClient extends EventEmitter {
       const err = new Error(`codex app-server exited (${reason})${tail ? `: ${tail}` : ""}`);
       for (const p of this._pending.values()) p.reject(err);
       this._pending.clear();
-      if (!this._closed) this.emit("exit", { reason, stderrTail: [...this.stderrTail] });
+      if (!this._closed) this.emit("exit", { reason, stderrTail: [...this.stderrTail], procGeneration: gen });
     };
     proc.on("error", (err) => onDisconnect(err.message));
     proc.on("exit", (code, signal) => onDisconnect(signal ? `signal=${signal}` : `code=${code}`));
     try {
       await this._rawRequest("initialize", {
-        clientInfo: { name: "codex-swarm", version: "0.6.0" },
+        clientInfo: { name: "codex-swarm", version: PLUGIN_VERSION },
         capabilities: { experimentalApi: true, optOutNotificationMethods: OPT_OUT_NOTIFICATIONS },
       }, 15_000);
       if (this._closed || this.proc !== proc) throw new Error("AppServerClient closed during startup");
@@ -470,7 +641,7 @@ export class AppServerClient extends EventEmitter {
     }
   }
 
-  _handleMessage(msg) {
+  _handleMessage(msg, procGeneration = this.procGeneration) {
     if (!msg || typeof msg !== "object") return;
     if (msg.id != null && typeof msg.method === "string") {
       if (msg.method === "item/tool/call") void this._handleToolCall(msg.id, msg.params);
@@ -486,8 +657,9 @@ export class AppServerClient extends EventEmitter {
       return p.reject(err);
     }
     if (typeof msg.method === "string") {
-      this.emit("notification", msg);
-      if (msg.method !== "error" || this.listenerCount("error") > 0) this.emit(msg.method, msg.params);
+      const meta = { procGeneration };
+      this.emit("notification", msg, meta);
+      if (msg.method !== "error" || this.listenerCount("error") > 0) this.emit(msg.method, msg.params, meta);
     }
   }
 
@@ -496,22 +668,43 @@ export class AppServerClient extends EventEmitter {
     return this._rawRequest(method, params, timeoutMs);
   }
 
-  async _openThread(method, params) {
-    const res = await this.request(method, omitEmpty(params));
+  async _openThread(method, params, { optionalKeys = [] } = {}) {
+    const clean = omitEmpty(params);
+    let res;
+    try {
+      res = await this.request(method, clean);
+    } catch (err) {
+      // Older app-servers may reject newer optional params (e.g. excludeTurns): retry once without them.
+      const present = optionalKeys.filter((k) => Object.hasOwn(clean, k));
+      const looksUnsupported = /unknown field|unexpected (?:field|argument)|invalid params|deserializ/i.test(String(err?.message || "")) || err?.code === -32602;
+      if (!present.length || !looksUnsupported) throw err;
+      for (const k of present) delete clean[k];
+      res = await this.request(method, clean);
+    }
     const threadId = res.thread?.id || res.threadId;
     this.loadedThreads.add(threadId);
-    return { threadId, model: res.model || params.model || null, reasoningEffort: res.reasoningEffort ?? null, sandbox: res.sandbox, raw: res };
+    return {
+      threadId, model: res.model || params.model || null, modelProvider: res.modelProvider || params.modelProvider || null,
+      reasoningEffort: res.reasoningEffort ?? null, sandbox: res.sandbox, procGeneration: this.procGeneration, raw: res,
+    };
   }
 
-  startThread({ cwd, sandbox = "read-only", model = null, developerInstructions = null, dynamicTools = null, approvalPolicy = "never", config = null, ephemeral = false } = {}) {
-    return this._openThread("thread/start", { cwd, sandbox, approvalPolicy, model, developerInstructions, dynamicTools, config, ...(ephemeral ? { ephemeral: true } : {}) });
+  startThread({ cwd, sandbox = "read-only", model = null, modelProvider = null, developerInstructions = null, dynamicTools = null, approvalPolicy = "never", config = null, ephemeral = false } = {}) {
+    return this._openThread("thread/start", { cwd, sandbox, approvalPolicy, model, modelProvider, developerInstructions, dynamicTools, config, ...(ephemeral ? { ephemeral: true } : {}) });
   }
-  forkThread({ threadId, cwd = null, sandbox = null, model = null, developerInstructions = null, approvalPolicy = "never" }) {
-    return this._openThread("thread/fork", { threadId, cwd, sandbox, model, developerInstructions, approvalPolicy });
+  forkThread({ threadId, cwd = null, sandbox = null, model = null, modelProvider = null, config = null, developerInstructions = null, approvalPolicy = "never", excludeTurns = true }) {
+    return this._openThread("thread/fork", {
+      threadId, cwd, sandbox, model, modelProvider, config, developerInstructions, approvalPolicy, ...(excludeTurns ? { excludeTurns: true } : {}),
+    }, { optionalKeys: ["excludeTurns"] });
   }
-  async resumeThread({ threadId, cwd = null, sandbox = null, model = null, developerInstructions = null, approvalPolicy = "never", forceModelSwap = false }) {
-    if (this.loadedThreads.has(threadId) && !forceModelSwap) return { threadId, reused: true };
-    return { ...(await this._openThread("thread/resume", { threadId, cwd, sandbox, model, developerInstructions, approvalPolicy })), reused: false };
+  async resumeThread({ threadId, cwd = null, sandbox = null, model = null, modelProvider = null, config = null, developerInstructions = null, approvalPolicy = "never", forceModelSwap = false, excludeTurns = true }) {
+    if (this.loadedThreads.has(threadId) && !forceModelSwap) return { threadId, reused: true, procGeneration: this.procGeneration };
+    return {
+      ...(await this._openThread("thread/resume", {
+        threadId, cwd, sandbox, model, modelProvider, config, developerInstructions, approvalPolicy, ...(excludeTurns ? { excludeTurns: true } : {}),
+      }, { optionalKeys: ["excludeTurns"] })),
+      reused: false,
+    };
   }
   async deleteThread(threadId) {
     const res = await this.request("thread/delete", { threadId }, 15_000);
@@ -530,12 +723,38 @@ export class AppServerClient extends EventEmitter {
     return this.request("turn/interrupt", { threadId, turnId }, 15_000);
   }
 
-  async listModels({ all = false, codexHome = this.codexHome } = {}) {
+  async _listLiveModels({ all, codexHome, modelProvider = null, fresh }) {
+    const cacheKey = `${codexHome || ""}|${all ? 1 : 0}|${modelProvider || "default"}`;
+    const hit = this._modelCache.get(cacheKey);
+    if (!fresh && hit && Date.now() - hit.at < 60_000) return hit.models;
+    const out = [];
+    let cursor = null;
+    for (let page = 0; page < 5; page++) {
+      const live = await this.request("model/list", { includeHidden: Boolean(all), limit: 100, ...(cursor ? { cursor } : {}) }, 10_000);
+      out.push(...(Array.isArray(live?.data) ? live.data : []));
+      cursor = live?.nextCursor || null;
+      if (!cursor) break;
+    }
+    this._modelCache.set(cacheKey, { at: Date.now(), models: out });
+    return out;
+  }
+
+  async listModels({ all = false, codexHome = this.codexHome, modelProvider = null, fresh = false, includePresets = true } = {}) {
+    const provider = modelProvider ? normalizeProviderId(modelProvider) : null;
+    const presetRows = () => listProviderPresets()
+      .filter((p) => !provider || p.modelProvider === provider)
+      .map((p) => ({
+        slug: p.slug, displayName: p.displayName, description: p.description, isGroup: false, isDefault: false,
+        reasoningLevels: p.supportedReasoningEfforts || [], modelProvider: p.modelProvider, preset: true,
+      }));
+    if (provider) {
+      // Custom providers: Codex model/list only reports the built-in catalog; expose curated presets.
+      return { defaultModel: null, modelProvider: provider, models: presetRows(), rateLimits: null, quotaNote: null };
+    }
     const local = listLocalModels({ codexHome });
     const bySlug = new Map(local.models.map((m) => [m.slug, { ...m }]));
     try {
-      const live = await this.request("model/list", { includeHidden: Boolean(all), limit: 50 }, 10_000);
-      for (const m of live?.data || []) {
+      for (const m of await this._listLiveModels({ all, codexHome, fresh })) {
         const slug = m.model || m.id;
         if (!slug) continue;
         const levels = (m.supportedReasoningEfforts || []).map((e) => e.reasoningEffort).filter(Boolean);
@@ -548,6 +767,12 @@ export class AppServerClient extends EventEmitter {
         });
       }
     } catch { /* fall back to local catalog */ }
+    if (includePresets) {
+      // Include provider presets only when that provider is usable (e.g. HF token present).
+      let hfReady = false;
+      try { hfReady = resolveProviderEnv("hf").tokenPresent; } catch {}
+      if (hfReady) for (const p of presetRows()) if (!bySlug.has(p.slug)) bySlug.set(p.slug, p);
+    }
     let rateLimits = null;
     let quotaNote = null;
     try { rateLimits = (await this.request("account/rateLimits/read", {}, 3_000))?.rateLimits ?? null; }
@@ -561,8 +786,23 @@ export class AppServerClient extends EventEmitter {
   async close() {
     this._closed = true;
     const prev = this._detachProc();
+    this._modelCache.clear();
     for (const p of this._pending.values()) p.reject(new Error("AppServerClient closed"));
     this._pending.clear();
-    if (prev) this._cleanupProc(prev.proc, prev.rl);
+    if (prev?.proc) {
+      const exited = prev.proc.exitCode !== null || prev.proc.signalCode !== null
+        ? Promise.resolve()
+        : new Promise((resolve) => {
+            const done = () => { clearTimeout(t); resolve(); };
+            const t = setTimeout(done, 500);
+            t.unref?.();
+            prev.proc.once("exit", done);
+            prev.proc.once("close", done);
+          });
+      this._cleanupProc(prev.proc, prev.rl);
+      await exited;
+    } else if (prev) {
+      this._cleanupProc(prev.proc, prev.rl);
+    }
   }
 }

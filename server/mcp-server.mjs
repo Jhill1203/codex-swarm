@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import {
   getMaxConcurrentConfig,
   getQuotaTierConfig,
@@ -25,16 +25,38 @@ import {
   recordOpTelemetry,
   summarizeTelemetry,
 } from "./telemetry.mjs";
-import { captureGitSnapshot } from "./worktree.mjs";
+import { PLUGIN_ROOT, PLUGIN_VERSION } from "./version.mjs";
+import { captureGitSnapshot, captureGitSnapshotAsync } from "./worktree.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const PLUGIN_ROOT = path.resolve(__dirname, "..");
+export { PLUGIN_ROOT };
 
 const SERVER_NAME = "codex-swarm";
-const SERVER_VERSION = "0.7.1";
+const SERVER_VERSION = PLUGIN_VERSION;
 export const APP_URI = "ui://codex-swarm/dashboard.html";
 export const APP_MIME_TYPE = "text/html;profile=mcp-app";
 const PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"]);
+
+const DASHBOARD_CAPABILITIES = Object.freeze({
+  resetThread: true,
+  discardWorktree: true,
+  modelsByHarness: true,
+  providers: true,
+  telemetry: true,
+  stateRev: true,
+  ifNoneMatchRev: true,
+});
+
+const TOOL_ALLOWED_ACTIONS = Object.freeze({
+  codex_swarm: new Set(["title", "status", "models", "set_tier", "set_concurrency", "delete"]),
+  codex_worker_control: new Set(["model", "interrupt", "kill", "reset_thread"]),
+  codex_swarm_ops: new Set(["channel", "merge_check", "integrate", "prune_worktrees"]),
+  codex_worker_add: new Set(["add"]),
+  swarm: new Set([
+    "title", "status", "models", "set_tier", "set_concurrency", "delete",
+    "add", "model", "interrupt", "kill", "reset_thread",
+    "channel", "merge_check", "integrate", "prune_worktrees",
+  ]),
+});
 
 const S = { type: "string" }, B = { type: "boolean" };
 const I = (minimum, maximum) => ({ type: "integer", minimum, ...(maximum ? { maximum } : {}) });
@@ -47,43 +69,45 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "codex_swarm",
-    "Manage a multi-harness swarm session (codex, claude, pi, omp, dsh): title (create/rename with cwd, contextId, defaultHarness, defaultModel, defaultEffort='medium' or 'max' for omp, defaultPure, tier), status (roster/slots or listAll), models (list models/harnesses, pass harness='codex'|'claude'|'pi'|'omp'|'dsh'), set_tier (resets custom cap), set_concurrency (1..64 or reset=true), or delete (remove swarm + worktrees/threads).",
+    "Manage a multi-harness swarm session (codex, claude, pi, omp, dsh): title (create/rename with cwd, contextId, defaultHarness, defaultModel, defaultModelProvider, defaultEffort, defaultPure, maxPeerWakes, tier), status (roster/slots or listAll), models (list models/providers/harnesses), set_tier, set_concurrency (1..64 or reset=true), or delete (requires explicit swarmId; pass discard=true to wipe unintegrated worktrees).",
     {
       action: { type: "string", enum: ["title", "status", "models", "set_tier", "set_concurrency", "delete"] },
       swarmId: S, contextId: S, title: S, cwd: S, newSwarm: B,
-      defaultHarness: S, harness: S, defaultModel: S, defaultEffort: S, defaultPure: B,
-      tier: S, maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B,
+      defaultHarness: S, harness: S, defaultModel: S, defaultModelProvider: S, modelProvider: S,
+      defaultEffort: S, defaultPure: B, maxPeerWakes: I(1, 50),
+      tier: S, maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B, discard: B,
       listAll: B, all: B,
     },
     ["action"]
   ),
   toolDef(
     "codex_worker_add",
-    `Add worker(s) to a swarm using harness='codex'|'claude'|'pi'|'omp'|'dsh' (default swarm defaultHarness or 'codex'; supports single, n copies 1..${MAX_CONCURRENT_LIMIT}, tasks array/newline list, or same-harness fork). Default effort='medium' (omp defaults to 'max'). Concurrent Git writers auto-isolate into managed worktrees across all harnesses; non-Git writers serialize automatically (override with allowSharedCheckout=true). Set pure=true for clean zero-memory one-shot mode.`,
+    `Add worker(s) to a swarm using harness='codex'|'claude'|'pi'|'omp'|'dsh' (single, n copies 1..${MAX_CONCURRENT_LIMIT}, tasks list, or same-harness fork). Supports modelProvider ('hf'|'ollama'|'lmstudio'|'local' or 'hf/...' model slugs). Concurrent Git writers auto-isolate into managed worktrees; non-Git writers serialize unless allowSharedCheckout=true. Set pure=true for zero-memory one-shot mode.`,
     {
       swarmId: S, contextId: S, name: S, brief: S, role: S, cwd: S,
       harness: S, n: I(1, MAX_CONCURRENT_LIMIT), tasks: S, fork: S, channels: S,
-      workspace: S, sandbox: S, model: S, effort: S,
+      workspace: S, sandbox: S, model: S, modelProvider: S, effort: S,
       pure: B, allowSharedCheckout: B,
     },
     ["name", "brief"]
   ),
   toolDef(
     "codex_worker_control",
-    "Control worker(s): model (hot-swap model/effort preserving thread history), interrupt (stop active turn keeping thread), or kill (permanent termination + worktree/thread cleanup).",
+    "Control worker(s): model (hot-swap model/effort/provider; pass resetThread=true when changing Codex provider), reset_thread (drop stale/policy-blocked thread keeping worktree/board/transcript), interrupt (stop active turn keeping thread), or kill (permanent termination; unintegrated worktrees are safely retained unless discard=true).",
     {
-      action: { type: "string", enum: ["model", "interrupt", "kill"] },
-      swarmId: S, contextId: S, name: S, model: S, effort: S, reason: S,
+      action: { type: "string", enum: ["model", "interrupt", "kill", "reset_thread"] },
+      swarmId: S, contextId: S, name: S, model: S, modelProvider: S, effort: S, reason: S,
+      resetThread: B, discard: B,
     },
     ["action", "name"]
   ),
   toolDef(
     "codex_swarm_ops",
-    "Manage area channels (action='channel', op='create'|'subscribe'|'unsubscribe'|'list'|'archive') or check/integrate managed Git worktrees (action='merge_check'|'integrate', strategy='patch'|'merge', dryRun, includeUntracked, workers=comma-separated names).",
+    "Manage area channels (action='channel', op='create'|'subscribe'|'unsubscribe'|'list'|'archive') or managed Git worktrees (action='merge_check'|'integrate'|'prune_worktrees', strategy='patch'|'merge', dryRun, includeUntracked, force, workers=comma-separated names).",
     {
-      action: { type: "string", enum: ["channel", "merge_check", "integrate"] },
+      action: { type: "string", enum: ["channel", "merge_check", "integrate", "prune_worktrees"] },
       swarmId: S, contextId: S, op: S, channel: S, name: S, topic: S, fromSeq: I(1),
-      workers: S, dryRun: B, includeUntracked: B, strategy: S,
+      workers: S, dryRun: B, includeUntracked: B, strategy: S, force: B,
     },
     ["action"]
   ),
@@ -137,19 +161,26 @@ export const TOOLS = [
       },
     }
   ),
-  toolDef("app_get_state", "Fetch dashboard state snapshot (app-only).", { swarmId: S, contextId: S, swarmLimit: I(1, 200) }, null, { _meta: APP_ONLY }),
+  toolDef("app_get_state", "Fetch dashboard state snapshot (app-only).", { swarmId: S, contextId: S, swarmLimit: I(1, 200), ifNoneMatchRev: S }, null, { _meta: APP_ONLY }),
   toolDef("app_read_worker", "Fetch live streaming output, transcript, and optional Git snapshot for one worker (app-only).", { swarmId: S, name: S, includeGit: B }, ["name"], { _meta: APP_ONLY }),
   toolDef("app_post_message", "Post a coordinator board message from the dashboard UI (app-only).", { swarmId: { type: "string", minLength: 1 }, channel: S, text: S }, ["swarmId", "text"], { _meta: APP_ONLY }),
-  toolDef("app_worker_action", "Kill, interrupt, or hot-swap model/effort for a worker from the dashboard UI (app-only).", {
+  toolDef("app_worker_action", "Kill, interrupt, reset thread, or hot-swap model/effort/provider for a worker from the dashboard UI (app-only).", {
     swarmId: { type: "string", minLength: 1 },
-    action: { type: "string", enum: ["kill", "model", "interrupt"] },
-    name: S, model: { type: ["string", "null"] }, effort: { type: ["string", "null"] },
+    action: { type: "string", enum: ["kill", "model", "interrupt", "reset_thread"] },
+    name: S, model: { type: ["string", "null"] }, modelProvider: { type: ["string", "null"] },
+    effort: { type: ["string", "null"] }, discard: B, reason: S, resetThread: B,
   }, ["swarmId", "action", "name"], { _meta: APP_ONLY }),
   toolDef("app_set_tier", "Update global concurrency quota tier from the dashboard UI (app-only).", { tier: QUOTA_TIER }, ["tier"], { _meta: APP_ONLY }),
   toolDef("app_set_concurrency", "Update custom global concurrency cap (1..64) or reset to tier default from the dashboard UI (app-only).", {
     maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B,
   }, null, { _meta: APP_ONLY }),
-  toolDef("app_delete_swarm", "Delete a swarm session and clean up its workers/worktrees from the dashboard UI (app-only).", { swarmId: { type: "string", minLength: 1 } }, ["swarmId"], { _meta: APP_ONLY }),
+  toolDef("app_delete_swarm", "Delete a swarm session and clean up its workers/worktrees from the dashboard UI (app-only).", {
+    swarmId: { type: "string", minLength: 1 }, contextId: S, discard: B,
+  }, ["swarmId"], { _meta: APP_ONLY }),
+  toolDef("app_get_telemetry", "Fetch telemetry summary or compact historical logs from the dashboard UI (app-only).", {
+    action: { type: "string", enum: ["summary", "compact"] },
+    days: I(0, 365), dryRun: B, minBytes: I(1024),
+  }, null, { _meta: APP_ONLY }),
   toolDef("app_get_rules", "Fetch personal custom swarm rules from rules/AGENTS.local.md (app-only).", {}, null, { _meta: APP_ONLY }),
   toolDef("app_save_rules", "Save, add, or reset personal custom swarm rules in rules/AGENTS.local.md from the dashboard UI (app-only).", {
     content: S, action: S, rule: S, title: S, scope: S,
@@ -212,15 +243,35 @@ function computeUsageSummary(members) {
   };
 }
 
-export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 60 } = {}) {
+export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 60, ifNoneMatchRev = null } = {}) {
   const quotaTier = getQuotaTierConfig(runtime.dataDir);
   const maxConcurrentConfig = getMaxConcurrentConfig(runtime.dataDir, quotaTier);
   const maxConcurrent = maxConcurrentConfig.maxConcurrent;
   const activeSwarmId = runtime.board.getActiveSwarmId();
   const sel = runtime.board.selectSwarm({ swarmId, contextId });
   const session = sel.session;
-  const allSwarms = runtime.board.listSwarms();
   const limit = Number.isInteger(swarmLimit) && swarmLimit > 0 ? swarmLimit : 60;
+  const slots = runtime.slots.stats();
+  const stall = session ? runtime.getStallState(session.swarmId) : null;
+  const globalRev = runtime.board.getStateRev?.() ?? 0;
+  const sessionRev = session ? (runtime.board.getStateRev?.(session.swarmId) ?? session.stateRev ?? 0) : 0;
+  const wtRev = session ? (runtime.getWorktreeOverviewRev?.(session.swarmId) ?? 0) : 0;
+  const modelsRev = runtime.getModelsRev?.() ?? 0;
+  const queueSig = slots.queued > 0 && Array.isArray(runtime.slots.waiters)
+    ? runtime.slots.waiters.map((w) => w.reason || "").join(",")
+    : "";
+  const stateRev = `v8:${globalRev}:${sessionRev}:${sel.selectionSource}:${session?.swarmId || "-"}:${sel.contextSwarmId || "-"}:${activeSwarmId || "-"}:${slots.active}/${slots.max}/${slots.queued}/${queueSig}:${quotaTier.id}:${maxConcurrent}:${limit}:${wtRev}:${modelsRev}:${stall ? `${stall.dormant ? 1 : 0}/${stall.alertCount}` : "-"}`;
+
+  if (ifNoneMatchRev !== undefined && ifNoneMatchRev !== null && String(ifNoneMatchRev) === stateRev) {
+    return {
+      unchanged: true,
+      stateRev,
+      schemaVersion: 7,
+      generatedAt: new Date().toISOString(),
+    };
+  }
+
+  const allSwarms = runtime.board.listSwarms();
   const includedIds = new Set([session?.swarmId, sel.contextSwarmId].filter(Boolean));
   const swarms = [];
   for (const s of allSwarms) {
@@ -259,12 +310,14 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
       ...usageMeta,
       plan: runtime.board.loadPlan(session.swarmId),
       worktreeOverview,
-      stallState: runtime.getStallState(session.swarmId),
+      stallState: stall,
     };
   }
-  const slots = runtime.slots.stats();
   return {
     schemaVersion: 7,
+    serverVersion: SERVER_VERSION,
+    stateRev,
+    capabilities: DASHBOARD_CAPABILITIES,
     generatedAt: new Date().toISOString(),
     slots,
     maxConcurrent,
@@ -272,6 +325,7 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
     quotaTier,
     quotaTiers: listQuotaTiers(),
     harnesses: runtime.getHarnesses(),
+    providers: runtime.getProviders(),
     fleet,
     recentAlerts: alerts,
     activeSwarmId,
@@ -286,6 +340,7 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
     swarms,
     currentSwarm,
     models: runtime.getCachedModels(),
+    modelsByHarness: runtime.getModelsByHarness(),
   };
 }
 
@@ -310,6 +365,27 @@ export function buildWorkerDetail(runtime, { swarmId, name, includeGit = true } 
   };
 }
 
+export async function buildWorkerDetailAsync(runtime, { swarmId, name, includeGit = true } = {}) {
+  const session = runtime.board.resolveSwarm(swarmId), member = session.members[name];
+  if (!member) throw new Error(`Member "@${name}" not found in swarm "${session.swarmId}".`);
+  let git = null;
+  if (includeGit !== false) {
+    try { git = await captureGitSnapshotAsync(member.workspace || session.meta.cwd); } catch {}
+  }
+  const { threadId: _t, threadPendingDelete: _p, ...safe } = member;
+  return {
+    swarmId: session.swarmId,
+    member: {
+      ...safe,
+      queued: runtime.isWorkerQueued(session.swarmId, name),
+      queueReason: safe.queueReason || runtime.slots.queueReasonFor(`${session.swarmId}:${name}`),
+    },
+    liveText: runtime.getLiveText(session.swarmId, name),
+    transcript: runtime.board.readTranscript(session.swarmId, name, 120),
+    git,
+  };
+}
+
 function formatCursorRow(m) {
   const state = m.retrying ? `retrying(${m.retryCount})` : m.queued ? `${m.state}(queued${m.queueReason ? `:${m.queueReason}` : ""})` : m.state;
   const parked = m.parked_on ? `${m.parked_on.mode}@#${m.parked_on.since}` : "-";
@@ -317,10 +393,13 @@ function formatCursorRow(m) {
   const ws = m.workspace?.mode === "worktree" ? ` ${m.autoWorktree ? "auto-wt" : "wt"}:${m.workspace.branch || "detached"}` : "";
   const harnessTag = m.role === "coordinator" ? "" : ` harness=${m.harness || "codex"}`;
   const pureTag = m.pure ? " pure" : "";
-  const mdl = `${m.resolvedModel || m.model || "default"}${m.effort ? `/${m.effort}` : ""}`;
+  const policyTag = m.policyBlocked ? " [policy]" : "";
+  const baseMdl = m.resolvedModel || m.model || "default";
+  const provMdl = m.modelProvider && !String(baseMdl).startsWith(`${m.modelProvider}/`) ? `${m.modelProvider}/${baseMdl}` : baseMdl;
+  const mdl = `${provMdl}${m.effort ? `/${m.effort}` : ""}`;
   const err = m.lastError ? ` !${m.lastError.code}` : "";
   const act = m.lastActivity ? ` | ${m.lastActivity.replace(/\n/g, " ").slice(0, 90)}` : "";
-  return `- @${m.name} [${state}]${harnessTag} model=${mdl}${pureTag} ch=[${m.channels.join(",")}]${ws} parked=${parked} read=#${m.read_seq || 0} post=${lastPost}${err}${act}`;
+  return `- @${m.name} [${state}]${harnessTag} model=${mdl}${pureTag}${policyTag} ch=[${m.channels.join(",")}]${ws} parked=${parked} read=#${m.read_seq || 0} post=${lastPost}${err}${act}`;
 }
 
 const formatPosts = (posts) =>
@@ -335,11 +414,15 @@ function formatSlotHeader({ quotaTier, maxConcurrentConfig, slots }) {
   return `Tier: ${quotaTier.id} (${capLabel}) | Slots: ${slots.active}/${slots.max}${slots.queued ? ` (+${slots.queued} queued)` : ""}`;
 }
 
-async function handleSwarmTool(runtime, args) {
+async function handleSwarmTool(runtime, args, toolName = "swarm") {
+  const allowed = TOOL_ALLOWED_ACTIONS[toolName];
+  if (allowed && !allowed.has(args.action)) {
+    throw new Error(`Unsupported ${toolName} action "${args.action}" (allowed: ${[...allowed].join(", ")}).`);
+  }
   switch (args.action) {
     case "title": {
       const meta = runtime.setTitle({ ...args, quotaTier: args.quotaTier ?? args.tier });
-      return `Swarm "${meta.title}" (${meta.swarmId})\ncwd: ${meta.cwd}\ndefaultHarness: ${meta.defaultHarness || "codex"}${meta.defaultPure ? "\ndefaultPure: true (zero-memory)" : ""}${meta.contextId ? `\ncontextId: ${meta.contextId}` : ""}`;
+      return `Swarm "${meta.title}" (${meta.swarmId})\ncwd: ${meta.cwd}\ndefaultHarness: ${meta.defaultHarness || "codex"}${meta.defaultModelProvider ? `\ndefaultModelProvider: ${meta.defaultModelProvider}` : ""}${meta.defaultModel ? `\ndefaultModel: ${meta.defaultModel}` : ""}${meta.defaultPure ? "\ndefaultPure: true (zero-memory)" : ""}${meta.maxPeerWakes ? `\nmaxPeerWakes: ${meta.maxPeerWakes}` : ""}${meta.contextId ? `\ncontextId: ${meta.contextId}` : ""}`;
     }
     case "status": {
       const st = runtime.getStatus(args.swarmId, { contextId: args.contextId, listAll: Boolean(args.listAll) });
@@ -355,30 +438,44 @@ async function handleSwarmTool(runtime, args) {
       return [slotLine, hdr, chLine, ...(wtLine ? [wtLine] : []), ...st.members.map(formatCursorRow)].join("\n");
     }
     case "models": {
-      const res = await runtime.listModels({ all: Boolean(args.all), harness: args.harness || null });
+      const res = await runtime.listModels({ all: Boolean(args.all), harness: args.harness || null, modelProvider: args.modelProvider || null });
       const hSummary = res.harnesses
         ? Object.values(res.harnesses).map((h) => `${h.id}:${h.available ? "ready" : "missing"}`).join(", ")
         : "";
+      const pSummary = Array.isArray(res.providers) && res.providers.length
+        ? res.providers.map((p) => `${p.id}:${p.configured ? (p.kind === "remote" ? "ready" : "opt-in") : "no-token"}`).join(", ")
+        : "";
       const lines = [
         ...(hSummary ? [`Harnesses: ${hSummary}`] : []),
-        `Default model (${res.harness || "codex"}): ${res.defaultModel || "(default)"}`,
+        ...(pSummary ? [`Providers: ${pSummary}`] : []),
+        `Default model (${res.harness || "codex"}${res.modelProvider ? `/${res.modelProvider}` : ""}): ${res.defaultModel || res.defaultLabel || "(default)"}`,
       ];
       if (res.error) lines.push(`Note: ${res.error}`);
       if (res.rateLimits) lines.push(`Rate limits: ${JSON.stringify(res.rateLimits)}`);
       else if (res.quotaNote) lines.push(`Quota note: ${res.quotaNote}`);
       for (const m of res.models || []) {
-        lines.push(`- ${m.slug}${m.isDefault ? " (default)" : ""}${m.isGroup ? " [group]" : ""}${m.reasoningLevels?.length ? ` effort=[${m.reasoningLevels.join(",")}]` : ""}`);
+        lines.push(`- ${m.slug}${m.isDefault ? " (default)" : ""}${m.isGroup ? " [group]" : ""}${m.modelProvider ? ` [provider=${m.modelProvider}]` : ""}${m.reasoningLevels?.length ? ` effort=[${m.reasoningLevels.join(",")}]` : ""}`);
       }
       return lines.join("\n");
     }
     case "add": {
-      const res = runtime.addWorkers(args.swarmId, "coordinator", args);
-      const rows = res.members.map((m, i) => `- @${m.name} (#${res.briefSeqs[i]} in #${res.channel}) harness=${m.harness || "codex"} sandbox=${m.sandbox}${m.pure ? " pure" : ""}${m.workspace?.mode === "worktree" ? ` ${m.autoWorktree ? "auto-wt" : "wt"}=${m.workspace.branch}` : ""}${m.forkParent ? ` fork=${m.forkParent}` : ""}`);
+      const res = await runtime.addWorkersAsync(args.swarmId, "coordinator", args);
+      const rows = res.members.map((m, i) => `- @${m.name} (#${res.briefSeqs[i]} in #${res.channel}) harness=${m.harness || "codex"}${m.modelProvider ? ` provider=${m.modelProvider}` : ""} sandbox=${m.sandbox}${m.pure ? " pure" : ""}${m.workspace?.mode === "worktree" ? ` ${m.autoWorktree ? "auto-wt" : "wt"}=${m.workspace.branch}` : ""}${m.forkParent ? ` fork=${m.forkParent}` : ""}`);
       return [`Added ${res.members.length} worker(s) to swarm ${res.swarmId}:`, ...rows].join("\n");
     }
     case "model": {
-      const res = runtime.switchModel(args.swarmId, "coordinator", args);
-      return `Switched model for [${res.updated.join(", ")}] in ${res.swarmId} -> ${res.model || "default"}${res.effort ? ` (effort=${res.effort})` : ""}`;
+      const res = runtime.switchModel(args.swarmId, "coordinator", { ...args, resetThread: Boolean(args.resetThread) });
+      const provTag = res.modelProvider ? `${res.modelProvider}/` : "";
+      const resetNote = res.threadReset?.length ? ` (reset thread for: ${res.threadReset.join(", ")})` : "";
+      return `Switched model for [${res.updated.join(", ")}] in ${res.swarmId} -> ${provTag}${res.model || "default"}${res.effort ? ` (effort=${res.effort})` : ""}${resetNote}`;
+    }
+    case "reset_thread": {
+      const res = await runtime.resetThread(args.swarmId, "coordinator", args);
+      const provTag = res.modelProvider ? `${res.modelProvider}/` : "";
+      return {
+        text: `Reset thread for [${res.reset.join(", ")}] in ${res.swarmId} (model=${provTag}${res.model || "default"}${res.effort ? `, effort=${res.effort}` : ""}; worktree/board/transcript preserved).`,
+        structuredContent: res,
+      };
     }
     case "interrupt": {
       const res = await runtime.interruptWorker(args.swarmId, "coordinator", args);
@@ -392,16 +489,28 @@ async function handleSwarmTool(runtime, args) {
       return `Channel ${args.op} ok: ${JSON.stringify(res)}`;
     }
     case "kill": {
-      const res = await runtime.killWorkers(args.swarmId, "coordinator", args);
+      const res = await runtime.killWorkers(args.swarmId, "coordinator", {
+        name: args.name, contextId: args.contextId ?? null, discard: Boolean(args.discard),
+      });
       const orphan = res.orphanedHelpers.length ? `\nNote: orphaned helpers still live: ${res.orphanedHelpers.map((n) => `@${n}`).join(", ")}` : "";
-      return `Killed [${res.killed.join(", ")}] in ${res.swarmId}${orphan}`;
+      const retained = res.retainedWorktrees?.length
+        ? `\nRetained unintegrated worktree(s): ${res.retainedWorktrees.map((w) => `${w.name} (${w.reason}${w.worktreeRoot ? ` at ${w.worktreeRoot}` : ""})`).join("; ")}. Pass discard=true or use codex_swarm_ops{action:"prune_worktrees", force:true} to discard.`
+        : "";
+      return {
+        text: `Killed [${res.killed.join(", ")}] in ${res.swarmId}${orphan}${retained}`,
+        structuredContent: res,
+      };
     }
     case "merge_check": {
-      const report = runtime.runMergeCheck(args.swarmId, args);
+      const report = await runtime.runMergeCheckAsync(args.swarmId, args);
       return { text: JSON.stringify(report, null, 2), structuredContent: report };
     }
     case "integrate": {
-      const report = runtime.runIntegrate(args.swarmId, args);
+      const report = await runtime.runIntegrateAsync(args.swarmId, args);
+      return { text: JSON.stringify(report, null, 2), structuredContent: report };
+    }
+    case "prune_worktrees": {
+      const report = await runtime.pruneWorktrees(args.swarmId ?? null, { force: Boolean(args.force), contextId: args.contextId ?? null });
       return { text: JSON.stringify(report, null, 2), structuredContent: report };
     }
     case "set_tier": {
@@ -419,20 +528,27 @@ async function handleSwarmTool(runtime, args) {
       const res = runtime.setConcurrency(args.reset ? null : args.maxConcurrent);
       const cfg = res.maxConcurrentConfig;
       const mode = cfg.source === "settings" ? `custom cap ${res.maxConcurrent}` : cfg.source === "env" ? `env cap ${res.maxConcurrent}` : `tier default ${res.maxConcurrent} (${res.quotaTier.id})`;
+      const warn = cfg.envWarning ? ` (warning: ${cfg.envWarning})` : "";
       return {
-        text: `Global concurrency limit: ${mode}`,
+        text: `Global concurrency limit: ${mode}${warn}`,
         structuredContent: res,
       };
     }
     case "delete": {
-      const res = await runtime.deleteSwarm(args.swarmId);
+      if (typeof args.swarmId !== "string" || !args.swarmId.trim()) {
+        throw new Error("swarmId is required for action='delete' (refusing to guess the active swarm).");
+      }
+      const res = await runtime.deleteSwarm(args.swarmId, { contextId: args.contextId ?? null, discard: Boolean(args.discard) });
+      const retained = res.retainedWorktrees?.length
+        ? ` | retained ${res.retainedWorktrees.length} unintegrated worktree(s)`
+        : "";
       return {
-        text: `Deleted swarm ${res.deleted}${res.nextActiveSwarmId ? ` (active -> ${res.nextActiveSwarmId})` : " (no swarms remaining)"}`,
+        text: `Deleted swarm ${res.deleted}${res.nextActiveSwarmId ? ` (active -> ${res.nextActiveSwarmId})` : " (no swarms remaining)"}${retained}`,
         structuredContent: res,
       };
     }
     default:
-      throw new Error(`Unsupported swarm action "${args.action}".`);
+      throw new Error(`Unsupported ${toolName} action "${args.action}".`);
   }
 }
 
@@ -493,8 +609,8 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
     case "codex_swarm":
     case "codex_worker_control":
     case "codex_swarm_ops":
-    case "swarm": return handleSwarmTool(runtime, args);
-    case "codex_worker_add": return handleSwarmTool(runtime, { ...args, action: "add" });
+    case "swarm": return handleSwarmTool(runtime, args, name);
+    case "codex_worker_add": return handleSwarmTool(runtime, { ...args, action: "add" }, "codex_worker_add");
     case "codex_post_message":
     case "post_message": {
       const res = runtime.postMessage(args.swarmId, { agent: "coordinator", channel: args.channel, text: args.text, contextId: args.contextId });
@@ -503,6 +619,7 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
         res.steered.length && `steered=${res.steered.join(",")}`,
         res.queued.length && `queued=${res.queued.join(",")}`,
         res.skippedPure?.length && `skippedPure=${res.skippedPure.join(",")}`,
+        res.skippedPolicy?.length && `skippedPolicy=${res.skippedPolicy.join(",")}`,
         res.circuitBroken?.length && `circuitBroken=${res.circuitBroken.join(",")}`,
       ].filter(Boolean).join(" ");
       return `Posted #${res.post.seq} in #${res.post.channel} (${res.swarmId})${notes ? ` | ${notes}` : ""}`;
@@ -569,10 +686,11 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
     }
     case "app_get_state": {
       const state = buildDashboardState(runtime, args);
+      if (state.unchanged) return { text: `State unchanged (${state.stateRev})`, structuredContent: state };
       return { text: `State (${state.slots.active}/${state.slots.max} slots)`, structuredContent: state };
     }
     case "app_read_worker": {
-      const detail = buildWorkerDetail(runtime, { swarmId: args.swarmId, name: args.name, includeGit: args.includeGit });
+      const detail = await buildWorkerDetailAsync(runtime, { swarmId: args.swarmId, name: args.name, includeGit: args.includeGit });
       return { text: `Worker @${detail.member.name} [${detail.member.state}]`, structuredContent: detail };
     }
     case "app_post_message": {
@@ -580,10 +698,11 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       return { text: `Posted #${res.post.seq}`, structuredContent: res };
     }
     case "app_worker_action": {
-      const res = args.action === "kill" ? await runtime.killWorkers(args.swarmId, "coordinator", { name: args.name })
+      const res = args.action === "kill" ? await runtime.killWorkers(args.swarmId, "coordinator", { name: args.name, discard: Boolean(args.discard) })
         : args.action === "interrupt" ? await runtime.interruptWorker(args.swarmId, "coordinator", { name: args.name })
-          : args.action === "model" ? runtime.switchModel(args.swarmId, "coordinator", args)
-            : (() => { throw new Error(`Unsupported app_worker_action "${args.action}".`); })();
+          : args.action === "model" ? runtime.switchModel(args.swarmId, "coordinator", { ...args, resetThread: Boolean(args.resetThread) })
+            : args.action === "reset_thread" ? await runtime.resetThread(args.swarmId, "coordinator", args)
+              : (() => { throw new Error(`Unsupported app_worker_action "${args.action}".`); })();
       return { text: `${args.action} @${args.name} ok`, structuredContent: res };
     }
     case "app_set_tier": {
@@ -598,8 +717,24 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       return { text: `Global concurrency cap: ${res.maxConcurrent}`, structuredContent: res };
     }
     case "app_delete_swarm": {
-      const res = await runtime.deleteSwarm(args.swarmId);
+      const res = await runtime.deleteSwarm(args.swarmId, { contextId: args.contextId ?? null, discard: Boolean(args.discard) });
       return { text: `Deleted swarm ${res.deleted}`, structuredContent: res };
+    }
+    case "app_get_telemetry": {
+      const action = args.action || "summary";
+      if (action === "compact") {
+        const res = compactHistoricalLogs(runtime.dataDir, { minBytes: args.minBytes ?? undefined, dryRun: Boolean(args.dryRun) });
+        const mb = (b) => `${(b / (1024 * 1024)).toFixed(2)} MB`;
+        return {
+          text: `${res.dryRun ? "[dry-run] " : ""}Compacted ${res.compressed} transcript/event + ${res.opsCompressed || 0} ops file(s), saved ${mb(res.savedBytes)}.`,
+          structuredContent: res,
+        };
+      }
+      if (action === "summary") {
+        const summary = summarizeTelemetry(runtime.dataDir, { days: args.days ?? 7, includeBackfill: true });
+        return { text: formatTelemetrySummary(summary), structuredContent: summary };
+      }
+      throw new Error(`Unsupported app_get_telemetry action "${action}".`);
     }
     case "app_get_rules": {
       const res = getCustomRules(rulesOptionsFor(runtime));
@@ -622,15 +757,22 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
 
 async function executeToolTracked(runtime, name, rawArgs = {}, opts = {}) {
   const start = Date.now();
-  const skipLog = name === "codex_telemetry" || name === "swarm_telemetry";
+  const skipTelemetryTool = name === "codex_telemetry" || name === "swarm_telemetry" || name === "app_get_telemetry";
   try {
     const raw = await executeTool(runtime, name, rawArgs, opts);
-    if (!skipLog) {
+    const durationMs = Date.now() - start;
+    const isFastPoll = (name === "app_get_state" || name === "app_read_worker") && durationMs < 500;
+    if (!skipTelemetryTool && !isFastPoll) {
       const text = typeof raw === "string" ? raw : (raw?.text || "");
-      const sc = raw && typeof raw === "object" ? raw.structuredContent : null;
+      const sc = raw && typeof raw === "object" ? raw.structuredContent : undefined;
+      const resultPayload = sc !== undefined
+        ? { content: [{ type: "text", text }], isError: false, structuredContent: sc }
+        : { content: [{ type: "text", text }], isError: false };
+      let wireBytes = null;
+      try { wireBytes = Buffer.byteLength(JSON.stringify(resultPayload), "utf8"); } catch {}
       recordOpTelemetry(runtime.dataDir, {
         tool: name,
-        durationMs: Date.now() - start,
+        durationMs,
         ok: true,
         args: rawArgs,
         resultMeta: sc && typeof sc === "object" ? {
@@ -643,18 +785,25 @@ async function executeToolTracked(runtime, name, rawArgs = {}, opts = {}) {
           overlapCount: Array.isArray(sc.overlaps) ? sc.overlaps.length : undefined,
         } : {},
         responseBytes: Buffer.byteLength(text, "utf8"),
+        wireBytes,
       });
     }
     return raw;
   } catch (err) {
-    if (!skipLog) {
+    const durationMs = Date.now() - start;
+    if (!skipTelemetryTool) {
+      const errMsg = err?.message || String(err);
+      let wireBytes = null;
+      try { wireBytes = Buffer.byteLength(JSON.stringify({ content: [{ type: "text", text: `Error: ${errMsg}` }], isError: true }), "utf8"); } catch {}
       recordOpTelemetry(runtime.dataDir, {
         tool: name,
-        durationMs: Date.now() - start,
+        durationMs,
         ok: false,
         errorCode: err?.code || "ERROR",
+        errorMessage: errMsg,
         args: rawArgs,
         responseBytes: 0,
+        wireBytes,
       });
     }
     throw err;
@@ -674,7 +823,7 @@ export function startMcpServer(dataDir) {
   const shutdown = async (immediate = false) => {
     if (closing) return;
     closing = true;
-    const force = setTimeout(() => process.exit(0), 500);
+    const force = setTimeout(() => process.exit(0), 3500);
     force.unref?.();
     await runtime.close().catch(() => {});
     if (immediate) return process.exit(0);
@@ -795,7 +944,11 @@ async function runCli(dataDir, argv) {
   }
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try { return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href; }
+  catch { return false; }
+})();
 if (isMain) {
   const rawArgs = process.argv.slice(2);
   const dataDir = resolveDataDir(parseDataDirArg(rawArgs));
