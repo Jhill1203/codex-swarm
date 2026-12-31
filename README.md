@@ -38,7 +38,7 @@ Codex Swarm is an Antigravity plugin for orchestrating parallel local peer worke
 
 ```bash
 npm --prefix ui run build
-node --experimental-vm-modules --test tests/v06.test.mjs tests/v07-multi-harness.test.mjs tests/v07-dsh.test.mjs tests/v07-rules.test.mjs tests/v08-providers.test.mjs tests/v08-telemetry.test.mjs tests/v08-cross-swarm.test.mjs
+node --experimental-vm-modules --test tests/v06.test.mjs tests/v07-multi-harness.test.mjs tests/v07-dsh.test.mjs tests/v07-rules.test.mjs tests/v08-providers.test.mjs tests/v08-telemetry.test.mjs tests/v08-cross-swarm.test.mjs tests/v08-upgrade.test.mjs
 ```
 
 On POSIX shells (bash/zsh), you can also run the v0.8 suite directly with `node --experimental-vm-modules --test tests/v08-*.test.mjs`.
