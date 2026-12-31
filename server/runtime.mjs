@@ -12,6 +12,7 @@ import {
 } from "./app-server.mjs";
 import { BoardBridge } from "./board-bridge.mjs";
 import { BoardStore, validateChannel, validateName } from "./board.mjs";
+import { CrossSwarmBridge, parseCrossSwarmMentions, readNativeSwarmSnapshot } from "./cross-swarm.mjs";
 import { ClaudeDriver } from "./drivers/claude-driver.mjs";
 import { DshDriver } from "./drivers/dsh-driver.mjs";
 import { detectHarnesses, HARNESS_META, HARNESSES, normalizeHarness } from "./drivers/index.mjs";
@@ -192,6 +193,7 @@ export class SwarmRuntime {
     this.rulesFile = opts.rulesFile ? path.resolve(opts.rulesFile) : null;
     this.board = new BoardStore(this.dataDir, { normalizeOnLoad: !this.cliMode });
     this.slots = new CrossProcessSlotPool(this.dataDir);
+    this.crossSwarm = opts.crossSwarm || new CrossSwarmBridge({ appDataDir: opts.appDataDir });
     this.appServer = opts.appServer || new AppServerClient({
       codexBin: opts.codexBin, codexHome: opts.codexHome, onToolCall: (p) => this._handleDynamicToolCall(p),
       envProvider: () => this._providerSpawnEnv(),
@@ -216,7 +218,7 @@ export class SwarmRuntime {
     Object.assign(this, {
       threadIndex: new Map(), workers: new Map(), coordWaiters: new Map(),
       stallState: new Map(), stallTimers: new Map(), closed: false, _cachedModels: null,
-      _wtOverview: new Map(), _wtOverviewRev: new Map(), _harnessModels: new Map(), _modelsByHarnessCache: null,
+      _wtOverview: new Map(), _wtOverviewRev: new Map(), _nativeRev: new Map(), _harnessModels: new Map(), _modelsByHarnessCache: null,
       _modelsRev: 0, _doneCompressed: new Set(), _hungWarned: new Set(),
     });
     for (const s of this.board.sessions.values()) {
@@ -269,6 +271,19 @@ export class SwarmRuntime {
   _bindEvents() {
     this.board.on("post", ({ swarmId, post }) => {
       if (this.cliMode) return;
+      const session = this.board.sessions.get(swarmId);
+      if (session) {
+        try {
+          const out = this.crossSwarm.enqueueOutbound(session.dir, {
+            codexSeq: post.seq, fromAgent: post.agent, channel: post.channel,
+            text: post.text, kind: post.kind, origin: post.origin || null, requireLinked: true,
+          });
+          if (out?.queued && out.entries?.length) {
+            this._bumpNativeRev(swarmId);
+            if (this._lastRouting) this._lastRouting.nativeOutboxQueued = (this._lastRouting.nativeOutboxQueued || 0) + out.entries.length;
+          }
+        } catch {}
+      }
       if (post.kind !== "stall") this._ensureStallTimer(swarmId);
       if (post.kind !== "brief") this._routePost(swarmId, post);
       if (post.agent === "coordinator") this._maybeCompressOnDone(swarmId);
@@ -496,6 +511,92 @@ export class SwarmRuntime {
   getCachedModels() { return this._cachedModels || this._localModels().models; }
   getModelsRev() { return this._modelsRev; }
   getWorktreeOverviewRev(swarmId) { return this._wtOverviewRev.get(swarmId) || 0; }
+  getNativeRev(swarmId) { return this._nativeRev.get(swarmId) || 0; }
+  _bumpNativeRev(swarmId) { this._nativeRev.set(swarmId, (this._nativeRev.get(swarmId) || 0) + 1); }
+
+  _doesPostNeedNativeRelay(session, post) {
+    if (!session || !post) return false;
+    if (post.kind === "federated" || post.origin?.system === "antigravity") return false;
+    if (post.agent === "coordinator" || String(post.agent || "").startsWith("agy:")) return false;
+    const m = parseCrossSwarmMentions(post.text);
+    if (!m.toNative.length && !m.toNativeAll) return false;
+    try { return Boolean(this.crossSwarm.getLink(session.dir)); } catch { return false; }
+  }
+
+  getNativeSwarmPlan(session) {
+    if (!session) return null;
+    let link;
+    try { link = this.crossSwarm.getLink(session.dir); } catch { return null; }
+    if (!link?.nativeSwarmDir) return null;
+    let snap;
+    try { snap = readNativeSwarmSnapshot(link.nativeSwarmDir, { maxPosts: 0 }); } catch { return null; }
+    const raw = snap?.plan;
+    const isObj = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+    if (!isObj(raw)) return null;
+    const g = raw.goal;
+    const goal = typeof g === "string" && g.trim() ? { title: g.trim(), line: "" }
+      : isObj(g) && typeof g.title === "string" && g.title.trim() ? { title: g.title.trim(), line: typeof g.line === "string" ? g.line.trim() : "" } : null;
+    if (!goal || !isObj(raw.tasks) || !Array.isArray(raw.threads)) return null;
+    if (raw.threads.some((t) => !isObj(t) || typeof t.title !== "string" || !Array.isArray(t.tasks))) return null;
+    return {
+      goal,
+      tasks: Object.fromEntries(Object.entries(raw.tasks).filter(([, v]) => typeof v === "string")),
+      threads: raw.threads.map((t, i) => ({
+        id: typeof t.id === "string" ? t.id : `thread-${i + 1}`,
+        title: t.title,
+        goal: typeof t.goal === "string" ? t.goal : "",
+        tasks: t.tasks.filter((x) => typeof x === "string"),
+      })),
+    };
+  }
+
+  linkNativeSwarm(swarmId, { conversationId, nativeSwarmDir, channel = "main", mirrorAll = false, appDataDir, fromSeq, contextId = null } = {}) {
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    const ch = typeof channel === "string" && channel.trim() ? channel.trim().replace(/^#+/, "").toLowerCase() : "main";
+    assert(session.channels[ch] && !session.channels[ch].archived, `Channel "#${ch}" does not exist or is archived.`);
+    const res = this.crossSwarm.link(session.dir, { conversationId, nativeSwarmDir, channel: ch, mirrorAll: Boolean(mirrorAll), appDataDir, fromSeq });
+    this._bumpNativeRev(session.swarmId);
+    return { swarmId: session.swarmId, ...res };
+  }
+
+  unlinkNativeSwarm(swarmId, { contextId = null } = {}) {
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    const res = this.crossSwarm.unlink(session.dir);
+    this._bumpNativeRev(session.swarmId);
+    return { swarmId: session.swarmId, ...res };
+  }
+
+  getNativeSwarmStatus(swarmId, { maxPosts = 100, contextId = null } = {}) {
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    return { swarmId: session.swarmId, ...this.crossSwarm.getStatus(session.dir, { maxPosts }) };
+  }
+
+  syncNativeSwarm(swarmId, { limit, mirrorAll, channel, useCoordinatorAgent = false, contextId = null } = {}) {
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    if (channel !== undefined && channel !== null && String(channel).trim() !== "") {
+      const ch = String(channel).trim().replace(/^#+/, "").toLowerCase();
+      assert(session.channels[ch] && !session.channels[ch].archived, `Channel "#${ch}" does not exist or is archived.`);
+    }
+    const res = this.crossSwarm.syncInbound(
+      session.dir,
+      ({ agent, channel: ch, text, kind, origin }) => this.postMessage(session.swarmId, { agent, channel: ch, text, kind, origin }),
+      { limit, mirrorAll, channel, useCoordinatorAgent: Boolean(useCoordinatorAgent) },
+    );
+    this._bumpNativeRev(session.swarmId);
+    return { swarmId: session.swarmId, ...res };
+  }
+
+  pullNativeOutbox(swarmId, { afterId = 0, includeAcked = false, limit = 50, contextId = null } = {}) {
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    return { swarmId: session.swarmId, ...this.crossSwarm.pullOutbox(session.dir, { afterId, includeAcked: Boolean(includeAcked), limit }) };
+  }
+
+  ackNativeOutbox(swarmId, { upToId, ids, contextId = null } = {}) {
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    const res = this.crossSwarm.ackOutbox(session.dir, { upToId, ids });
+    this._bumpNativeRev(session.swarmId);
+    return { swarmId: session.swarmId, ...res };
+  }
 
   /** Dashboard model catalog grouped by harness (cached; never spawns blocking probes on the poll path). */
   getModelsByHarness() {
@@ -1063,6 +1164,7 @@ export class SwarmRuntime {
     this.bridge.revokeSwarm(id);
     this._wtOverview.delete(id);
     this._wtOverviewRev.delete(id);
+    this._nativeRev.delete(id);
     this._doneCompressed.delete(id);
     for (const wk of [...this._hungWarned]) if (wk.startsWith(`${id}:`)) this._hungWarned.delete(wk);
     // Only wipe the swarm's worktree root when explicitly discarding; otherwise retained (unintegrated) work survives.
@@ -1094,13 +1196,13 @@ export class SwarmRuntime {
     if (parent?.threadPendingDelete && parent.threadId) await this._tryDeleteThreadTree(swarmId, parent);
   }
 
-  postMessage(swarmId, { agent = "coordinator", channel, text, kind = "post", autoPosted = false, contextId = null }) {
+  postMessage(swarmId, { agent = "coordinator", channel, text, kind = "post", autoPosted = false, origin = null, contextId = null }) {
     const session = this.board.resolveSwarm(swarmId, { contextId });
-    const targetCh = channel || (agent !== "coordinator" ? defaultCh(session, session.members[agent]) : "main");
-    const routing = { woken: [], steered: [], queued: [], skippedPure: [], skippedPolicy: [], circuitBroken: [] };
+    const targetCh = channel || (agent !== "coordinator" && session.members[agent] ? defaultCh(session, session.members[agent]) : "main");
+    const routing = { woken: [], steered: [], queued: [], skippedPure: [], skippedPolicy: [], circuitBroken: [], nativeOutboxQueued: 0 };
     this._lastRouting = routing;
     try {
-      const post = this.board.appendPost(session.swarmId, { agent, channel: targetCh, text, kind, autoPosted });
+      const post = this.board.appendPost(session.swarmId, { agent, channel: targetCh, text, kind, autoPosted, ...(origin ? { origin } : {}) });
       return { swarmId: session.swarmId, post, ...routing };
     } finally { this._lastRouting = null; }
   }
@@ -1115,7 +1217,8 @@ export class SwarmRuntime {
     if (this.cliMode) this.board.syncSwarmFromDisk?.(session.swarmId);
     assert(Number.isInteger(since) && since >= 0, "since must be a non-negative integer.");
     const waitMs = Math.max(1, Math.min(Number(timeoutSec) || 120, Math.max(1, Number(maxTimeoutSec) || 145))) * 1000;
-    const wakesCoord = (p) => this.board.doesPostWakeMember(session, "coordinator", p, { mentionsOnly: mentions_only });
+    const wakesCoord = (p) => this.board.doesPostWakeMember(session, "coordinator", p, { mentionsOnly: mentions_only })
+      || this._doesPostNeedNativeRelay(session, p);
     const reply = (timedOut, messages) => {
       const coord = session.members.coordinator;
       if (!this.cliMode && messages.length && messages.at(-1).seq > (coord.read_seq || 0)) this.board.updateMember(session.swarmId, "coordinator", { read_seq: messages.at(-1).seq });
@@ -1162,8 +1265,9 @@ export class SwarmRuntime {
   _routePost(swarmId, post) {
     const session = this.board.sessions.get(swarmId);
     if (!session) return;
-    const isCoordPost = post.agent === "coordinator";
-    const isPeerPost = !isCoordPost && post.agent !== "monitor";
+    const isFederated = post.kind === "federated" || post.origin?.system === "antigravity" || post.agent === "agy:coordinator";
+    const isCoordPost = post.agent === "coordinator" || post.agent === "agy:coordinator";
+    const isPeerPost = !isCoordPost && !isFederated && post.agent !== "monitor";
     const maxPeerWakes = this._maxPeerWakes(session);
     const breakerAlerts = [];
 
@@ -1844,6 +1948,7 @@ export class SwarmRuntime {
           ...(r.skippedPure?.length ? { skippedPure: r.skippedPure } : {}),
           ...(r.skippedPolicy?.length ? { skippedPolicy: r.skippedPolicy } : {}),
           ...(r.circuitBroken?.length ? { circuitBroken: r.circuitBroken } : {}),
+          ...(r.nativeOutboxQueued ? { nativeOutboxQueued: r.nativeOutboxQueued } : {}),
         });
       }
       if (tool === "read_board") return ok(this.readBoard(swarmId, { ...args, viewer: name }));

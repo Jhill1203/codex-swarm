@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { sanitizeFederatedSender } from "./cross-swarm.mjs";
 import {
   getMaxConcurrentConfig,
   getQuotaTierConfig,
@@ -44,17 +45,22 @@ const DASHBOARD_CAPABILITIES = Object.freeze({
   telemetry: true,
   stateRev: true,
   ifNoneMatchRev: true,
+  crossSwarm: true,
 });
 
 const TOOL_ALLOWED_ACTIONS = Object.freeze({
   codex_swarm: new Set(["title", "status", "models", "set_tier", "set_concurrency", "delete"]),
   codex_worker_control: new Set(["model", "interrupt", "kill", "reset_thread"]),
-  codex_swarm_ops: new Set(["channel", "merge_check", "integrate", "prune_worktrees"]),
+  codex_swarm_ops: new Set([
+    "channel", "merge_check", "integrate", "prune_worktrees",
+    "link_native", "unlink_native", "sync_native", "native_status", "pull_native_outbox", "ack_native_outbox",
+  ]),
   codex_worker_add: new Set(["add"]),
   swarm: new Set([
     "title", "status", "models", "set_tier", "set_concurrency", "delete",
     "add", "model", "interrupt", "kill", "reset_thread",
     "channel", "merge_check", "integrate", "prune_worktrees",
+    "link_native", "unlink_native", "sync_native", "native_status", "pull_native_outbox", "ack_native_outbox",
   ]),
 });
 
@@ -103,18 +109,26 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_swarm_ops",
-    "Manage area channels (action='channel', op='create'|'subscribe'|'unsubscribe'|'list'|'archive') or managed Git worktrees (action='merge_check'|'integrate'|'prune_worktrees', strategy='patch'|'merge', dryRun, includeUntracked, force, workers=comma-separated names).",
+    "Manage area channels (channel), Git worktrees (merge_check|integrate|prune_worktrees), or read-only Antigravity native /swarm federation (link_native|unlink_native|sync_native|native_status|pull_native_outbox|ack_native_outbox).",
     {
-      action: { type: "string", enum: ["channel", "merge_check", "integrate", "prune_worktrees"] },
-      swarmId: S, contextId: S, op: S, channel: S, name: S, topic: S, fromSeq: I(1),
+      action: {
+        type: "string",
+        enum: [
+          "channel", "merge_check", "integrate", "prune_worktrees",
+          "link_native", "unlink_native", "sync_native", "native_status", "pull_native_outbox", "ack_native_outbox",
+        ],
+      },
+      swarmId: S, contextId: S, op: S, channel: S, name: S, topic: S, fromSeq: I(0),
       workers: S, dryRun: B, includeUntracked: B, strategy: S, force: B,
+      conversationId: S, nativeSwarmDir: S, appDataDir: S, mirrorAll: B, useCoordinatorAgent: B,
+      afterId: I(0), includeAcked: B, limit: I(1, 500), upToId: I(0), ids: { type: "array", items: I(1) },
     },
     ["action"]
   ),
   toolDef(
     "codex_post_message",
-    "Post to the shared Codex swarm board. Tag @name, @group, @#channel, or @all to wake recipients (live turn/steer if busy, fresh turn if idle). Post '[done] <summary>' without '@' to mark swarm complete.",
-    { swarmId: S, contextId: S, text: S, channel: S }, ["text"]
+    "Post to the shared Codex swarm board. Tag @name, @group, @#channel, @all (or @agy:<agent> when linked to a native Antigravity swarm). Post '[done] <summary>' without '@' to mark swarm complete.",
+    { swarmId: S, contextId: S, text: S, channel: S, fromAgent: S, originSystem: S }, ["text"]
   ),
   toolDef(
     "codex_read_board",
@@ -256,11 +270,16 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
   const globalRev = runtime.board.getStateRev?.() ?? 0;
   const sessionRev = session ? (runtime.board.getStateRev?.(session.swarmId) ?? session.stateRev ?? 0) : 0;
   const wtRev = session ? (runtime.getWorktreeOverviewRev?.(session.swarmId) ?? 0) : 0;
+  const nativeRev = session ? (runtime.getNativeRev?.(session.swarmId) ?? 0) : 0;
+  const nativeSwarm = session && runtime.crossSwarm ? runtime.crossSwarm.getDashboardSummary(session.dir) : null;
+  const nativeSig = nativeSwarm?.linked
+    ? `l:${nativeSwarm.head}:${nativeSwarm.liveCount}:${nativeSwarm.workingCount}:${nativeSwarm.pendingOutbox}:${nativeSwarm.inboundCursorSeq}`
+    : `u:${nativeSwarm?.pendingOutbox || 0}`;
   const modelsRev = runtime.getModelsRev?.() ?? 0;
   const queueSig = slots.queued > 0 && Array.isArray(runtime.slots.waiters)
     ? runtime.slots.waiters.map((w) => w.reason || "").join(",")
     : "";
-  const stateRev = `v8:${globalRev}:${sessionRev}:${sel.selectionSource}:${session?.swarmId || "-"}:${sel.contextSwarmId || "-"}:${activeSwarmId || "-"}:${slots.active}/${slots.max}/${slots.queued}/${queueSig}:${quotaTier.id}:${maxConcurrent}:${limit}:${wtRev}:${modelsRev}:${stall ? `${stall.dormant ? 1 : 0}/${stall.alertCount}` : "-"}`;
+  const stateRev = `v8:${globalRev}:${sessionRev}:${sel.selectionSource}:${session?.swarmId || "-"}:${sel.contextSwarmId || "-"}:${activeSwarmId || "-"}:${slots.active}/${slots.max}/${slots.queued}/${queueSig}:${quotaTier.id}:${maxConcurrent}:${limit}:${wtRev}:${nativeRev}/${nativeSig}:${modelsRev}:${stall ? `${stall.dormant ? 1 : 0}/${stall.alertCount}` : "-"}`;
 
   if (ifNoneMatchRev !== undefined && ifNoneMatchRev !== null && String(ifNoneMatchRev) === stateRev) {
     return {
@@ -308,7 +327,8 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
       totalBoardPosts,
       boardTruncated: totalBoardPosts > board.length,
       ...usageMeta,
-      plan: runtime.board.loadPlan(session.swarmId),
+      plan: runtime.board.loadPlan(session.swarmId) || runtime.getNativeSwarmPlan?.(session) || null,
+      nativeSwarm,
       worktreeOverview,
       stallState: stall,
     };
@@ -513,6 +533,78 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
       const report = await runtime.pruneWorktrees(args.swarmId ?? null, { force: Boolean(args.force), contextId: args.contextId ?? null });
       return { text: JSON.stringify(report, null, 2), structuredContent: report };
     }
+    case "link_native": {
+      const res = runtime.linkNativeSwarm(args.swarmId, {
+        conversationId: args.conversationId,
+        nativeSwarmDir: args.nativeSwarmDir,
+        channel: args.channel || "main",
+        mirrorAll: Boolean(args.mirrorAll),
+        appDataDir: args.appDataDir,
+        fromSeq: args.fromSeq,
+        contextId: args.contextId ?? null,
+      });
+      return {
+        text: `Linked swarm ${res.swarmId} to native Antigravity swarm ${res.link.conversationId || res.link.nativeSwarmDir} (channel=#${res.link.channel}, cursor=#${res.link.inboundCursorSeq}, nativeHead=#${res.nativeSnapshot?.head || 0}, exists=${Boolean(res.nativeSnapshot?.exists)}).`,
+        structuredContent: res,
+      };
+    }
+    case "unlink_native": {
+      const res = runtime.unlinkNativeSwarm(args.swarmId, { contextId: args.contextId ?? null });
+      return {
+        text: `Unlinked native Antigravity swarm from ${res.swarmId}${res.previousConversationId ? ` (was ${res.previousConversationId})` : ""}${res.outboxPreserved ? " (outbox history preserved)" : ""}.`,
+        structuredContent: res,
+      };
+    }
+    case "native_status": {
+      const res = runtime.getNativeSwarmStatus(args.swarmId, { maxPosts: args.limit ?? 100, contextId: args.contextId ?? null });
+      const summary = res.linked
+        ? `Linked to ${res.link.conversationId || res.link.nativeSwarmDir} (title="${res.nativeSnapshot?.title || "—"}", head=#${res.nativeSnapshot?.head || 0}, cursor=#${res.link.inboundCursorSeq}, pendingOutbox=${res.pendingOutboxCount})`
+        : `Not linked to a native Antigravity swarm (pendingOutbox=${res.pendingOutboxCount}).`;
+      return { text: `Native federation status (${res.swarmId}): ${summary}`, structuredContent: res };
+    }
+    case "sync_native": {
+      const res = runtime.syncNativeSwarm(args.swarmId, {
+        limit: args.limit,
+        mirrorAll: args.mirrorAll,
+        channel: args.channel,
+        useCoordinatorAgent: Boolean(args.useCoordinatorAgent),
+        contextId: args.contextId ?? null,
+      });
+      return {
+        text: res.linked
+          ? `Synced native swarm into ${res.swarmId}: mirrored=${res.syncedCount}, skipped=${res.skippedCount}, cursor=#${res.inboundCursorSeq}${res.hasMore ? " (more available)" : ""}.`
+          : `Swarm ${res.swarmId} is not linked to a native Antigravity swarm.`,
+        structuredContent: res,
+      };
+    }
+    case "pull_native_outbox": {
+      const res = runtime.pullNativeOutbox(args.swarmId, {
+        afterId: args.afterId ?? 0,
+        includeAcked: Boolean(args.includeAcked),
+        limit: args.limit ?? 50,
+        contextId: args.contextId ?? null,
+      });
+      return {
+        text: `Native outbox (${res.swarmId}): ${res.entries.length} entry(s) returned (${res.totalPending} pending total, headId=${res.headId}).`,
+        structuredContent: res,
+      };
+    }
+    case "ack_native_outbox": {
+      const parsedIds = Array.isArray(args.ids)
+        ? args.ids.map(Number)
+        : typeof args.ids === "string"
+          ? parseStringList(args.ids, false).map(Number)
+          : undefined;
+      const res = runtime.ackNativeOutbox(args.swarmId, {
+        upToId: args.upToId,
+        ids: parsedIds,
+        contextId: args.contextId ?? null,
+      });
+      return {
+        text: `Acknowledged native outbox (${res.swarmId}): upToId=${res.ackedOutboxUpToId}, pending=${res.pendingOutboxCount}.`,
+        structuredContent: res,
+      };
+    }
     case "set_tier": {
       const res = runtime.setTier(args.tier);
       const note = res.quotaTier.source === "env" ? ` (saved ${res.quotaTier.savedTier}; CODEX_SWARM_TIER env active)` : "";
@@ -613,7 +705,11 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
     case "codex_worker_add": return handleSwarmTool(runtime, { ...args, action: "add" }, "codex_worker_add");
     case "codex_post_message":
     case "post_message": {
-      const res = runtime.postMessage(args.swarmId, { agent: "coordinator", channel: args.channel, text: args.text, contextId: args.contextId });
+      const sender = sanitizeFederatedSender({ fromAgent: args.fromAgent, originSystem: args.originSystem });
+      const origin = sender.originSystem ? { system: sender.originSystem, agent: sender.agent } : null;
+      const res = runtime.postMessage(args.swarmId, {
+        agent: sender.agent, channel: args.channel, text: args.text, kind: sender.kind, origin, contextId: args.contextId,
+      });
       const notes = [
         res.woken.length && `woken=${res.woken.join(",")}`,
         res.steered.length && `steered=${res.steered.join(",")}`,
@@ -621,6 +717,7 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
         res.skippedPure?.length && `skippedPure=${res.skippedPure.join(",")}`,
         res.skippedPolicy?.length && `skippedPolicy=${res.skippedPolicy.join(",")}`,
         res.circuitBroken?.length && `circuitBroken=${res.circuitBroken.join(",")}`,
+        res.nativeOutboxQueued && `nativeOutboxQueued=${res.nativeOutboxQueued}`,
       ].filter(Boolean).join(" ");
       return `Posted #${res.post.seq} in #${res.post.channel} (${res.swarmId})${notes ? ` | ${notes}` : ""}`;
     }

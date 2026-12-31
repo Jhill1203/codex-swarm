@@ -193,10 +193,14 @@ function updateSlot(el, html, keepScroll = false) {
 }
 
 function formatPostText(text) {
-  const re = /(?<![A-Za-z0-9_.-])(@#[a-z0-9][a-z0-9_-]{0,23}|@[a-z0-9][a-z0-9_-]{0,31})\b|\[(done|stall)\]/gi;
-  return esc(text).replace(re, (_, m, tag) =>
-    m ? `<span class="${m.startsWith("@#") ? "tok-ch" : "tok-at"}">${m}</span>` : `<span class="${tag.toLowerCase() === "done" ? "tok-done" : "tok-stall"}">[${tag}]</span>`
-  );
+  const re = /(?<![A-Za-z0-9_.-])(@(?:agy|native|codex|cs):(?:#?[a-z0-9][a-z0-9_-]{0,31})|@#[a-z0-9][a-z0-9_-]{0,23}|@[a-z0-9][a-z0-9_-]{0,31})\b|\[(done|stall)\]/gi;
+  return esc(text).replace(re, (_, m, tag) => {
+    if (m) {
+      const cls = /^@(?:agy|native|codex|cs):/i.test(m) || m.startsWith("@#") ? "tok-ch" : "tok-at";
+      return `<span class="${cls}">${m}</span>`;
+    }
+    return `<span class="${tag.toLowerCase() === "done" ? "tok-done" : "tok-stall"}">[${tag}]</span>`;
+  });
 }
 
 function renderMarkdownUncached(md) {
@@ -371,6 +375,7 @@ function normalizeSwarm(raw) {
     usageStatus: raw.usageStatus || "pending", reportedWorkers: raw.reportedWorkers ?? 0,
     totalWorkers: raw.totalWorkers ?? workers.length, cumulativeUsage: raw.cumulativeUsage || null,
     plan: raw.plan || null, worktreeOverview: raw.worktreeOverview || null,
+    nativeSwarm: raw.nativeSwarm && typeof raw.nativeSwarm === "object" ? raw.nativeSwarm : null,
   };
 }
 
@@ -451,6 +456,7 @@ function computeStateDigest(payload) {
     payload.swarms?.length ?? 0,
     cur?.meta?.swarmId || "",
     lastSeq,
+    cur?.nativeSwarm?.linked ? `ns:${cur.nativeSwarm.head || 0}:${cur.nativeSwarm.pendingOutbox || 0}:${cur.nativeSwarm.inboundCursorSeq || 0}:${cur.nativeSwarm.workingCount || 0}` : "",
     members.map((m) => `${m.name}:${m.state}:${m.retrying ? 1 : 0}:${m.turns}:${m.lastActivity || ""}`).join(","),
   ].join("|");
 }
@@ -1655,7 +1661,11 @@ function renderTabs(swarm) {
     : `Token ${fmtNum(swarm.cumulativeUsage.inputTokens)} / ${fmtNum(swarm.cumulativeUsage.outputTokens)}${swarm.reportedWorkers < swarm.totalWorkers ? ` (${swarm.reportedWorkers}/${swarm.totalWorkers})` : ""}${swarm.usageStatus === "partial" ? " partial" : ""}`;
   const cwdBase = pathBasename(swarm.meta.cwd);
   const btns = tabs.map(([id, label, b]) => `<button class="seg-btn ${state.activeTab === id ? "active" : ""}" type="button" role="tab" aria-selected="${state.activeTab === id}" data-tab="${id}">${label}${b}</button>`).join("");
-  const meta = `${swarm.meta.defaultPure ? badge("Default Pure", "b-pure") : ""}${swarm.meta.doneAt ? badge("Done", "b-ok") : ""}<span class="kpi-chip">${esc(tokStr)}</span>${cwdBase ? `<span class="mono" title="${esc(swarm.meta.cwd)}">${esc(cwdBase)}</span>` : ""}${state.lastUpdated ? `<span id="nav-last-updated">${esc(state.lastUpdated)}</span>` : ""}`;
+  const ns = swarm.nativeSwarm?.linked ? swarm.nativeSwarm : null;
+  const nsBadge = ns
+    ? `<span class="badge b-agy" title="Linked Antigravity swarm: ${esc(ns.title || ns.conversationId || "")} (head #${esc(ns.head || 0)}, in #${esc(ns.inboundCursorSeq || 0)})">AGY${ns.pendingOutbox > 0 ? ` · ${esc(ns.pendingOutbox)} out` : ""}</span>`
+    : "";
+  const meta = `${nsBadge}${swarm.meta.defaultPure ? badge("Default Pure", "b-pure") : ""}${swarm.meta.doneAt ? badge("Done", "b-ok") : ""}<span class="kpi-chip">${esc(tokStr)}</span>${cwdBase ? `<span class="mono" title="${esc(swarm.meta.cwd)}">${esc(cwdBase)}</span>` : ""}${state.lastUpdated ? `<span id="nav-last-updated">${esc(state.lastUpdated)}</span>` : ""}`;
   return `<div class="nav-bar" role="tablist"><div class="seg">${btns}</div><div class="nav-meta">${meta}</div></div>`;
 }
 
@@ -1681,10 +1691,49 @@ function renderFleetView(data) {
   </div></div>`;
 }
 
+function renderNativeSwarmCard(ns) {
+  if (!ns?.linked) return "";
+  const members = Array.isArray(ns.members) ? ns.members : [];
+  const title = ns.title || ns.conversationId || "Antigravity Swarm";
+  const pendingOut = Number(ns.pendingOutbox || 0);
+  const workingCount = Number(ns.workingCount || 0);
+  const liveCount = Number(ns.liveCount || 0);
+  const syncMeta = [
+    ns.conversationId ? `conv ${ns.conversationId}` : "",
+    `head #${ns.head || 0}`,
+    `in #${ns.inboundCursorSeq || 0}`,
+    ns.channel ? `#${ns.channel}` : "",
+    ns.lastSyncedAt ? `synced ${fmtTime(ns.lastSyncedAt)}` : "",
+  ].filter(Boolean).join(" · ");
+
+  const pills = members.map((m) => {
+    const killed = Boolean(m.killed || m.state === "killed");
+    const st = killed ? "killed" : (m.state || "waiting");
+    const dotCls = st === "working" ? "d-working" : st === "waiting" ? "d-waiting" : st === "stopped" ? "d-stopped" : "d-killed";
+    const mdl = m.modelDisplayName || m.model || "";
+    const tip = `@${m.name} (${m.role || "worker"}) · ${st}${mdl ? ` · ${mdl}` : ""}${m.last_post_seq ? ` · last #${m.last_post_seq}` : ""}`;
+    return `<span class="native-pill ${killed ? "is-killed" : ""}" title="${esc(tip)}"><span class="dot ${dotCls}"></span><strong>@${esc(m.name)}</strong><span class="muted">${esc(st)}</span>${mdl ? `<span class="native-pill-model trunc">${esc(mdl)}</span>` : ""}</span>`;
+  }).join("");
+
+  return `<div class="card native-card">
+    <div class="row between">
+      <div class="row">${badge("AGY", "b-agy")}<strong>${esc(title)}</strong>${ns.exists === false ? badge("Unavailable", "b-warn") : ""}${ns.mirrorAll ? badge("mirror-all", "b-info") : ""}</div>
+      <div class="row">
+        ${workingCount > 0 ? badge(`${workingCount} working`, "b-info") : ""}
+        ${badge(`${liveCount} live`, liveCount > 0 ? "b-ok" : "b-muted")}
+        ${pendingOut > 0 ? badge(`${pendingOut} outbox`, "b-warn") : badge("0 outbox", "b-muted")}
+      </div>
+    </div>
+    ${syncMeta ? `<div class="muted mono trunc mt" title="${esc(syncMeta)}">${esc(syncMeta)}</div>` : ""}
+    ${pills ? `<div class="native-members">${pills}</div>` : `<div class="muted mt">No native members reported yet.</div>`}
+  </div>`;
+}
+
 function renderOverview(swarm) {
   const parts = [];
   const readiness = renderReadinessStrip(state.data);
   if (readiness) parts.push(readiness);
+  if (swarm.nativeSwarm?.linked) parts.push(renderNativeSwarmCard(swarm.nativeSwarm));
 
   const wt = swarm.worktreeOverview;
   if (wt?.status && wt.status !== "clean") {
@@ -2018,11 +2067,20 @@ function renderBoardFeed(swarm) {
   const posts = swarm.posts.filter((p) => (state.selectedChannel === "*" || (p.channel || "main") === state.selectedChannel) && (!q || `${p.agent} ${p.text}`.toLowerCase().includes(q)));
   return posts.length ? posts.map((p) => {
     const text = String(p.text || ""), isLong = text.length > 360 || text.split("\n").length > 6, expanded = state.expandedPosts.has(p.seq);
-    const agent = swarm.memberByName.has(p.agent) && p.agent !== "coordinator" ? workerLink(p.agent) : `<strong>@${esc(p.agent)}</strong>`;
-    const kindTag = p.kind && p.kind !== "post" ? badge(p.kind, p.kind === "stall" ? "b-warn" : "b-info") : "";
-    const head = `<span class="mono">#${esc(p.seq)}</span>${agent}${badge(`#${p.channel || "main"}`)}${kindTag}${p.autoPosted ? badge("auto") : ""}<span class="muted">${esc(fmtTime(p.ts))}</span>`;
+    const isFederated = Boolean(
+      p.kind === "federated" ||
+      p.origin?.system === "antigravity" ||
+      (typeof p.agent === "string" && p.agent.startsWith("agy:"))
+    );
+    const agent = !isFederated && swarm.memberByName.has(p.agent) && p.agent !== "coordinator" ? workerLink(p.agent) : `<strong>@${esc(p.agent)}</strong>`;
+    const agyTag = isFederated
+      ? `<span class="badge b-agy"${p.origin?.seq ? ` title="Antigravity native #${esc(p.origin.seq)}"` : ""}>AGY</span>`
+      : "";
+    const kindTag = p.kind && p.kind !== "post" && p.kind !== "federated" ? badge(p.kind, p.kind === "stall" ? "b-warn" : "b-info") : "";
+    const head = `<span class="mono">#${esc(p.seq)}</span>${agyTag}${agent}${badge(`#${p.channel || "main"}`)}${kindTag}${p.autoPosted ? badge("auto") : ""}<span class="muted">${esc(fmtTime(p.ts))}</span>`;
     const toggle = isLong ? `<button class="btn btn-xs mt" type="button" data-expand-post="${esc(p.seq)}">${expanded ? "Collapse" : "Expand"}</button>` : "";
-    return `<article class="post ${p.kind === "stall" ? "is-stall" : p.kind === "brief" ? "is-brief" : ""}"><div class="post-head">${head}</div><div class="post-body">${formatPostText(isLong && !expanded ? `${text.slice(0, 360)}…` : text)}</div>${toggle}</article>`;
+    const postCls = isFederated ? "is-federated" : p.kind === "stall" ? "is-stall" : p.kind === "brief" ? "is-brief" : "";
+    return `<article class="post ${postCls}"><div class="post-head">${head}</div><div class="post-body">${formatPostText(isLong && !expanded ? `${text.slice(0, 360)}…` : text)}</div>${toggle}</article>`;
   }).join("") : emptyBox("No matching messages");
 }
 

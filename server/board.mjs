@@ -69,6 +69,8 @@ export function validateChannel(channel) {
   return channel;
 }
 
+const CROSS_SWARM_PREFIXES = new Set(["agy", "native", "codex", "cs"]);
+
 export function parseMentions(text) {
   const members = new Set(), channels = new Set();
   let all = false;
@@ -76,6 +78,11 @@ export function parseMentions(text) {
     MENTION_RE.lastIndex = 0;
     for (let m; (m = MENTION_RE.exec(text)) !== null; ) {
       const token = m[2].toLowerCase();
+      // Ignore cross-swarm namespace prefixes like @agy:coordinator or @codex:#ch so they don't register fake local member mentions.
+      if (!m[1] && CROSS_SWARM_PREFIXES.has(token)) {
+        const after = text.slice(m.index + m[0].length);
+        if (/^:[A-Za-z0-9_#-]/.test(after)) continue;
+      }
       if (m[1] === "#") { if (token === "main") throw new Error("Cannot mention @#main; use @all instead."); channels.add(token); }
       else if (token === "all") all = true;
       else members.add(token);
@@ -926,15 +933,20 @@ export class BoardStore extends EventEmitter {
     return member;
   }
 
-  appendPost(swarmId, { agent = "coordinator", channel = "main", text, kind = "post", autoPosted = false }) {
+  appendPost(swarmId, { agent = "coordinator", channel = "main", text, kind = "post", autoPosted = false, origin = null }) {
     const session = this.resolveSwarm(swarmId);
     if (typeof text !== "string" || !text.trim()) throw new Error("Post text cannot be empty.");
+    const safeAgent = typeof agent === "string" && agent.trim() ? agent.trim() : "coordinator";
     const chName = stripChannelHash(channel) || "main";
     if (this.#requireChannel(session, chName).archived) throw new Error(`Channel "#${chName}" is archived; no more posts allowed.`);
     const mentions = parseMentions(text);
+    const normalizedOrigin = origin && typeof origin === "object" && !Array.isArray(origin) ? { ...origin } : null;
     this.#claim(session);
     const seq = ++session.head, ts = nowIso();
-    const post = { seq, ts, agent, channel: chName, text, kind, autoPosted: Boolean(autoPosted), mentions };
+    const post = {
+      seq, ts, agent: safeAgent, channel: chName, text, kind, autoPosted: Boolean(autoPosted), mentions,
+      ...(normalizedOrigin ? { origin: normalizedOrigin } : {}),
+    };
     try {
       appendJsonl(path.join(session.dir, "board.jsonl"), post);
     } catch (err) {
@@ -942,15 +954,15 @@ export class BoardStore extends EventEmitter {
       throw err;
     }
     session.posts.push(post);
-    const sender = session.members[agent];
+    const sender = !safeAgent.startsWith("agy:") && Object.hasOwn(session.members, safeAgent) ? session.members[safeAgent] : null;
     if (sender) {
       const senderPatch = { last_post_seq: seq, last_post_time: ts };
       if ((sender.read_seq || 0) >= seq - 1) senderPatch.read_seq = seq;
       Object.assign(sender, senderPatch);
-      this.#saveMembers(session, { immediate: false, name: agent, patch: senderPatch });
+      this.#saveMembers(session, { immediate: false, name: safeAgent, patch: senderPatch });
     }
     const hasMention = mentions.all || mentions.members.length > 0 || mentions.channels.length > 0;
-    if (agent === "coordinator" && /^\[done\](?:\s|$)/i.test(text.trim()) && !hasMention) session.meta.doneAt = ts;
+    if (safeAgent === "coordinator" && /^\[done\](?:\s|$)/i.test(text.trim()) && !hasMention) session.meta.doneAt = ts;
     else if (session.meta.doneAt && kind !== "stall") session.meta.doneAt = null;
     session.meta.updatedAt = ts;
     this.#save(session, "meta.json", session.meta);
@@ -961,8 +973,8 @@ export class BoardStore extends EventEmitter {
 
   isPostVisibleTo(sessionOrId, memberName, post) {
     const session = typeof sessionOrId === "string" ? this.resolveSwarm(sessionOrId) : sessionOrId;
-    if (memberName === "coordinator" || memberName === "monitor") return true;
-    const member = session.members[memberName];
+    if (memberName === "coordinator" || memberName === "monitor" || (typeof memberName === "string" && memberName.startsWith("agy:"))) return true;
+    const member = Object.hasOwn(session.members, memberName) ? session.members[memberName] : null;
     if (!member) return post.channel === "main";
     if (post.channel === "main" || post.agent === memberName || member.channels.includes(post.channel)) return true;
     const m = post.mentions || { all: false, members: [], channels: [] };
@@ -1000,7 +1012,7 @@ export class BoardStore extends EventEmitter {
       messages = hasSince ? filtered.slice(0, cap) : filtered.slice(-cap);
     }
     const isUnfiltered = !(Array.isArray(seqs) && seqs.length) && (!chFilter || chFilter === "*");
-    const reader = session.members[viewer];
+    const reader = Object.hasOwn(session.members, viewer) ? session.members[viewer] : null;
     if (isUnfiltered && reader && messages.length && messages[messages.length - 1].seq > (reader.read_seq || 0)) {
       reader.read_seq = messages[messages.length - 1].seq;
       if (!this.isOwnedByOtherLiveProcess(session.swarmId)) {

@@ -291,6 +291,7 @@
     .b-hf { background: rgba(234, 179, 8, 0.16); color: #9a6700; }
     .b-local { background: rgba(20, 184, 166, 0.14); color: #0f766e; }
     .b-policy { background: rgba(225, 29, 72, 0.13); color: #be123c; }
+    .b-agy { background: rgba(99, 102, 241, 0.13); color: #4f46e5; }
     [data-theme="dark"] .b-codex { background: rgba(59, 130, 246, 0.16); color: #60a5fa; }
     [data-theme="dark"] .b-claude { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
     [data-theme="dark"] .b-pi { background: rgba(52, 211, 153, 0.16); color: #34d399; }
@@ -299,6 +300,18 @@
     [data-theme="dark"] .b-hf { background: rgba(250, 204, 21, 0.16); color: #facc15; }
     [data-theme="dark"] .b-local { background: rgba(45, 212, 191, 0.16); color: #2dd4bf; }
     [data-theme="dark"] .b-policy { background: rgba(244, 63, 94, 0.18); color: #fb7185; }
+    [data-theme="dark"] .b-agy { background: rgba(129, 140, 248, 0.18); color: #a5b4fc; }
+
+    /* Linked Antigravity Native Swarm Card */
+    .native-card { border-left: 3px solid #6366f1; }
+    [data-theme="dark"] .native-card { border-left-color: #818cf8; }
+    .native-members { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+    .native-pill {
+      display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px;
+      background: var(--bg-0); border: 1px solid var(--bd-1); font-size: 11px; color: var(--fg-0); max-width: 100%;
+    }
+    .native-pill.is-killed { opacity: 0.55; }
+    .native-pill-model { color: var(--fg-2); font-family: var(--mono); font-size: 10.5px; }
 
     /* Readiness Strip (Harnesses & Providers) */
     .readiness-strip {
@@ -393,6 +406,8 @@
     .post { padding: 10px 12px; border-radius: 10px; background: var(--bg-1); border: 1px solid var(--bd-1); }
     .post.is-stall { border-left: 3px solid var(--fg-warn); }
     .post.is-brief { border-left: 3px solid var(--accent); }
+    .post.is-federated { border-left: 3px solid #6366f1; }
+    [data-theme="dark"] .post.is-federated { border-left-color: #818cf8; }
     .post-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 5px; font-size: 11.5px; color: var(--fg-1); }
     .post-body { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; }
     .tok-at { color: var(--fg-info); font-weight: 600; }
