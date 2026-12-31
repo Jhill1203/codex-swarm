@@ -31,6 +31,7 @@ import {
   listProviderPresets,
   normalizeProviderId,
   parseProviderModel,
+  redactSecrets,
   resolveProviderEnv,
 } from "./providers.mjs";
 import { getCustomRules } from "./rules.mjs";
@@ -317,7 +318,7 @@ export class SwarmRuntime {
       error: (p, meta) => {
         const a = activeFor(p, meta);
         if (!a || !p?.willRetry) return;
-        const msg = p?.error?.message || "Reconnecting...";
+        const msg = redactSecrets(p?.error?.message || "Reconnecting...");
         if (this._memberOf(a)) this._memberOf(a).lastActivity = msg.slice(0, 110);
         this.board.appendTranscript(a.swarmId, a.name, { type: "retry", code: "internal_retry", message: msg });
       },
@@ -412,7 +413,10 @@ export class SwarmRuntime {
   _compressTranscriptLater(swarmId, name) {
     const file = this.board.transcriptFilePath?.(swarmId, name);
     if (!file) return;
-    const t = setTimeout(() => { try { compressEventsFile(file); } catch {} }, 50);
+    const t = setTimeout(() => {
+      if (this.closed || !this.board.sessions.has(swarmId)) return;
+      try { compressEventsFile(file); } catch {}
+    }, 50);
     t.unref?.();
   }
 
@@ -489,7 +493,7 @@ export class SwarmRuntime {
     if (harness) {
       const h = normalizeHarness(harness);
       const remember = (res) => {
-        if (!all && Array.isArray(res?.models)) {
+        if (!all && !modelProvider && Array.isArray(res?.models)) {
           this._harnessModels.set(h, { at: Date.now(), models: res.models });
           this._modelsByHarnessCache = null;
           this._modelsRev++;
@@ -864,7 +868,10 @@ export class SwarmRuntime {
     if (effectiveHarness === "codex" && model === undefined && !forkInherit && (modelProvider || null) !== swarmProvider) {
       // Provider differs from the swarm default: the inherited default model belongs to another provider.
       resolvedModel = modelProvider ? (PROVIDER_DEFAULT_MODEL[modelProvider] || null) : null;
-      assert(!modelProvider || resolvedModel, `model is required when using modelProvider "${modelProvider}".`);
+    }
+    if (effectiveHarness === "codex" && modelProvider && !resolvedModel) {
+      resolvedModel = PROVIDER_DEFAULT_MODEL[modelProvider] || null;
+      assert(resolvedModel, `model is required when using modelProvider "${modelProvider}".`);
     }
     if (forkSource && effectiveHarness === "codex") {
       assert((forkSource.modelProvider || null) === (modelProvider || null),
@@ -961,12 +968,21 @@ export class SwarmRuntime {
       const nextProvider = r.modelProvider || null;
       const providerChanged = nextProvider !== (m.modelProvider || null);
       let normalized = hasModel ? r.model : undefined;
+      let modelChanged = hasModel || (providerChanged && h === "codex");
       if (!hasModel && providerChanged && h === "codex") normalized = nextProvider ? (PROVIDER_DEFAULT_MODEL[nextProvider] || null) : null;
+      if (h === "codex" && nextProvider) {
+        const effectiveModel = modelChanged ? normalized : m.model;
+        if (!effectiveModel) {
+          normalized = PROVIDER_DEFAULT_MODEL[nextProvider] || null;
+          assert(normalized, `model is required when using modelProvider "${nextProvider}".`);
+          modelChanged = true;
+        }
+      }
       if (providerChanged && h === "codex" && m.threadId) {
         assert(resetThread,
           `Switching @${m.name} from provider ${m.modelProvider || "openai"} to ${nextProvider || "openai"} cannot reuse its existing thread. Pass resetThread=true or use action="reset_thread" with model/modelProvider.`);
       }
-      return { m, h, nextProvider, providerChanged, normalized, modelChanged: hasModel || (providerChanged && h === "codex"), hadThread: Boolean(m.threadId) };
+      return { m, h, nextProvider, providerChanged, normalized, modelChanged, hadThread: Boolean(m.threadId) };
     });
     let lastNormalized;
     for (const { m, h, nextProvider, providerChanged, normalized, modelChanged } of plans) {
@@ -1042,6 +1058,13 @@ export class SwarmRuntime {
       let nextModel = model !== undefined ? r.model : undefined;
       const nextProvider = r.modelProvider || null;
       if (model === undefined && h === "codex" && nextProvider !== (m.modelProvider || null)) nextModel = nextProvider ? (PROVIDER_DEFAULT_MODEL[nextProvider] || null) : null;
+      if (h === "codex" && nextProvider) {
+        const effectiveModel = nextModel !== undefined ? nextModel : m.model;
+        if (!effectiveModel) {
+          nextModel = PROVIDER_DEFAULT_MODEL[nextProvider] || null;
+          assert(nextModel, `model is required when using modelProvider "${nextProvider}".`);
+        }
+      }
       return { m, nextModel, nextProvider };
     });
     for (const { m, nextModel, nextProvider } of plans) {
@@ -1100,24 +1123,34 @@ export class SwarmRuntime {
     return Boolean(m?.worktreeIntegratedAt && m.state !== "working" && !m.retrying);
   }
 
-  async killWorkers(swarmId, caller, { name, contextId = null, discard = false } = {}) {
+  async killWorkers(swarmId, caller, { name, contextId = null, discard = false, skipCompress = false } = {}) {
     const session = this.board.resolveSwarm(swarmId, { contextId });
     assert(name, "name is required for action='kill'.");
     const targets = this._resolveTargets(session, caller, name, { allowSelf: false }), killed = [], orphans = new Set(), retainedWorktrees = [];
     for (const m of targets) {
       const key = workerKey(session.swarmId, m.name), ws = this.workers.get(key);
       const safeDiscard = this._worktreeSafeToDiscard(m);
+      const loopPromise = ws?.loop || null;
       this.board.updateMember(session.swarmId, m.name, { killed: true, state: "killed", killedAt: nowIso(), retrying: false, nextRetryAt: null, queueReason: null });
       if (ws) { ws.wakeups.clear(); ws.initialPrompt = null; ws.modelReset = false; }
       await this._interruptActive(session.swarmId, m);
       ws?.active?.finish({ status: "interrupted", error: null });
       this.bridge.revokeWorker(session.swarmId, m.name);
       const h = m.harness || "codex";
+      let cleanupPromise = null;
       if (h !== "codex" && this.drivers[h]) {
-        try { this.drivers[h].cleanupWorker(key, { sessionDir: session.dir, workerName: m.name }); } catch {}
+        try { cleanupPromise = this.drivers[h].cleanupWorker(key, { sessionDir: session.dir, workerName: m.name }) || null; } catch {}
       }
       this.slots.release(key);
       if (m.workspace?.mode === "worktree") {
+        // Wait briefly for child processes / turn loop to release CWD handles before removing worktrees on Windows.
+        const waits = [cleanupPromise, loopPromise].filter(Boolean);
+        if (waits.length) {
+          await Promise.race([
+            Promise.allSettled(waits),
+            new Promise((resolve) => { const t = setTimeout(resolve, 2_500); t.unref?.(); }),
+          ]);
+        }
         try {
           const res = await removeWorktreeAsync(m.workspace, { discard: Boolean(discard) || safeDiscard });
           if (res?.retained) {
@@ -1131,7 +1164,7 @@ export class SwarmRuntime {
         }
       }
       await this._tryDeleteThreadTree(session.swarmId, m);
-      this._compressTranscriptLater(session.swarmId, m.name);
+      if (!skipCompress) this._compressTranscriptLater(session.swarmId, m.name);
       killed.push(m.name);
       for (const o of Object.values(session.members)) if (!o.killed && o.addedBy === m.name) orphans.add(o.name);
     }
@@ -1158,7 +1191,7 @@ export class SwarmRuntime {
     this.coordWaiters.delete(id);
     let retainedWorktrees = [];
     const liveWorkers = Object.values(session.members).filter((m) => m.role !== "coordinator" && !m.killed);
-    if (liveWorkers.length) retainedWorktrees = (await this.killWorkers(id, "coordinator", { name: "all", discard })).retainedWorktrees || [];
+    if (liveWorkers.length) retainedWorktrees = (await this.killWorkers(id, "coordinator", { name: "all", discard, skipCompress: true })).retainedWorktrees || [];
     for (const key of [...this.workers.keys()]) if (key.startsWith(`${id}:`)) this.workers.delete(key);
     for (const [tid, ref] of [...this.threadIndex.entries()]) if (ref.swarmId === id) this.threadIndex.delete(tid);
     this.bridge.revokeSwarm(id);
@@ -1169,8 +1202,12 @@ export class SwarmRuntime {
     for (const wk of [...this._hungWarned]) if (wk.startsWith(`${id}:`)) this._hungWarned.delete(wk);
     // Only wipe the swarm's worktree root when explicitly discarding; otherwise retained (unintegrated) work survives.
     const swarmWtDir = path.join(this.dataDir, "worktrees", id);
-    if (discard) await fs.promises.rm(swarmWtDir, { recursive: true, force: true }).catch(() => {});
-    else if (!retainedWorktrees.length) await fs.promises.rmdir(swarmWtDir).catch(() => {});
+    if (discard) {
+      await pruneWorktrees({ dataDir: this.dataDir, swarmId: id, baseCwd: session.meta.cwd, force: true }).catch(() => {});
+      await fs.promises.rm(swarmWtDir, { recursive: true, force: true }).catch(() => {});
+    } else if (!retainedWorktrees.length) {
+      await fs.promises.rmdir(swarmWtDir).catch(() => {});
+    }
     const res = this.board.deleteSwarm(id, { contextId });
     return { ...res, retainedWorktrees };
   }
@@ -1977,8 +2014,8 @@ export class SwarmRuntime {
     this._wtOverview.delete(swarmId);
     this._wtOverviewRev.set(swarmId, (this._wtOverviewRev.get(swarmId) || 0) + 1);
   }
-  _markIntegratedMembers(session, members, report, dryRun) {
-    if (dryRun || !report?.ok) return;
+  _markIntegratedMembers(session, members, report, dryRun, includeUntracked = true) {
+    if (dryRun || !report?.ok || includeUntracked === false) return;
     const integratedNames = new Set(Array.isArray(report.integrated) && report.integrated.length ? report.integrated : members.map((m) => m.name));
     const ts = nowIso();
     for (const m of members) {
@@ -1996,14 +2033,14 @@ export class SwarmRuntime {
     const session = this.board.resolveSwarm(swarmId, { contextId });
     const members = this._worktreeMembers(session, workers);
     const report = integrateWorktrees({ baseCwd: session.meta.cwd, members, dryRun, includeUntracked, strategy });
-    this._markIntegratedMembers(session, members, report, dryRun);
+    this._markIntegratedMembers(session, members, report, dryRun, includeUntracked);
     return report;
   }
   async runIntegrateAsync(swarmId, { workers, dryRun = false, includeUntracked = true, strategy = "patch", contextId = null } = {}) {
     const session = this.board.resolveSwarm(swarmId, { contextId });
     const members = this._worktreeMembers(session, workers);
     const report = await integrateWorktreesAsync({ baseCwd: session.meta.cwd, members, dryRun, includeUntracked, strategy });
-    this._markIntegratedMembers(session, members, report, dryRun);
+    this._markIntegratedMembers(session, members, report, dryRun, includeUntracked);
     return report;
   }
   async pruneWorktrees(swarmId, { force = false, contextId = null } = {}) {

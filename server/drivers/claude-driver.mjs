@@ -257,10 +257,12 @@ export class ClaudeDriver {
   }
 
   cleanupWorker(workerKey, { sessionDir, workerName } = {}) {
+    const entry = this.activeProcs.get(workerKey);
     this.interrupt(workerKey);
     if (sessionDir && workerName) {
       try { fs.unlinkSync(path.join(sessionDir, "bridge", `${workerName}.mcp.json`)); } catch {}
     }
+    return entry?.killPromise || Promise.resolve(true);
   }
 
   async runTurn({

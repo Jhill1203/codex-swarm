@@ -87,6 +87,7 @@ export default function swarmBoardExtension(pi) {
         reason: S,
         all: B,
         discard: B,
+        resetThread: B,
         n: I(1, 64),
         tasks: { type: "array", items: S, minItems: 1, maxItems: 64 },
         channels: { type: "array", items: S },

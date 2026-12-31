@@ -547,7 +547,7 @@ test("CrossSwarmBridge outbound queue, pullOutbox, ackOutbox, bidirectional anti
     { id: 3, acked: false },
   ]);
 
-  // 4. Unlink removes native-bridge.json cleanly while preserving native-outbox.jsonl audit log
+  // 4. Unlink removes native-bridge.json cleanly while preserving native-outbox.jsonl audit log & ack state
   const unlinkRes = bridge.unlink();
   assert.equal(unlinkRes.unlinked, true);
   assert.equal(unlinkRes.previousConversationId, conversationId);
@@ -557,6 +557,36 @@ test("CrossSwarmBridge outbound queue, pullOutbox, ackOutbox, bidirectional anti
   assert.equal(fs.existsSync(path.join(sessionDir, OUTBOX_FILENAME)), true);
   assert.equal(bridge.getLink(), null);
   assert.equal(bridge.getStatus().linked, false);
+
+  // Acked entries (1 & 2) MUST stay acked after unlink() and across re-link() (never inflate or duplicate-relay!)
+  assert.equal(bridge.getStatus().pendingOutboxCount, 1);
+  assert.equal(bridge.getStatus().totalOutboxCount, 3);
+  assert.equal(bridge.getDashboardSummary().pendingOutbox, 1);
+  assert.deepEqual(bridge.pullOutbox().entries.map((e) => e.id), [3]);
+  assert.equal(bridge.pullOutbox().ackedOutboxUpToId, 2);
+
+  // Re-linking seeds ackedOutboxUpToId from durable outbox ack log without replaying entries 1 & 2
+  const relinked = bridge.link({ conversationId });
+  assert.equal(relinked.link.ackedOutboxUpToId, 2);
+  assert.deepEqual(relinked.link.ackedIds, []);
+  assert.equal(bridge.getDashboardSummary().pendingOutbox, 1);
+  assert.deepEqual(bridge.pullOutbox().entries.map((e) => e.id), [3]);
+
+  // Acking entry 3 after unlink does not recreate native-bridge.json and drops pending count to 0
+  bridge.unlink();
+  const unlinkedAck = bridge.ackOutbox({ ids: [3] });
+  assert.equal(unlinkedAck.ackedOutboxUpToId, 2);
+  assert.deepEqual(unlinkedAck.ackedIds, [3]);
+  assert.equal(unlinkedAck.pendingOutboxCount, 0);
+  assert.equal(fs.existsSync(path.join(sessionDir, BRIDGE_FILENAME)), false);
+  assert.equal(bridge.getDashboardSummary().pendingOutbox, 0);
+  assert.deepEqual(bridge.pullOutbox().entries, []);
+
+  // Re-linking again preserves both ackedOutboxUpToId=2 and ackedIds=[3]
+  const relinked2 = bridge.link({ conversationId });
+  assert.equal(relinked2.link.ackedOutboxUpToId, 2);
+  assert.deepEqual(relinked2.link.ackedIds, [3]);
+  assert.equal(bridge.getDashboardSummary().pendingOutbox, 0);
 });
 
 // ---------------------------------------------------------------------------

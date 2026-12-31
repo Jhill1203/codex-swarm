@@ -413,8 +413,9 @@ const workerSig = (m) => (m
 function getModelsForHarness(harness) {
   const h = String(harness || "codex").toLowerCase();
   const fromServer = state.modelsByHarness?.[h];
+  const allowProviders = Boolean(caps().providers);
   if (Array.isArray(fromServer) && fromServer.length) {
-    if (h === "codex" && !fromServer.some((m) => m.modelProvider === "hf")) {
+    if (h === "codex" && allowProviders && !fromServer.some((m) => m.modelProvider === "hf")) {
       return [...fromServer, ...FALLBACK_HF_PRESETS];
     }
     return fromServer;
@@ -423,6 +424,7 @@ function getModelsForHarness(harness) {
   if (h === "dsh") return FALLBACK_DSH_MODELS;
   if (h === "codex") {
     const base = state.models.length ? state.models : [];
+    if (!allowProviders) return base;
     const seen = new Set(base.map((m) => m.id));
     return [...base, ...FALLBACK_HF_PRESETS.filter((p) => !seen.has(p.id))];
   }
@@ -613,7 +615,7 @@ function buildStreamBaseSig(swarmId, m, ins, detail) {
     swarmId, m.name, ins.tab, items.length,
     last?.ts || "", last?.item?.type || last?.type || "",
     [...ins.openFolds].sort().join(","),
-    ins.error || "", ins.loading ? 1 : 0, detail ? 1 : 0,
+    ins.error || "", !detail && ins.loading ? 1 : 0, detail ? 1 : 0,
   ].join("|");
 }
 
@@ -661,7 +663,7 @@ async function loadWorkerDetail(force = false) {
       if ((detail?.liveText || "") !== prevLive || nextLen !== prevLen) {
         state.unchangedStreak = 0;
       }
-      Object.assign(ins, { detail, sig });
+      Object.assign(ins, { detail, sig, loading: false });
       if (hadLiveText && hasLiveText && tryPatchLiveStream(swarmId, member, detail)) {
         patchedLiveOnly = true;
       }
@@ -823,7 +825,7 @@ function deleteSwarmAction(swarmId) {
   state.confirmDeleteSwarm = null;
   void runBusy(async () => {
     const args = { swarmId };
-    if (state.contextId && state.selectionMode === "auto" && swarmId === state.data?.contextSwarmId) {
+    if (caps().stateRev && state.contextId && state.selectionMode === "auto" && swarmId === state.data?.contextSwarmId) {
       args.contextId = state.contextId;
     }
     await callAppTool("app_delete_swarm", args);
@@ -1781,11 +1783,23 @@ function renderOverview(swarm) {
   return `<div class="scroll-pane"><div class="stack">${parts.join("")}</div></div>`;
 }
 
+function formatQualifiedModel(curModel, curProvider) {
+  const model = String(curModel || "").trim();
+  if (!model) return "";
+  const prov = normalizeProviderId(curProvider);
+  if (!prov) return model;
+  const lower = model.toLowerCase();
+  if (lower.startsWith(`${prov}/`) || lower.startsWith(`${prov}:`) || detectProviderFromSlug(model)) {
+    return model;
+  }
+  return `${prov}/${model}`;
+}
+
 function buildModelPickerItems(m, query) {
   const h = String(m.harness || "codex").toLowerCase();
   const curModel = m.model || "";
   const curProvider = normalizeProviderId(m.modelProvider);
-  const fullCurSlug = curModel && curProvider && !detectProviderFromSlug(curModel) ? `${curProvider}/${curModel}` : curModel;
+  const fullCurSlug = formatQualifiedModel(curModel, curProvider);
   const q = String(query || "").trim().toLowerCase();
 
   const models = getModelsForHarness(h);
@@ -1863,7 +1877,7 @@ function renderModelControls(swarmId, m, live) {
   const h = m.harness || "codex";
   const curModel = m.model || "";
   const curProvider = normalizeProviderId(m.modelProvider);
-  const fullCurSlug = curModel && curProvider && !detectProviderFromSlug(curModel) ? `${curProvider}/${curModel}` : curModel;
+  const fullCurSlug = formatQualifiedModel(curModel, curProvider);
   const triggerLabel = fullCurSlug || (m.resolvedModel ? `Default (${m.resolvedModel})` : "Default model");
   const menuId = `model:${m.name}`;
   const isOpen = state.openMenu === menuId && !dis;

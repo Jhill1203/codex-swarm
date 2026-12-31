@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
+import { spawnResolved } from "./drivers/index.mjs";
 import { buildCodexPureProviderArgs, listProviderPresets, normalizeProviderId, redactSecrets, resolveProviderEnv } from "./providers.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
 
@@ -358,10 +359,19 @@ export async function runPureExecTurn({
   fs.rmSync(lastMessageFile, { force: true });
 
   return new Promise((resolve) => {
-    const child = spawn(bin, args, {
-      cwd, env: codexChildEnv({ codexHome: codexHome || process.env.CODEX_HOME || null, providerEnv: secretEnv }),
-      stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
-    });
+    let child;
+    try {
+      child = spawnResolved(bin, args, {
+        cwd, env: codexChildEnv({ codexHome: codexHome || process.env.CODEX_HOME || null, providerEnv: secretEnv }),
+        stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+      });
+    } catch (err) {
+      return resolve({
+        status: "failed",
+        error: { message: err?.message || String(err), ...(err?.code ? { code: err.code } : {}) },
+        threadId: null, usage: null, progressItems: 0, finalAnswer: "", postedDuringTurn: false,
+      });
+    }
     const decoder = new StringDecoder("utf8");
     let pending = "";
     let stderrTail = "";
@@ -567,7 +577,7 @@ export class AppServerClient extends EventEmitter {
     const args = ["app-server", "--stdio", ...(disableApps ? ["--disable", "apps"] : [])];
     const secretEnv = this._secretEnv();
     const gen = ++this.procGeneration;
-    const proc = spawn(this.codexBin || resolveCodexBin(), args, {
+    const proc = spawnResolved(this.codexBin || resolveCodexBin(), args, {
       stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
       env: codexChildEnv({ codexHome: this.codexHome || null, providerEnv: secretEnv }),
     });

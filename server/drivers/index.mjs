@@ -171,6 +171,50 @@ function fallbackDirs(binName, extraPaths = []) {
   return dirs;
 }
 
+/** Candidate native codex.exe locations inside npm global prefixes (Windows vendor layouts, matching app-server.mjs). */
+function npmVendorCodexCandidates(npmRoots) {
+  if (!isWin()) return [];
+  const arches = process.arch === "arm64"
+    ? [["codex-win32-arm64", "aarch64-pc-windows-msvc"], ["codex-win32-x64", "x86_64-pc-windows-msvc"]]
+    : [["codex-win32-x64", "x86_64-pc-windows-msvc"]];
+  const out = [];
+  for (const root of (npmRoots || []).filter(Boolean)) {
+    const pkg = path.join(root, "node_modules", "@openai", "codex");
+    for (const [sub, triple] of arches) {
+      out.push(
+        path.join(pkg, "node_modules", "@openai", sub, "vendor", triple, "bin", "codex.exe"),
+        path.join(pkg, "node_modules", "@openai", sub, "vendor", triple, "codex", "codex.exe"),
+        path.join(pkg, "vendor", triple, "bin", "codex.exe"),
+        path.join(pkg, "vendor", triple, "codex", "codex.exe"),
+      );
+    }
+  }
+  return out;
+}
+
+function defaultNpmRoots() {
+  if (!isWin()) return [];
+  const home = os.homedir();
+  return [
+    process.env.APPDATA ? path.join(process.env.APPDATA, "npm") : null,
+    path.join(home, "AppData", "Roaming", "npm"),
+    process.env.npm_config_prefix || process.env.NPM_CONFIG_PREFIX || null,
+  ].filter(Boolean);
+}
+
+function findVendorCodexExe(roots) {
+  for (const p of npmVendorCodexCandidates(roots)) {
+    if (isRegularFile(p)) return p;
+  }
+  return null;
+}
+
+function upgradeCodexShimHit(binName, hit) {
+  if (!isWin() || binName !== "codex" || !hit || hit.kind === "exe") return hit;
+  const vendor = findVendorCodexExe([path.dirname(hit.path)]);
+  return vendor ? { path: vendor, kind: "exe" } : hit;
+}
+
 /**
  * Resolve a CLI binary into a structured plan.
  *   { name, requested, source: "explicit"|"env"|"path"|"fallback"|null, path, kind, available, reason }
@@ -182,8 +226,20 @@ export function resolveBinaryPlan(binName, { explicit = null, envVar = null, ext
   const envVal = envVar ? cleanValue(process.env[envVar]) : "";
   const pinned = exp ? { source: "explicit", value: exp, label: "Configured binary" } : envVal ? { source: "env", value: envVal, label: `$${envVar}` } : null;
   if (pinned) {
-    const hit = resolveCandidate(pinned.value, true);
-    if (hit) return mk({ requested: pinned.value, source: pinned.source, path: hit.path, kind: hit.kind, available: true });
+    let hit = resolveCandidate(pinned.value, true);
+    if (hit) {
+      hit = upgradeCodexShimHit(binName, hit);
+      return mk({ requested: pinned.value, source: pinned.source, path: hit.path, kind: hit.kind, available: true });
+    }
+    // Match app-server.mjs: if CODEX_BIN / explicit points to an existing extensionless npm codex shim
+    // on Windows whose sibling directory contains the vendored native codex.exe, resolve to codex.exe.
+    if (isWin() && binName === "codex" && (hasPathSep(pinned.value) || path.isAbsolute(pinned.value))) {
+      const abs = path.resolve(pinned.value);
+      if (isRegularFile(abs)) {
+        const vendor = findVendorCodexExe([path.dirname(abs)]);
+        if (vendor) return mk({ requested: pinned.value, source: pinned.source, path: vendor, kind: "exe", available: true });
+      }
+    }
     const hint = isWin() ? ` (Windows needs a real ${WINDOWS_EXECUTABLE_EXTS.join("/")} file; extensionless npm shims are not executable)` : "";
     return mk({
       requested: pinned.value,
@@ -192,15 +248,27 @@ export function resolveBinaryPlan(binName, { explicit = null, envVar = null, ext
     });
   }
   const fromPath = findInPath(binName);
-  if (fromPath) return mk({ requested: binName, source: "path", path: fromPath.path, kind: fromPath.kind, available: true });
+  if (fromPath) {
+    const best = upgradeCodexShimHit(binName, fromPath);
+    if (best.kind === "exe" || !isWin() || binName !== "codex") {
+      return mk({ requested: binName, source: "path", path: best.path, kind: best.kind, available: true });
+    }
+    const vendor = findVendorCodexExe(defaultNpmRoots());
+    if (vendor) return mk({ requested: binName, source: "fallback", path: vendor, kind: "exe", available: true });
+    return mk({ requested: binName, source: "path", path: best.path, kind: best.kind, available: true });
+  }
+  if (isWin() && binName === "codex") {
+    const vendor = findVendorCodexExe(defaultNpmRoots());
+    if (vendor) return mk({ requested: binName, source: "fallback", path: vendor, kind: "exe", available: true });
+  }
   for (const dir of fallbackDirs(binName)) {
-    const hit = probeBase(path.join(dir, binName));
+    const hit = upgradeCodexShimHit(binName, probeBase(path.join(dir, binName)));
     if (hit) return mk({ requested: binName, source: "fallback", path: hit.path, kind: hit.kind, available: true });
   }
   for (const rawExtra of extraPaths || []) {
     const p = cleanValue(rawExtra);
     if (!p) continue;
-    const hit = isRegularFile(p) ? probeBase(p, true) : probeBase(path.join(p, binName));
+    const hit = upgradeCodexShimHit(binName, isRegularFile(p) ? probeBase(p, true) : probeBase(path.join(p, binName)));
     if (hit) return mk({ requested: binName, source: "fallback", path: hit.path, kind: hit.kind, available: true });
   }
   return mk({ requested: binName, reason: `"${binName}" was not found on PATH or in standard install locations.` });
@@ -475,7 +543,7 @@ export function cleanupTempFile(filePath) {
 
 const FOREIGN_PROVIDER_ENV = Object.freeze([
   "OPENAI_API_KEY", "OPENAI_ORG_ID", "OPENAI_ORGANIZATION", "OPENAI_PROJECT",
-  "DEEPSEEK_API_KEY", "HF_TOKEN", "HUGGINGFACE_API_KEY", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACEHUB_API_TOKEN",
+  "DEEPSEEK_API_KEY", "HF_TOKEN", "HUGGINGFACE_API_KEY", "HUGGINGFACE_HUB_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACEHUB_API_TOKEN",
   "LOCAL_LLM_API_KEY",
   "GEMINI_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY",
   "CEREBRAS_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY", "PERPLEXITY_API_KEY", "COHERE_API_KEY",

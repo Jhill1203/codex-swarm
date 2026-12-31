@@ -822,11 +822,24 @@ export class CrossSwarmBridge {
     return { state: normalizeBridgeRecord(res.value), status: res.status };
   }
 
-  #readOutboxEntries(sessionDir) {
+  #readOutboxData(sessionDir) {
     const raw = readFileTextReadOnly(this.#outboxPath(sessionDir));
-    if (raw === null) return [];
+    if (raw === null) return { entries: [], ackedOutboxUpToId: 0, ackedIds: [] };
     const byId = new Map();
+    let ackedOutboxUpToId = 0;
+    const ackedSet = new Set();
     for (const rec of parseJsonlRecordsSafe(raw)) {
+      if (rec.type === "ack") {
+        const upTo = Number(rec.upToId);
+        if (Number.isInteger(upTo) && upTo > ackedOutboxUpToId) ackedOutboxUpToId = upTo;
+        if (Array.isArray(rec.ids)) {
+          for (const rawAckId of rec.ids) {
+            const ackId = Number(rawAckId);
+            if (Number.isInteger(ackId) && ackId >= 1) ackedSet.add(ackId);
+          }
+        }
+        continue;
+      }
       const id = Number(rec.id);
       if (!Number.isInteger(id) || id < 1) continue;
       const targets = Array.isArray(rec.targets) ? rec.targets.map((t) => String(t).toLowerCase()) : [];
@@ -850,12 +863,30 @@ export class CrossSwarmBridge {
         relayText,
       });
     }
-    return [...byId.values()].sort((a, b) => a.id - b.id);
+    const entries = [...byId.values()].sort((a, b) => a.id - b.id);
+    const ackedIds = [...ackedSet].filter((id) => id > ackedOutboxUpToId).sort((a, b) => a - b);
+    return { entries, ackedOutboxUpToId, ackedIds };
   }
 
-  #countPendingOutbox(entries, state) {
-    const upTo = state?.ackedOutboxUpToId || 0;
-    const ackedSet = new Set(state?.ackedIds || []);
+  #effectiveAckState(bridgeState, outboxData) {
+    const ackedOutboxUpToId = Math.max(
+      bridgeState?.ackedOutboxUpToId || 0,
+      outboxData?.ackedOutboxUpToId || 0,
+    );
+    const ackedSet = new Set([
+      ...(bridgeState?.ackedIds || []),
+      ...(outboxData?.ackedIds || []),
+    ].filter((id) => Number.isInteger(id) && id > ackedOutboxUpToId));
+    return {
+      ackedOutboxUpToId,
+      ackedIds: [...ackedSet].sort((a, b) => a - b),
+      ackedSet,
+    };
+  }
+
+  #countPendingOutbox(entries, ackState) {
+    const upTo = ackState?.ackedOutboxUpToId || 0;
+    const ackedSet = ackState?.ackedSet || new Set(ackState?.ackedIds || []);
     let count = 0;
     for (const e of entries) {
       if (!isOutboxEntryAcked(e.id, upTo, ackedSet)) count++;
@@ -898,6 +929,8 @@ export class CrossSwarmBridge {
 
     const nativeSnapshot = readNativeSwarmSnapshot(resolvedNativeDir);
     const prev = this.#readBridgeState(sessionDir).state;
+    const outboxData = this.#readOutboxData(sessionDir);
+    const effectiveAck = this.#effectiveAckState(prev, outboxData);
     const sameTarget = Boolean(prev?.linked && prev?.nativeSwarmDir && path.resolve(prev.nativeSwarmDir) === resolvedNativeDir);
     const inboundCursorSeq = fromSeq !== undefined && fromSeq !== null
       ? fromSeq
@@ -915,8 +948,8 @@ export class CrossSwarmBridge {
       mirrorAll: Boolean(mirrorAll),
       inboundCursorSeq,
       mirroredNativeSeqs: sameTarget && fromSeq === undefined ? (prev?.mirroredNativeSeqs || []) : [],
-      ackedOutboxUpToId: prev?.ackedOutboxUpToId || 0,
-      ackedIds: prev?.ackedIds || [],
+      ackedOutboxUpToId: effectiveAck.ackedOutboxUpToId,
+      ackedIds: effectiveAck.ackedIds,
       linkedAt: sameTarget && prev?.linkedAt ? prev.linkedAt : ts,
       updatedAt: ts,
       lastSyncedAt: sameTarget ? (prev?.lastSyncedAt || null) : null,
@@ -935,12 +968,28 @@ export class CrossSwarmBridge {
     const bridgePath = this.#bridgePath(sessionDir);
     const prev = this.#readBridgeState(sessionDir).state;
     const wasLinked = Boolean(prev?.linked || fs.existsSync(bridgePath));
+    const outboxPath = this.#outboxPath(sessionDir);
+    if (prev && fs.existsSync(outboxPath)) {
+      const outboxData = this.#readOutboxData(sessionDir);
+      const effectiveAck = this.#effectiveAckState(prev, outboxData);
+      const outboxAckSet = new Set(outboxData.ackedIds);
+      const needsFlush = effectiveAck.ackedOutboxUpToId > outboxData.ackedOutboxUpToId
+        || effectiveAck.ackedIds.some((id) => !outboxAckSet.has(id));
+      if (needsFlush) {
+        appendJsonlWithRetry(outboxPath, {
+          type: "ack",
+          upToId: effectiveAck.ackedOutboxUpToId,
+          ids: effectiveAck.ackedIds,
+          ackedAt: nowIso(),
+        });
+      }
+    }
     removeFileWithRetry(bridgePath);
     removeFileWithRetry(`${bridgePath}.bak`);
     return {
       unlinked: wasLinked,
       previousConversationId: prev?.conversationId || null,
-      outboxPreserved: fs.existsSync(this.#outboxPath(sessionDir)),
+      outboxPreserved: fs.existsSync(outboxPath),
     };
   }
 
@@ -958,8 +1007,9 @@ export class CrossSwarmBridge {
     const opts = (hasDir ? maybeOpts : sessionDirOrOpts) || {};
     const { state } = this.#readBridgeState(sessionDir);
     const link = state?.linked ? state : null;
-    const outboxEntries = this.#readOutboxEntries(sessionDir);
-    const pendingOutboxCount = this.#countPendingOutbox(outboxEntries, state);
+    const outboxData = this.#readOutboxData(sessionDir);
+    const effectiveAck = this.#effectiveAckState(state, outboxData);
+    const pendingOutboxCount = this.#countPendingOutbox(outboxData.entries, effectiveAck);
     const nativeSnapshot = link?.nativeSwarmDir
       ? readNativeSwarmSnapshot(link.nativeSwarmDir, { maxPosts: opts.maxPosts ?? 100 })
       : null;
@@ -969,7 +1019,7 @@ export class CrossSwarmBridge {
       link,
       nativeSnapshot,
       pendingOutboxCount,
-      totalOutboxCount: outboxEntries.length,
+      totalOutboxCount: outboxData.entries.length,
       lastSyncedAt: link?.lastSyncedAt || null,
     };
   }
@@ -982,8 +1032,9 @@ export class CrossSwarmBridge {
     const sessionDir = this.#resolveSessionDir(sessionDirArg);
     const { state } = this.#readBridgeState(sessionDir);
     const link = state?.linked ? state : null;
-    const outboxEntries = this.#readOutboxEntries(sessionDir);
-    const pendingOutbox = this.#countPendingOutbox(outboxEntries, state);
+    const outboxData = this.#readOutboxData(sessionDir);
+    const effectiveAck = this.#effectiveAckState(state, outboxData);
+    const pendingOutbox = this.#countPendingOutbox(outboxData.entries, effectiveAck);
 
     if (!link) {
       return {
@@ -1255,13 +1306,15 @@ export class CrossSwarmBridge {
       return { queued: false, entries: [], reason: "no_native_targets" };
     }
 
-    const existing = this.#readOutboxEntries(sessionDir);
+    const outboxData = this.#readOutboxData(sessionDir);
+    const existing = outboxData.entries;
+    const effectiveAck = this.#effectiveAckState(state, outboxData);
     const normSeq = Number.isInteger(Number(codexSeq)) && Number(codexSeq) > 0 ? Number(codexSeq) : 0;
     if (normSeq > 0 && existing.some((e) => e.codexSeq === normSeq)) {
       return { queued: false, entries: [], reason: "duplicate_codex_seq" };
     }
 
-    const maxExistingId = existing.reduce((max, e) => Math.max(max, e.id), state?.ackedOutboxUpToId || 0);
+    const maxExistingId = existing.reduce((max, e) => Math.max(max, e.id), effectiveAck.ackedOutboxUpToId);
     const nextId = maxExistingId + 1;
     const safeFrom = sanitizeAgentToken(fromAgent, "coordinator");
     const safeChannel = typeof channel === "string" && channel.trim()
@@ -1307,9 +1360,11 @@ export class CrossSwarmBridge {
     const limit = Number.isInteger(opts.limit) && opts.limit >= 0 ? Math.min(opts.limit, 500) : 50;
 
     const { state } = this.#readBridgeState(sessionDir);
-    const ackedUpTo = state?.ackedOutboxUpToId || 0;
-    const ackedSet = new Set(state?.ackedIds || []);
-    const allEntries = this.#readOutboxEntries(sessionDir);
+    const outboxData = this.#readOutboxData(sessionDir);
+    const effectiveAck = this.#effectiveAckState(state, outboxData);
+    const ackedUpTo = effectiveAck.ackedOutboxUpToId;
+    const ackedSet = effectiveAck.ackedSet;
+    const allEntries = outboxData.entries;
 
     let totalPending = 0;
     const matched = [];
@@ -1334,8 +1389,9 @@ export class CrossSwarmBridge {
   }
 
   /**
-   * Acknowledges relayed outbox entries in `native-bridge.json` (`ackedOutboxUpToId` + `ackedIds`)
-   * so they are never relayed twice.
+   * Acknowledges relayed outbox entries durably in `native-outbox.jsonl` (preserved across
+   * `unlink()` / re-`link()`) and mirrors `ackedOutboxUpToId` + `ackedIds` in `native-bridge.json`
+   * when linked so entries are never relayed twice.
    */
   ackOutbox(sessionDirOrOpts, maybeOpts) {
     const hasDir = typeof sessionDirOrOpts === "string";
@@ -1364,26 +1420,40 @@ export class CrossSwarmBridge {
     }
 
     const { state: prev } = this.#readBridgeState(sessionDir);
-    const base = prev || normalizeBridgeRecord({ linked: false });
+    const outboxData = this.#readOutboxData(sessionDir);
+    const effectiveAck = this.#effectiveAckState(prev, outboxData);
     const nextUpTo = upToId !== undefined && upToId !== null
-      ? Math.max(base.ackedOutboxUpToId || 0, upToId)
-      : (base.ackedOutboxUpToId || 0);
-    const ackedSet = new Set([...(base.ackedIds || []), ...validIds].filter((id) => id > nextUpTo));
-    const nextAckedIds = [...ackedSet].sort((a, b) => a - b);
+      ? Math.max(effectiveAck.ackedOutboxUpToId, upToId)
+      : effectiveAck.ackedOutboxUpToId;
+    const nextAckedSet = new Set([...effectiveAck.ackedIds, ...validIds].filter((id) => id > nextUpTo));
+    const nextAckedIds = [...nextAckedSet].sort((a, b) => a - b);
+    const ts = nowIso();
 
-    const updated = normalizeBridgeRecord({
-      ...base,
+    // Persist durable ack record alongside outbox history so unlink()+link() never replays acked entries.
+    appendJsonlWithRetry(this.#outboxPath(sessionDir), {
+      type: "ack",
+      upToId: nextUpTo,
+      ids: nextAckedIds,
+      ackedAt: ts,
+    });
+
+    if (prev) {
+      const updated = normalizeBridgeRecord({
+        ...prev,
+        ackedOutboxUpToId: nextUpTo,
+        ackedIds: nextAckedIds,
+        updatedAt: ts,
+      });
+      writeJsonAtomic(this.#bridgePath(sessionDir), updated, { backup: true });
+    }
+
+    const pendingOutboxCount = this.#countPendingOutbox(outboxData.entries, {
+      ackedOutboxUpToId: nextUpTo,
+      ackedSet: nextAckedSet,
+    });
+    return {
       ackedOutboxUpToId: nextUpTo,
       ackedIds: nextAckedIds,
-      updatedAt: nowIso(),
-    });
-    writeJsonAtomic(this.#bridgePath(sessionDir), updated, { backup: true });
-
-    const allEntries = this.#readOutboxEntries(sessionDir);
-    const pendingOutboxCount = this.#countPendingOutbox(allEntries, updated);
-    return {
-      ackedOutboxUpToId: updated.ackedOutboxUpToId,
-      ackedIds: updated.ackedIds,
       pendingOutboxCount,
     };
   }

@@ -573,10 +573,12 @@ export class DshDriver {
   }
 
   cleanupWorker(workerKey, { sessionDir, workerName } = {}) {
+    const entry = this.activeProcs.get(workerKey);
     this.interrupt(workerKey);
     if (sessionDir && workerName) {
       try { fs.unlinkSync(path.join(sessionDir, "bridge", `${workerName}.dsh-patch.yml`)); } catch {}
     }
+    return entry?.killPromise || Promise.resolve(true);
   }
 
   async runTurn({

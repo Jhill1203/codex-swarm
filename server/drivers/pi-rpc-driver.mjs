@@ -305,6 +305,7 @@ class RpcWorkerProc {
       const p = this.pending.get(msg.id);
       this.pending.delete(msg.id);
       clearTimeout(p.timer);
+      try { p.onResponse?.(msg); } catch {}
       p.resolve(msg);
       return;
     }
@@ -324,6 +325,7 @@ class RpcWorkerProc {
     }
     const id = opts.id || this.nextId();
     const quarantine = opts.quarantine !== false;
+    const onResponse = typeof opts.onResponse === "function" ? opts.onResponse : null;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -337,7 +339,7 @@ class RpcWorkerProc {
         reject(err);
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, onResponse });
       try {
         stdin.write(JSON.stringify({ id, ...payload }) + "\n", (err) => {
           if (!err) return;
@@ -455,12 +457,21 @@ export class PiRpcDriver {
     }
   }
 
-  async listModels({ all = false } = {}) {
+  async listModels({ all = false, modelProvider = null } = {}) {
     const probe = await this._probeModels();
     const defModelObj = probe.defModelObj;
     const defModel = defModelObj?.provider && defModelObj?.id
       ? `${defModelObj.provider}/${defModelObj.id}`
       : (defModelObj?.id || null);
+    const normFilterProvider = typeof modelProvider === "string" && modelProvider.trim()
+      ? (["huggingface", "hugging-face"].includes(modelProvider.trim().toLowerCase()) ? "hf" : modelProvider.trim().toLowerCase())
+      : null;
+    const matchesFilter = (p) => {
+      if (!normFilterProvider) return true;
+      const lower = String(p || "").trim().toLowerCase();
+      if (normFilterProvider === "hf") return lower === "hf" || lower === "huggingface" || lower === "hugging-face";
+      return lower === normFilterProvider;
+    };
     // isDefault must match provider + id exactly (ids collide across providers, e.g. gpt-oss on hf vs ollama).
     const idCount = new Map();
     for (const m of probe.rawModels) idCount.set(m.id, (idCount.get(m.id) || 0) + 1);
@@ -469,17 +480,19 @@ export class PiRpcDriver {
       if (defModelObj.provider) return (m.provider || null) === defModelObj.provider;
       return idCount.get(m.id) === 1;
     };
-    const allModels = probe.rawModels.map((m) => {
-      const slug = m.provider ? `${m.provider}/${m.id}` : m.id;
-      return {
-        slug,
-        id: m.id,
-        provider: m.provider || null,
-        name: m.name || m.id,
-        isDefault: isDefaultModel(m),
-        reasoningLevels: m.reasoning ? ["low", "medium", "high", "xhigh", "max"] : [],
-      };
-    });
+    const allModels = probe.rawModels
+      .filter((m) => matchesFilter(m.provider))
+      .map((m) => {
+        const slug = m.provider ? `${m.provider}/${m.id}` : m.id;
+        return {
+          slug,
+          id: m.id,
+          provider: m.provider || null,
+          name: m.name || m.id,
+          isDefault: isDefaultModel(m),
+          reasoningLevels: m.reasoning ? ["low", "medium", "high", "xhigh", "max"] : [],
+        };
+      });
     let models = allModels;
     if (!all && allModels.length > 25) {
       const defProv = defModelObj?.provider || null;
@@ -496,25 +509,35 @@ export class PiRpcDriver {
       };
       for (const m of allModels) if (m.isDefault) add(m);
       for (const m of allModels) if (isGptOss(m)) add(m);
-      let hfCount = 0;
-      for (const m of allModels) { if (isHf(m) && hfCount < 12) { add(m); hfCount++; } }
-      let localCount = 0;
-      for (const m of allModels) { if (isLocal(m) && localCount < 10) { add(m); localCount++; } }
-      let n = 0;
-      for (const m of allModels) {
-        if (defProv && m.provider === defProv && n < 12) { add(m); n++; }
-      }
-      const perProvider = new Map();
-      for (const m of allModels) {
-        if (seen.has(m.slug) || !interesting.test(m.slug)) continue;
-        const c = perProvider.get(m.provider) || 0;
-        if (c >= 4) continue;
-        perProvider.set(m.provider, c + 1);
-        add(m);
+      if (normFilterProvider) {
+        for (const m of allModels) if (picked.length < 48) add(m);
+      } else {
+        let hfCount = 0;
+        for (const m of allModels) { if (isHf(m) && hfCount < 12) { add(m); hfCount++; } }
+        let localCount = 0;
+        for (const m of allModels) { if (isLocal(m) && localCount < 10) { add(m); localCount++; } }
+        let n = 0;
+        for (const m of allModels) {
+          if (defProv && m.provider === defProv && n < 12) { add(m); n++; }
+        }
+        const perProvider = new Map();
+        for (const m of allModels) {
+          if (seen.has(m.slug) || !interesting.test(m.slug)) continue;
+          const c = perProvider.get(m.provider) || 0;
+          if (c >= 4) continue;
+          perProvider.set(m.provider, c + 1);
+          add(m);
+        }
       }
       models = picked.slice(0, 48);
     }
-    const result = { harness: this.harness, defaultModel: defModel, models, totalAvailable: allModels.length };
+    const result = {
+      harness: this.harness,
+      ...(normFilterProvider ? { modelProvider: normFilterProvider } : {}),
+      defaultModel: defModel,
+      models,
+      totalAvailable: allModels.length,
+    };
     if (probe.error) result.error = probe.error;
     return result;
   }
@@ -554,17 +577,28 @@ export class PiRpcDriver {
     const proc = this.procs.get(workerKey);
     if (proc) {
       this.procs.delete(workerKey);
-      void proc.close();
+      return proc.close();
     }
+    return Promise.resolve(true);
   }
 
   cleanupWorker(workerKey) {
     const active = this.activeTurns.get(workerKey);
+    const activeProc = active?.proc || null;
     if (active) {
       active.aborted = true;
       active.finish({ status: "interrupted", error: null });
     }
-    this.resetWorkerProcess(workerKey);
+    const kills = [];
+    const mappedProc = this.procs.get(workerKey);
+    if (mappedProc) {
+      this.procs.delete(workerKey);
+      kills.push(mappedProc.close());
+    }
+    if (activeProc && activeProc !== mappedProc) {
+      kills.push(activeProc.close());
+    }
+    return kills.length ? Promise.allSettled(kills).then(() => true) : Promise.resolve(true);
   }
 
   async _ensureProc({
@@ -923,10 +957,11 @@ export class PiRpcDriver {
         if (msg.type === "agent_settled" || msg.type === "session_settled" || msg.type === "sessionSettled" || msg.sessionSettled === true) {
           const evtId = msg.id ?? msg.requestId ?? msg.promptId;
           if (evtId !== undefined && evtId !== null && active.promptId && evtId !== active.promptId) return;
+          const idMatched = evtId !== undefined && evtId !== null && Boolean(active.promptId) && evtId === active.promptId;
           proc.settleProtocol = true;
           const handled = msg.disposition === "handled" || msg.agentInvoked === false;
           // Ignore stale settle events that belong to a previous turn (nothing of ours has happened yet).
-          if (!active.sawAgentActivity && !handled && !active.promptAccepted) return;
+          if (!idMatched && !active.sawAgentActivity && !handled && !active.promptAccepted) return;
           if (msg.aborted === true || msg.status === "aborted") active.aborted = true;
           if (msg.error && !turnError) {
             const errMsg = typeof msg.error === "string" ? msg.error : (msg.error.message || `${this.harness} error`);
@@ -1082,7 +1117,11 @@ export class PiRpcDriver {
       // Reserve the prompt request id BEFORE sending so early prompt_result events can be matched.
       active.promptId = proc.nextId();
       try {
-        const promptRes = await proc.request({ type: "prompt", message: String(prompt || "") }, 15_000, { id: active.promptId });
+        const promptRes = await proc.request(
+          { type: "prompt", message: String(prompt || "") },
+          15_000,
+          { id: active.promptId, onResponse: () => { active.promptAccepted = true; } }
+        );
         active.promptAccepted = true;
         if (!promptRes?.success) {
           settle({ status: "failed", error: { message: promptRes?.error || `${this.harness} prompt rejected` } });
