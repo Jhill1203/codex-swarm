@@ -6,6 +6,17 @@
  */
 import readline from "node:readline";
 import { callBoardBridge } from "./board-bridge.mjs";
+import { PLUGIN_VERSION } from "./version.mjs";
+
+// Newest first. Unsupported client versions are answered with our newest supported version.
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const DRAIN_TIMEOUT_MS = 10_000;
+
+function negotiateProtocolVersion(requested) {
+  return typeof requested === "string" && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+    ? requested
+    : SUPPORTED_PROTOCOL_VERSIONS[0];
+}
 
 const SOCKET_PATH = process.env.SWARM_BRIDGE_SOCK || "";
 const TOKEN = process.env.SWARM_BRIDGE_TOKEN || "";
@@ -40,17 +51,19 @@ const BRIDGE_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["status", "models", "add", "model", "channel", "kill"] },
+        action: { type: "string", enum: ["status", "models", "add", "model", "channel", "kill", "reset_thread"] },
         name: S,
         brief: S,
         fork: S,
         harness: { type: "string", enum: ["codex", "claude", "pi", "omp", "dsh"] },
         model: S,
+        modelProvider: S,
         role: S,
         channel: S,
         topic: S,
         reason: S,
         all: B,
+        discard: B,
         n: I(1, 64),
         tasks: { type: "array", items: S, minItems: 1, maxItems: 64 },
         channels: { type: "array", items: S },
@@ -65,21 +78,26 @@ const BRIDGE_TOOLS = [
   },
 ];
 
+process.stdout.on("error", () => {});
+
 function send(msg) {
-  process.stdout.write(JSON.stringify(msg) + "\n");
+  try {
+    if (!process.stdout.destroyed && !process.stdout.writableEnded) {
+      process.stdout.write(JSON.stringify(msg) + "\n");
+    }
+  } catch {}
 }
 
 async function handleRequest(msg) {
   const { id, method, params } = msg;
   if (method === "initialize") {
-    const version = params?.protocolVersion || "2025-03-26";
     send({
       jsonrpc: "2.0",
       id,
       result: {
-        protocolVersion: version,
+        protocolVersion: negotiateProtocolVersion(params?.protocolVersion),
         capabilities: { tools: {} },
-        serverInfo: { name: "swarm", version: "0.7.1" },
+        serverInfo: { name: "swarm", version: PLUGIN_VERSION },
       },
     });
     return;
@@ -120,17 +138,46 @@ async function handleRequest(msg) {
     }
     return;
   }
-  if (id !== undefined) {
+  if (id !== undefined && id !== null) {
     send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
   }
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const inflight = new Set();
 rl.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
   let msg;
   try { msg = JSON.parse(trimmed); } catch { return; }
-  void handleRequest(msg);
+  const p = Promise.resolve()
+    .then(() => handleRequest(msg))
+    .catch((err) => {
+      if (msg?.id !== undefined && msg?.id !== null) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: `Internal error: ${err?.message || String(err)}` } });
+      }
+    })
+    .finally(() => inflight.delete(p));
+  inflight.add(p);
 });
-rl.on("close", () => process.exit(0));
+// EOF on stdin: drain pending async tools/call replies (bounded) before exiting so no reply is lost.
+rl.on("close", async () => {
+  if (inflight.size) {
+    let timer;
+    await Promise.race([
+      Promise.allSettled([...inflight]),
+      new Promise((resolve) => { timer = setTimeout(resolve, DRAIN_TIMEOUT_MS); }),
+    ]);
+    clearTimeout(timer);
+  }
+  const exitNow = () => process.exit(0);
+  if (process.stdout.destroyed || process.stdout.writableEnded) return exitNow();
+  const guard = setTimeout(exitNow, 250);
+  guard.unref?.();
+  try {
+    process.stdout.write("", () => { clearTimeout(guard); exitNow(); });
+  } catch {
+    clearTimeout(guard);
+    exitNow();
+  }
+});

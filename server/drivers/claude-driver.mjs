@@ -1,9 +1,20 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { normalizeEffortForHarness, resolveBinary } from "./index.mjs";
+import {
+  cleanupTempFile,
+  createJsonlParser,
+  describeLaunch,
+  isCmdSafeArg,
+  killProcessTree,
+  normalizeEffortForHarness,
+  promptFileThreshold,
+  resolveBinaryPlan,
+  scopedChildEnv,
+  spawnResolved,
+  writeTempPromptFile,
+} from "./index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_MCP_PATH = path.resolve(__dirname, "..", "bridge-mcp.mjs");
@@ -35,8 +46,10 @@ function readLocalClaudeSettings() {
   }
 }
 
+// Preset slugs stay selectable, but none is reported as the default: the CLI/settings pick the real default.
 const CLAUDE_MODELS = Object.freeze([
-  { slug: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", isDefault: true, reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
+  { slug: "claude-opus-5-6", name: "Claude Opus 5.6", isDefault: false, reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
+  { slug: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", isDefault: false, reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
   { slug: "claude-opus-4-6", name: "Claude Opus 4.6", isDefault: false, reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
   { slug: "claude-haiku-4-5", name: "Claude Haiku 4.5", isDefault: false, reasoningLevels: ["low", "medium", "high"] },
   { slug: "sonnet", name: "Sonnet alias", isDefault: false, reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
@@ -89,7 +102,9 @@ function buildClaudeArgs({
   resumeSessionId,
   forkSession,
   instructions,
+  instructionsFile,
   mcpConfigPath,
+  hasAnthropicApiKey = Boolean(process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim()),
 }) {
   const args = [
     "-p",
@@ -137,7 +152,7 @@ function buildClaudeArgs({
   if (pure) {
     args.push("--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands");
     // --bare skips OAuth/keychain and requires ANTHROPIC_API_KEY; only add when API key is present.
-    if (process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim()) {
+    if (hasAnthropicApiKey) {
       args.push("--bare");
     }
   } else {
@@ -148,7 +163,9 @@ function buildClaudeArgs({
     }
   }
 
-  if (instructions) {
+  if (instructionsFile) {
+    args.push("--append-system-prompt-file", instructionsFile);
+  } else if (instructions) {
     args.push("--append-system-prompt", instructions);
   }
   return args;
@@ -157,8 +174,19 @@ function buildClaudeArgs({
 export class ClaudeDriver {
   constructor(opts = {}) {
     this.harness = "claude";
-    this.bin = resolveBinary("claude", { explicit: opts.claudeBin, envVar: "CLAUDE_BIN" });
+    this._binOpts = { explicit: opts.claudeBin, envVar: "CLAUDE_BIN" };
+    this.plan = resolveBinaryPlan("claude", this._binOpts);
+    this.bin = this.plan.path || this.plan.requested || "claude";
     this.activeProcs = new Map(); // workerKey -> { child, settled }
+  }
+
+  /** Re-resolve lazily so installing claude.exe works without restarting the MCP server. */
+  _ensurePlan() {
+    if (!this.plan.available || (this.plan.path && !fs.existsSync(this.plan.path))) {
+      this.plan = resolveBinaryPlan("claude", this._binOpts);
+      this.bin = this.plan.path || this.plan.requested || "claude";
+    }
+    return this.plan;
   }
 
   listModels({ all = false } = {}) {
@@ -172,11 +200,12 @@ export class ClaudeDriver {
       models.push(m);
     };
     if (configuredDefault) {
+      const preset = CLAUDE_MODELS.find((m) => m.slug === configuredDefault);
       pushModel({
         slug: configuredDefault,
-        name: configuredDefault,
+        name: preset?.name || configuredDefault,
         isDefault: true,
-        reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+        reasoningLevels: preset?.reasoningLevels || ["low", "medium", "high", "xhigh", "max"],
       });
     }
     const pickerOpts = Array.isArray(cfg?.modelPicker?.options) ? cfg.modelPicker.options : [];
@@ -196,22 +225,25 @@ export class ClaudeDriver {
     }
     return {
       harness: "claude",
-      defaultModel: configuredDefault || "claude-sonnet-4-6",
+      defaultModel: configuredDefault || null,
+      defaultLabel: configuredDefault || "(CLI default)",
       models,
     };
   }
 
   steer(workerKey, text) {
     const entry = this.activeProcs.get(workerKey);
-    if (!entry || entry.settled || !entry.child?.stdin?.writable) return false;
+    const stdin = entry?.child?.stdin;
+    if (!entry || entry.settled || entry.stdinError || !stdin || stdin.destroyed || stdin.writableEnded || !stdin.writable) return false;
     try {
       const frame = JSON.stringify({
         type: "user",
         message: { role: "user", content: String(text || "") },
       });
-      entry.child.stdin.write(frame + "\n");
-      return true;
+      stdin.write(frame + "\n", (err) => { if (err) entry.stdinError = true; });
+      return !entry.stdinError;
     } catch {
+      entry.stdinError = true;
       return false;
     }
   }
@@ -220,11 +252,7 @@ export class ClaudeDriver {
     const entry = this.activeProcs.get(workerKey);
     if (!entry || entry.settled) return false;
     entry.interrupted = true;
-    try { entry.child.kill("SIGINT"); } catch {}
-    const t = setTimeout(() => {
-      try { if (!entry.settled) entry.child.kill("SIGKILL"); } catch {}
-    }, 1500);
-    t.unref?.();
+    if (!entry.killPromise) entry.killPromise = killProcessTree(entry.child, { graceMs: 1500 }).catch(() => false);
     return true;
   }
 
@@ -250,308 +278,365 @@ export class ClaudeDriver {
     forkParentThreadId,
     bridgeSocketPath,
     bridgeToken,
+    extraEnv,
     signal,
     onEvent,
   }) {
+    const plan = this._ensurePlan();
+    if (!plan.available) {
+      return {
+        status: "failed",
+        error: { message: `Claude CLI is not available: ${plan.reason || "binary not found"}` },
+        finalAnswer: "",
+        threadId: threadId || null,
+        resolvedModel: model || null,
+        usage: null,
+      };
+    }
     const isFork = !pure && !threadId && Boolean(forkParentThreadId);
     const resumeSessionId = pure ? null : (threadId || forkParentThreadId || null);
     const mcpConfigPath = !pure && bridgeSocketPath && bridgeToken
       ? writeBridgeMcpConfig({ sessionDir, workerName, socketPath: bridgeSocketPath, token: bridgeToken })
       : null;
 
-    const args = buildClaudeArgs({
-      sandbox,
-      model,
-      effort,
-      pure,
-      resumeSessionId,
-      forkSession: isFork,
-      instructions: (!resumeSessionId || isFork || pure) ? instructions : null,
-      mcpConfigPath,
-    });
+    const effectiveInstructions = (!resumeSessionId || isFork || pure) ? instructions : null;
+    let instructionsFile = null;
+    try {
+      const forceFile = /^(1|true|yes)$/i.test(process.env.CLAUDE_USE_PROMPT_FILE || "");
+      const unsafeForShell = describeLaunch(plan) === "cmd.exe" && effectiveInstructions && !isCmdSafeArg(effectiveInstructions);
+      if (effectiveInstructions && (forceFile || unsafeForShell || String(effectiveInstructions).length > promptFileThreshold())) {
+        try {
+          instructionsFile = writeTempPromptFile(sessionDir, `claude-${workerName || "worker"}`, effectiveInstructions);
+        } catch {
+          instructionsFile = null;
+        }
+      }
 
-    const child = spawn(this.bin, args, {
-      cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        // Keep the 3 lightweight swarm MCP tools eagerly loaded so Claude never
-        // invokes ToolSearch mid-session and busts prompt cache at high context.
+      // Keep the 3 lightweight swarm MCP tools eagerly loaded so Claude never
+      // invokes ToolSearch mid-session and busts prompt cache at high context.
+      const childEnv = scopedChildEnv("claude", {
         ENABLE_TOOL_SEARCH: "false",
-      },
-    });
+        ...(extraEnv && typeof extraEnv === "object" ? extraEnv : {}),
+      });
+      const hasAnthropicApiKey = Boolean(
+        Object.entries(childEnv).some(([k, v]) => k.toUpperCase() === "ANTHROPIC_API_KEY" && typeof v === "string" && v.trim())
+      );
 
-    const entry = { child, settled: false, interrupted: false };
-    this.activeProcs.set(workerKey, entry);
+      const args = buildClaudeArgs({
+        sandbox,
+        model,
+        effort,
+        pure,
+        resumeSessionId,
+        forkSession: isFork,
+        instructions: effectiveInstructions,
+        instructionsFile,
+        mcpConfigPath,
+        hasAnthropicApiKey,
+      });
 
-    let buf = "";
-    let stderr = "";
-    let finalSessionId = threadId || null;
-    let resolvedModel = model || null;
-    let finalAnswer = "";
-    let lastAssistantText = "";
-    let usage = null;
-    let resultError = null;
-    let sawResult = false;
-    const toolCalls = new Map(); // tool_use id -> { name, input }
-
-    const emit = (ev) => {
-      try { onEvent?.(ev); } catch {}
-    };
-
-    const handleLine = (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let msg;
-      try { msg = JSON.parse(trimmed); } catch { return; }
-
-      if (msg.session_id && msg.session_id !== finalSessionId) {
-        finalSessionId = msg.session_id;
-        emit({ type: "threadStarted", threadId: finalSessionId, model: msg.model || resolvedModel });
+      let child;
+      try {
+        child = spawnResolved(plan, args, {
+          cwd,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+          env: childEnv,
+        });
+      } catch (err) {
+        return {
+          status: "failed",
+          error: { message: `Failed to spawn claude (${plan.path}): ${err.message}` },
+          finalAnswer: "",
+          threadId: threadId || null,
+          resolvedModel: model || null,
+          usage: null,
+        };
       }
 
-      if (msg.type === "system" && msg.subtype === "init") {
-        if (msg.model) {
-          resolvedModel = msg.model;
-          emit({ type: "resolvedModel", model: resolvedModel });
-        }
-        return;
-      }
+      const entry = { child, settled: false, interrupted: false, stdinError: false, reapedAfterResult: false, killPromise: null, lingerTimer: null };
+      child.stdin.on("error", () => { entry.stdinError = true; });
+      this.activeProcs.set(workerKey, entry);
 
-      if (msg.type === "stream_event" && msg.event) {
-        const ev = msg.event;
-        if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta" && typeof ev.delta.text === "string") {
-          emit({ type: "delta", itemId: `cb-${ev.index ?? 0}`, delta: ev.delta.text });
-        }
-        return;
-      }
+      let stderr = "";
+      let finalSessionId = threadId || null;
+      let resolvedModel = model || null;
+      let finalAnswer = "";
+      let lastAssistantText = "";
+      let usage = null;
+      let resultError = null;
+      let sawResult = false;
+      const toolCalls = new Map(); // tool_use id -> { name, input }
 
-      if (msg.type === "assistant" && Array.isArray(msg.message?.content)) {
-        if (msg.message.model && !resolvedModel) {
-          resolvedModel = msg.message.model;
-          emit({ type: "resolvedModel", model: resolvedModel });
+      const emit = (ev) => {
+        try { onEvent?.(ev); } catch {}
+      };
+
+      const handleLine = (msg) => {
+        if (!msg || typeof msg !== "object") return;
+
+        if (msg.session_id && msg.session_id !== finalSessionId) {
+          finalSessionId = msg.session_id;
+          emit({ type: "threadStarted", threadId: finalSessionId, model: msg.model || resolvedModel });
         }
-        for (const block of msg.message.content) {
-          if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
-            lastAssistantText = block.text;
-            emit({ type: "item", phase: "completed", item: { type: "agentMessage", text: block.text, phase: "commentary" } });
-          } else if (block.type === "tool_use") {
-            toolCalls.set(block.id, { name: block.name, input: block.input || {} });
-            const tname = String(block.name || "");
+
+        if (msg.type === "system" && msg.subtype === "init") {
+          if (msg.model) {
+            resolvedModel = msg.model;
+            emit({ type: "resolvedModel", model: resolvedModel });
+          }
+          return;
+        }
+
+        if (msg.type === "stream_event" && msg.event) {
+          const ev = msg.event;
+          if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta" && typeof ev.delta.text === "string") {
+            emit({ type: "delta", itemId: `cb-${ev.index ?? 0}`, delta: ev.delta.text });
+          }
+          return;
+        }
+
+        if (msg.type === "assistant" && Array.isArray(msg.message?.content)) {
+          const liveModel = msg.message.model;
+          if (liveModel && liveModel !== "<synthetic>" && liveModel !== resolvedModel) {
+            resolvedModel = liveModel;
+            emit({ type: "resolvedModel", model: resolvedModel });
+          }
+          for (const block of msg.message.content) {
+            if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+              lastAssistantText = block.text;
+              emit({ type: "item", phase: "completed", item: { type: "agentMessage", text: block.text, phase: "commentary" } });
+            } else if (block.type === "tool_use") {
+              toolCalls.set(block.id, { name: block.name, input: block.input || {} });
+              const tname = String(block.name || "");
+              if (tname === "Bash") {
+                emit({
+                  type: "item",
+                  phase: "started",
+                  item: { type: "commandExecution", command: String(block.input?.command || "") },
+                });
+              } else if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tname)) {
+                const fp = block.input?.file_path || block.input?.notebook_path || "";
+                emit({
+                  type: "item",
+                  phase: "started",
+                  item: { type: "fileChange", status: "in_progress", changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: "" }] : [] },
+                });
+              } else {
+                const displayTool = tname.startsWith("mcp__swarm__") ? tname.slice("mcp__swarm__".length) : tname;
+                emit({
+                  type: "item",
+                  phase: "started",
+                  item: { type: "dynamicToolCall", tool: displayTool, arguments: block.input || {} },
+                });
+              }
+            }
+          }
+          return;
+        }
+
+        if (msg.type === "user" && Array.isArray(msg.message?.content)) {
+          for (const block of msg.message.content) {
+            if (block.type !== "tool_result") continue;
+            const call = toolCalls.get(block.tool_use_id);
+            if (!call) continue;
+            const textOut = typeof block.content === "string"
+              ? block.content
+              : Array.isArray(block.content)
+                ? block.content.map((c) => c?.text || "").join("\n")
+                : "";
+            const tname = String(call.name || "");
             if (tname === "Bash") {
               emit({
                 type: "item",
-                phase: "started",
-                item: { type: "commandExecution", command: String(block.input?.command || "") },
+                phase: "completed",
+                item: {
+                  type: "commandExecution",
+                  command: String(call.input?.command || ""),
+                  status: block.is_error ? "failed" : "completed",
+                  exitCode: block.is_error ? 1 : 0,
+                  aggregatedOutput: textOut,
+                },
               });
             } else if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tname)) {
-              const fp = block.input?.file_path || block.input?.notebook_path || "";
+              const fp = call.input?.file_path || call.input?.notebook_path || "";
               emit({
                 type: "item",
-                phase: "started",
-                item: { type: "fileChange", status: "in_progress", changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: "" }] : [] },
+                phase: "completed",
+                item: {
+                  type: "fileChange",
+                  status: block.is_error ? "failed" : "completed",
+                  changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: textOut.slice(0, 2000) }] : [],
+                },
+              });
+            } else if (tname.startsWith("mcp__swarm__")) {
+              emit({
+                type: "item",
+                phase: "completed",
+                item: {
+                  type: "dynamicToolCall",
+                  tool: tname.slice("mcp__swarm__".length),
+                  arguments: call.input,
+                  status: block.is_error ? "failed" : "completed",
+                  success: !block.is_error,
+                  contentItems: [{ type: "text", text: textOut.slice(0, 1000) }],
+                },
               });
             } else {
-              const displayTool = tname.startsWith("mcp__swarm__") ? tname.slice("mcp__swarm__".length) : tname;
               emit({
                 type: "item",
-                phase: "started",
-                item: { type: "dynamicToolCall", tool: displayTool, arguments: block.input || {} },
+                phase: "completed",
+                item: {
+                  type: "dynamicToolCall",
+                  tool: tname,
+                  arguments: call.input,
+                  status: block.is_error ? "failed" : "completed",
+                  success: !block.is_error,
+                  contentItems: [{ type: "text", text: textOut.slice(0, 400) }],
+                },
               });
             }
           }
+          return;
         }
-        return;
-      }
 
-      if (msg.type === "user" && Array.isArray(msg.message?.content)) {
-        for (const block of msg.message.content) {
-          if (block.type !== "tool_result") continue;
-          const call = toolCalls.get(block.tool_use_id);
-          if (!call) continue;
-          const textOut = typeof block.content === "string"
-            ? block.content
-            : Array.isArray(block.content)
-              ? block.content.map((c) => c?.text || "").join("\n")
-              : "";
-          const tname = String(call.name || "");
-          if (tname === "Bash") {
-            emit({
-              type: "item",
-              phase: "completed",
-              item: {
-                type: "commandExecution",
-                command: String(call.input?.command || ""),
-                status: block.is_error ? "failed" : "completed",
-                exitCode: block.is_error ? 1 : 0,
-                aggregatedOutput: textOut,
-              },
-            });
-          } else if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tname)) {
-            const fp = call.input?.file_path || call.input?.notebook_path || "";
-            emit({
-              type: "item",
-              phase: "completed",
-              item: {
-                type: "fileChange",
-                status: block.is_error ? "failed" : "completed",
-                changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: textOut.slice(0, 2000) }] : [],
-              },
-            });
-          } else if (tname.startsWith("mcp__swarm__")) {
-            emit({
-              type: "item",
-              phase: "completed",
-              item: {
-                type: "dynamicToolCall",
-                tool: tname.slice("mcp__swarm__".length),
-                arguments: call.input,
-                status: block.is_error ? "failed" : "completed",
-                success: !block.is_error,
-                contentItems: [{ type: "text", text: textOut.slice(0, 1000) }],
-              },
-            });
-          } else {
-            emit({
-              type: "item",
-              phase: "completed",
-              item: {
-                type: "dynamicToolCall",
-                tool: tname,
-                arguments: call.input,
-                status: block.is_error ? "failed" : "completed",
-                success: !block.is_error,
-                contentItems: [{ type: "text", text: textOut.slice(0, 400) }],
-              },
-            });
+        if (msg.type === "result") {
+          sawResult = true;
+          if (msg.session_id) {
+            finalSessionId = msg.session_id;
+            emit({ type: "threadStarted", threadId: finalSessionId, model: resolvedModel });
+          }
+          const normUsage = normalizeClaudeUsage(msg.usage);
+          if (normUsage) {
+            usage = normUsage;
+            emit({ type: "usage", usage: normUsage });
+          }
+          if (typeof msg.result === "string" && msg.result.trim()) {
+            finalAnswer = msg.result;
+            emit({ type: "item", phase: "completed", item: { type: "agentMessage", text: msg.result, phase: "final_answer" } });
+          }
+          if (msg.is_error || (msg.subtype && msg.subtype !== "success")) {
+            const errMsg = (Array.isArray(msg.errors) && msg.errors.length ? msg.errors.join("; ") : null)
+              || (typeof msg.result === "string" && msg.result)
+              || `Claude turn ended with subtype=${msg.subtype || "error"}`;
+            resultError = { message: errMsg, code: msg.subtype || "claude_error" };
+          }
+          // Close stdin so persistent stream-json process exits cleanly once the turn finishes.
+          try { child.stdin.end(); } catch {}
+          // Safety net: if the CLI is still running and lingers after its result, reap the tree.
+          if (child.exitCode === null && child.signalCode === null && !entry.settled && !entry.lingerTimer) {
+            entry.lingerTimer = setTimeout(() => {
+              if (!entry.settled && !entry.killPromise) {
+                entry.reapedAfterResult = true;
+                entry.killPromise = killProcessTree(child, { graceMs: 1000 }).catch(() => false);
+              }
+            }, 15_000);
+            entry.lingerTimer.unref?.();
           }
         }
-        return;
-      }
-
-      if (msg.type === "result") {
-        sawResult = true;
-        if (msg.session_id) {
-          finalSessionId = msg.session_id;
-          emit({ type: "threadStarted", threadId: finalSessionId, model: resolvedModel });
-        }
-        const normUsage = normalizeClaudeUsage(msg.usage);
-        if (normUsage) {
-          usage = normUsage;
-          emit({ type: "usage", usage: normUsage });
-        }
-        if (typeof msg.result === "string" && msg.result.trim()) {
-          finalAnswer = msg.result;
-          emit({ type: "item", phase: "completed", item: { type: "agentMessage", text: msg.result, phase: "final_answer" } });
-        }
-        if (msg.is_error || (msg.subtype && msg.subtype !== "success")) {
-          const errMsg = (Array.isArray(msg.errors) && msg.errors.length ? msg.errors.join("; ") : null)
-            || (typeof msg.result === "string" && msg.result)
-            || `Claude turn ended with subtype=${msg.subtype || "error"}`;
-          resultError = { message: errMsg, code: msg.subtype || "claude_error" };
-        }
-        // Close stdin so persistent stream-json process exits cleanly once the turn finishes.
-        try { child.stdin.end(); } catch {}
-      }
-    };
-
-    const onAbort = () => this.interrupt(workerKey);
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
-
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      buf += chunk;
-      for (let nl; (nl = buf.indexOf("\n")) !== -1; ) {
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        handleLine(line);
-      }
-    });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk;
-      if (stderr.length > 8000) stderr = stderr.slice(-8000);
-    });
-
-    // Send the initial user turn via stream-json stdin (keep stdin open until result for live steering!).
-    try {
-      child.stdin.write(JSON.stringify({
-        type: "user",
-        message: { role: "user", content: String(prompt || "") },
-      }) + "\n");
-    } catch {}
-
-    return await new Promise((resolve) => {
-      const finish = (res) => {
-        if (entry.settled) return;
-        entry.settled = true;
-        signal?.removeEventListener("abort", onAbort);
-        if (this.activeProcs.get(workerKey) === entry) this.activeProcs.delete(workerKey);
-        if (buf.trim()) handleLine(buf);
-        resolve(res);
       };
-      child.on("error", (err) => {
-        finish({
-          status: entry.interrupted || signal?.aborted ? "interrupted" : "failed",
-          error: { message: `Failed to spawn claude (${this.bin}): ${err.message}` },
-          finalAnswer: finalAnswer || lastAssistantText,
-          threadId: finalSessionId,
-          resolvedModel,
-          usage,
-        });
+
+      const parser = createJsonlParser(handleLine);
+
+      const onAbort = () => this.interrupt(workerKey);
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => parser.push(chunk));
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+        if (stderr.length > 8000) stderr = stderr.slice(-8000);
       });
-      child.on("close", (code, sig) => {
-        if (entry.interrupted || signal?.aborted) {
+
+      // Send the initial user turn via stream-json stdin (keep stdin open until result for live steering!).
+      try {
+        child.stdin.write(JSON.stringify({
+          type: "user",
+          message: { role: "user", content: String(prompt || "") },
+        }) + "\n");
+      } catch {}
+
+      return await new Promise((resolve) => {
+        const finish = (res) => {
+          if (entry.settled) return;
+          entry.settled = true;
+          clearTimeout(entry.lingerTimer);
+          signal?.removeEventListener("abort", onAbort);
+          if (this.activeProcs.get(workerKey) === entry) this.activeProcs.delete(workerKey);
+          resolve(res);
+        };
+        child.on("error", (err) => {
           finish({
-            status: "interrupted",
-            error: null,
+            status: entry.interrupted || signal?.aborted ? "interrupted" : "failed",
+            error: { message: `Failed to spawn claude (${this.bin}): ${err.message}` },
             finalAnswer: finalAnswer || lastAssistantText,
             threadId: finalSessionId,
             resolvedModel,
             usage,
           });
-          return;
-        }
-        if (resultError) {
+        });
+        child.on("close", (code, sig) => {
+          // Flush any trailing stdout line BEFORE evaluating result/error state.
+          parser.flush();
+          if (entry.interrupted || signal?.aborted) {
+            finish({
+              status: "interrupted",
+              error: null,
+              finalAnswer: finalAnswer || lastAssistantText,
+              threadId: finalSessionId,
+              resolvedModel,
+              usage,
+            });
+            return;
+          }
+          if (resultError) {
+            finish({
+              status: "failed",
+              error: resultError,
+              finalAnswer: finalAnswer || lastAssistantText,
+              threadId: finalSessionId,
+              resolvedModel,
+              usage,
+            });
+            return;
+          }
+          if (sawResult && (code === 0 || code === null || entry.reapedAfterResult)) {
+            finish({
+              status: "completed",
+              error: null,
+              finalAnswer: finalAnswer || lastAssistantText,
+              threadId: finalSessionId,
+              resolvedModel,
+              usage,
+            });
+            return;
+          }
+          const msg = stderr.trim() || `claude exited with code ${code}${sig ? ` (${sig})` : ""}`;
           finish({
             status: "failed",
-            error: resultError,
+            error: { message: msg },
             finalAnswer: finalAnswer || lastAssistantText,
             threadId: finalSessionId,
             resolvedModel,
             usage,
           });
-          return;
-        }
-        if (sawResult && (code === 0 || code === null)) {
-          finish({
-            status: "completed",
-            error: null,
-            finalAnswer: finalAnswer || lastAssistantText,
-            threadId: finalSessionId,
-            resolvedModel,
-            usage,
-          });
-          return;
-        }
-        const msg = stderr.trim() || `claude exited with code ${code}${sig ? ` (${sig})` : ""}`;
-        finish({
-          status: "failed",
-          error: { message: msg },
-          finalAnswer: finalAnswer || lastAssistantText,
-          threadId: finalSessionId,
-          resolvedModel,
-          usage,
         });
       });
-    });
+    } finally {
+      cleanupTempFile(instructionsFile);
+    }
   }
 
   async close() {
+    const kills = [];
     for (const key of [...this.activeProcs.keys()]) {
       this.interrupt(key);
+      const p = this.activeProcs.get(key)?.killPromise;
+      if (p) kills.push(p);
     }
+    await Promise.allSettled(kills);
     this.activeProcs.clear();
   }
 }

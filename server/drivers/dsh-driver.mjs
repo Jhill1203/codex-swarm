@@ -1,9 +1,15 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { normalizeEffortForHarness, resolveBinary } from "./index.mjs";
+import {
+  createJsonlParser,
+  killProcessTree,
+  normalizeEffortForHarness,
+  resolveBinaryPlan,
+  scopedChildEnv,
+  spawnResolved,
+} from "./index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_MCP_PATH = path.resolve(__dirname, "..", "bridge-mcp.mjs");
@@ -19,6 +25,66 @@ const DSH_MODELS = Object.freeze([
 ]);
 
 const NATIVE_PROVIDERS = new Set([API_KEY_PROVIDER, ACCOUNT_PROVIDER]);
+const EFFORT_ORDER = Object.freeze(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const STANDARD_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
+
+function unquote(s) {
+  return String(s ?? "").trim().replace(/^["']|["']$/g, "").trim();
+}
+
+function yamlTruthy(v) {
+  const s = unquote(v).toLowerCase();
+  return !["false", "no", "off", "null", "~", "0"].includes(s);
+}
+
+/** `[low, high]` -> ["low","high"] */
+function parseInlineList(body) {
+  return String(body).split(",").map((s) => unquote(s).toLowerCase()).filter(Boolean);
+}
+
+/** `{ low: true, high: false, max: { budget: 4000 } }` -> ["low", "max"] */
+function parseInlineMap(body) {
+  const out = [];
+  let depth = 0;
+  let start = 0;
+  const parts = [];
+  const s = String(body);
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "{" || ch === "[") depth++;
+    else if (ch === "}" || ch === "]") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) { parts.push(s.slice(start, i)); start = i + 1; }
+  }
+  parts.push(s.slice(start));
+  for (const part of parts) {
+    const m = part.match(/^\s*["']?([A-Za-z0-9_-]+)["']?\s*(?::\s*(.*))?$/);
+    if (!m) continue;
+    if (m[2] === undefined || yamlTruthy(m[2])) out.push(m[1].toLowerCase());
+  }
+  return out;
+}
+
+function addEffortEntry(model, content) {
+  if (/^-\s+/.test(content)) {
+    const item = content.replace(/^-\s+/, "");
+    const kv = item.match(/^["']?([A-Za-z0-9_-]+)["']?\s*:\s*(.*)$/);
+    if (kv) {
+      if (yamlTruthy(kv[2])) model.reasoningEfforts.push(kv[1].toLowerCase());
+    } else if (unquote(item)) {
+      model.reasoningEfforts.push(unquote(item).toLowerCase());
+    }
+    return;
+  }
+  const m = content.match(/^["']?([A-Za-z0-9_-]+)["']?\s*:\s*(.*)$/);
+  if (m && yamlTruthy(m[2])) model.reasoningEfforts.push(m[1].toLowerCase());
+}
+
+/** Levels advertised for a custom model (true/boolean-only => standard levels; false/none => []). */
+function customReasoningLevels(c) {
+  if (!c) return [];
+  if (Array.isArray(c.reasoningEfforts) && c.reasoningEfforts.length) return [...new Set(c.reasoningEfforts)];
+  return c.reasoningAny ? [...STANDARD_EFFORTS] : [];
+}
 
 function stripYamlComment(line) {
   let quote = null;
@@ -74,9 +140,13 @@ function parseLlmPiAiModels(lines) {
   let inModels = false;
   let modelsIndent = -1;
   let curModel = null;
+  let effortsIndent = -1;
+  let effortsChildIndent = -1;
   const flushModel = () => {
     if (curModel && curProvider) customModels.push({ provider: curProvider, ...curModel });
     curModel = null;
+    effortsIndent = -1;
+    effortsChildIndent = -1;
   };
   for (let i = start + 1; i < lines.length; i++) {
     const rawLine = lines[i];
@@ -126,18 +196,40 @@ function parseLlmPiAiModels(lines) {
         inModels = false;
         continue;
       }
+      if (effortsIndent >= 0) {
+        const isItem = /^-\s+/.test(content) && !/^-\s+id:/.test(content);
+        if (indent > effortsIndent || (indent === effortsIndent && isItem)) {
+          if (effortsChildIndent < 0) effortsChildIndent = indent;
+          // Only read direct entries of reasoningEfforts (skip nested keys like thinkingBudget under a level).
+          if (curModel && indent === effortsChildIndent) addEffortEntry(curModel, content);
+          continue;
+        }
+        effortsIndent = -1;
+        effortsChildIndent = -1;
+      }
       const idMatch = content.match(/^-\s+id:\s*["']?([^\s"']+)["']?$/);
       if (idMatch) {
         flushModel();
-        curModel = { id: idMatch[1], name: idMatch[1], reasoningEfforts: [] };
+        curModel = { id: idMatch[1], name: idMatch[1], reasoningEfforts: [], reasoningAny: false };
         continue;
       }
       if (!curModel) continue;
       const nameMatch = content.match(/^name:\s*["']?(.+?)["']?\s*$/);
       if (nameMatch) { curModel.name = nameMatch[1]; continue; }
-      const reInline = content.match(/^reasoningEfforts:\s*\[([^\]]*)\]/);
-      if (reInline) {
-        curModel.reasoningEfforts = reInline[1].split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+      const reMatch = content.match(/^reasoningEfforts:\s*(.*)$/);
+      if (reMatch) {
+        const val = reMatch[1].trim();
+        if (val === "") {
+          effortsIndent = indent;
+        } else if (val.startsWith("[")) {
+          const close = val.lastIndexOf("]");
+          curModel.reasoningEfforts = parseInlineList(val.slice(1, close >= 0 ? close : undefined));
+        } else if (val.startsWith("{")) {
+          const close = val.lastIndexOf("}");
+          curModel.reasoningEfforts = parseInlineMap(val.slice(1, close >= 0 ? close : undefined));
+        } else if (yamlTruthy(val)) {
+          curModel.reasoningAny = true;
+        }
       }
     }
   }
@@ -162,10 +254,23 @@ export function readHeadlessProfileDefault() {
   return readHeadlessProfileInfo().default;
 }
 
-function supportsReasoningEffort(provider, model, profileInfo) {
-  if (NATIVE_PROVIDERS.has(provider)) return true;
+/**
+ * Pick the effort level to emit for a provider/model. Native DeepSeek providers accept any normalized level;
+ * custom models only get a level they actually advertise (closest lower, else closest higher).
+ */
+function resolveEffortForModel(provider, model, profileInfo, effort) {
+  if (!effort) return null;
+  if (NATIVE_PROVIDERS.has(provider)) return effort;
   const custom = profileInfo?.customModels?.find((m) => m.provider === provider && m.id === model);
-  return Boolean(custom && Array.isArray(custom.reasoningEfforts) && custom.reasoningEfforts.length > 0);
+  const levels = customReasoningLevels(custom);
+  if (!levels.length) return null;
+  if (levels.includes(effort)) return effort;
+  const rank = (l) => EFFORT_ORDER.indexOf(l);
+  const want = rank(effort);
+  const sorted = levels.filter((l) => rank(l) >= 0).sort((a, b) => rank(a) - rank(b));
+  if (!sorted.length) return null;
+  const lower = sorted.filter((l) => rank(l) <= want);
+  return lower.length ? lower[lower.length - 1] : sorted[0];
 }
 
 function resolveDefaultProvider() {
@@ -179,16 +284,53 @@ function resolveDefaultProvider() {
   return API_KEY_PROVIDER;
 }
 
-export function splitProviderModel(rawModel, profileInfo = null) {
-  const profileDef = (profileInfo || readHeadlessProfileInfo()).default;
+function canonicalProviderId(p) {
+  const s = typeof p === "string" ? p.trim() : "";
+  if (!s) return "";
+  const lower = s.toLowerCase();
+  return lower === "huggingface" || lower === "hugging-face" ? "hf" : s;
+}
+
+/**
+ * Split a raw model slug into { provider, model }.
+ * - explicitProvider (e.g. "hf") wins and keeps provider-native slugs intact ("openai/gpt-oss-120b:cerebras").
+ * - "hf/..." / "huggingface/..." shorthand => { provider: "hf", model: rest }.
+ * - otherwise "provider/model" splits on the first slash (e.g. "openai/gpt-5").
+ */
+export function splitProviderModel(rawModel, profileInfo = null, explicitProvider = null) {
+  const info = profileInfo || readHeadlessProfileInfo();
+  const profileDef = info.default;
   const defaultProvider = profileDef?.provider || resolveDefaultProvider();
   const defaultModel = profileDef?.model || DEFAULT_MODEL;
-  if (!rawModel || typeof rawModel !== "string") return { provider: defaultProvider, model: defaultModel };
-  const trimmed = rawModel.trim();
+  const trimmed = typeof rawModel === "string" ? rawModel.trim() : "";
+  const explicit = canonicalProviderId(explicitProvider);
+  if (explicit) {
+    let model = trimmed;
+    if (model) {
+      const lower = model.toLowerCase();
+      const prefixes = [`${explicit.toLowerCase()}/`];
+      if (explicit === "hf") prefixes.push("hf:", "huggingface/", "huggingface:");
+      for (const pre of prefixes) {
+        if (lower.startsWith(pre) && model.length > pre.length) { model = model.slice(pre.length); break; }
+      }
+    } else {
+      model = profileDef?.provider === explicit && profileDef?.model ? profileDef.model : DEFAULT_MODEL;
+    }
+    return { provider: explicit, model };
+  }
   if (!trimmed) return { provider: defaultProvider, model: defaultModel };
+  const hfColon = trimmed.match(/^(?:hf|huggingface):(.+)$/i);
+  if (hfColon) return { provider: "hf", model: hfColon[1] };
+  // Preserve provider-native slugs containing "/" (e.g. openai/gpt-oss-120b) when declared under defaultProvider.
+  if (info.customModels?.some((m) => m.provider === defaultProvider && m.id === trimmed)) {
+    return { provider: defaultProvider, model: trimmed };
+  }
   const slash = trimmed.indexOf("/");
   if (slash > 0 && slash < trimmed.length - 1) {
-    return { provider: trimmed.slice(0, slash), model: trimmed.slice(slash + 1) };
+    const head = trimmed.slice(0, slash);
+    const rest = trimmed.slice(slash + 1);
+    if (/^(hf|huggingface)$/i.test(head)) return { provider: "hf", model: rest };
+    return { provider: head, model: rest };
   }
   const isBuiltInModel = DSH_MODELS.some((m) => m.slug === trimmed);
   return { provider: isBuiltInModel ? resolveDefaultProvider() : defaultProvider, model: trimmed };
@@ -217,6 +359,7 @@ function writeDshPatchOverlay({
   sessionDir,
   workerName,
   model,
+  modelProvider,
   effort,
   pure,
   bridgeSocketPath,
@@ -228,12 +371,13 @@ function writeDshPatchOverlay({
 
   const entries = [];
   const profileInfo = readHeadlessProfileInfo();
-  const pm = splitProviderModel(model, profileInfo);
+  const pm = splitProviderModel(model, profileInfo, modelProvider);
   const rawEffort = typeof effort === "string" ? effort.trim().toLowerCase() : "";
-  const explicitEffort = rawEffort && rawEffort !== "default" && rawEffort !== "off"
+  const requestedEffort = rawEffort && rawEffort !== "default" && rawEffort !== "off"
     ? normalizeEffortForHarness("dsh", rawEffort)
     : null;
-  const canUseEffort = Boolean(explicitEffort && supportsReasoningEffort(pm.provider, pm.model, profileInfo));
+  const explicitEffort = resolveEffortForModel(pm.provider, pm.model, profileInfo, requestedEffort);
+  const canUseEffort = Boolean(explicitEffort);
 
   if (pm.provider === ACCOUNT_PROVIDER) {
     // dsh-headless disables local account/credentials plugins by default; re-enable them when using DeepSeek Account login.
@@ -251,7 +395,7 @@ function writeDshPatchOverlay({
     && profileInfo.default.provider === pm.provider
     && profileInfo.default.model === pm.model
   );
-  if (model || canUseEffort || (pm.provider !== API_KEY_PROVIDER && !matchesProfileDefault)) {
+  if (model || modelProvider || canUseEffort || (pm.provider !== API_KEY_PROVIDER && !matchesProfileDefault)) {
     const cfg = { provider: pm.provider, model: pm.model };
     if (canUseEffort) cfg.reasoningEffort = explicitEffort;
     entries.push({ id: "agent-default-model", config: cfg });
@@ -335,8 +479,19 @@ function buildDshArgs({
 export class DshDriver {
   constructor(opts = {}) {
     this.harness = "dsh";
-    this.bin = resolveBinary("dsh", { explicit: opts.dshBin, envVar: "DSH_BIN" });
+    this._binOpts = { explicit: opts.dshBin, envVar: "DSH_BIN" };
+    this.plan = resolveBinaryPlan("dsh", this._binOpts);
+    this.bin = this.plan.path || this.plan.requested || "dsh";
     this.activeProcs = new Map(); // workerKey -> { child, settled, interrupted }
+  }
+
+  /** Re-resolve lazily so installing dsh later works without restarting the MCP server. */
+  _ensurePlan() {
+    if (!this.plan.available || (this.plan.path && !fs.existsSync(this.plan.path))) {
+      this.plan = resolveBinaryPlan("dsh", this._binOpts);
+      this.bin = this.plan.path || this.plan.requested || "dsh";
+    }
+    return this.plan;
   }
 
   listModels({ all = false } = {}) {
@@ -358,7 +513,7 @@ export class DshDriver {
         slug: profDef.model || defaultModel,
         name: defCustom?.name || profDef.model || defaultModel,
         isDefault: true,
-        reasoningLevels: defCustom?.reasoningEfforts || [],
+        reasoningLevels: customReasoningLevels(defCustom),
       });
       for (const c of info.customModels) {
         const slug = c.provider === profDef.provider ? c.id : `${c.provider}/${c.id}`;
@@ -366,7 +521,7 @@ export class DshDriver {
           slug,
           name: c.name || c.id,
           isDefault: false,
-          reasoningLevels: c.reasoningEfforts || [],
+          reasoningLevels: customReasoningLevels(c),
         });
       }
       if (all) {
@@ -391,7 +546,7 @@ export class DshDriver {
           slug: `${c.provider}/${c.id}`,
           name: c.name || c.id,
           isDefault: false,
-          reasoningLevels: c.reasoningEfforts || [],
+          reasoningLevels: customReasoningLevels(c),
         });
       }
     }
@@ -413,11 +568,7 @@ export class DshDriver {
     const entry = this.activeProcs.get(workerKey);
     if (!entry || entry.settled) return false;
     entry.interrupted = true;
-    try { entry.child.kill("SIGINT"); } catch {}
-    const t = setTimeout(() => {
-      try { if (!entry.settled) entry.child.kill("SIGKILL"); } catch {}
-    }, 1500);
-    t.unref?.();
+    if (!entry.killPromise) entry.killPromise = killProcessTree(entry.child, { graceMs: 1500 }).catch(() => false);
     return true;
   }
 
@@ -436,6 +587,7 @@ export class DshDriver {
     workspace,
     sandbox,
     model,
+    modelProvider,
     effort,
     pure,
     prompt,
@@ -443,14 +595,27 @@ export class DshDriver {
     threadId,
     bridgeSocketPath,
     bridgeToken,
+    extraEnv,
     signal,
     onEvent,
   }) {
+    const plan = this._ensurePlan();
+    if (!plan.available) {
+      return {
+        status: "failed",
+        error: { message: `DSH CLI is not available: ${plan.reason || "binary not found"}` },
+        finalAnswer: "",
+        threadId: threadId || null,
+        resolvedModel: splitProviderModel(model, null, modelProvider).model,
+        usage: null,
+      };
+    }
     const resumeSessionId = pure ? null : (threadId || null);
     const patchPath = writeDshPatchOverlay({
       sessionDir,
       workerName,
       model,
+      modelProvider,
       effort,
       pure,
       bridgeSocketPath,
@@ -464,20 +629,32 @@ export class DshDriver {
       additionalDirs,
     });
 
-    const child = spawn(this.bin, args, {
-      cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env },
-    });
+    let child;
+    try {
+      child = spawnResolved(plan, args, {
+        cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        env: scopedChildEnv("dsh", extraEnv && typeof extraEnv === "object" ? extraEnv : null),
+      });
+    } catch (err) {
+      return {
+        status: "failed",
+        error: { message: `Failed to spawn dsh (${plan.path}): ${err.message}` },
+        finalAnswer: "",
+        threadId: threadId || null,
+        resolvedModel: splitProviderModel(model, null, modelProvider).model,
+        usage: null,
+      };
+    }
     child.stdin.on("error", () => {});
 
-    const entry = { child, settled: false, interrupted: false };
+    const entry = { child, settled: false, interrupted: false, killPromise: null };
     this.activeProcs.set(workerKey, entry);
 
-    let buf = "";
     let stderr = "";
     let finalSessionId = threadId || null;
-    const resolvedModel = splitProviderModel(model).model;
+    const resolvedModel = splitProviderModel(model, null, modelProvider).model;
     let finalAnswer = "";
     let lastAssistantText = "";
     let usage = null;
@@ -491,11 +668,8 @@ export class DshDriver {
     };
     emit({ type: "resolvedModel", model: resolvedModel });
 
-    const handleLine = (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let msg;
-      try { msg = JSON.parse(trimmed); } catch { return; }
+    const handleLine = (msg) => {
+      if (!msg || typeof msg !== "object") return;
 
       if (msg.type === "session" && msg.sessionId) {
         if (msg.sessionId !== finalSessionId) {
@@ -643,19 +817,13 @@ export class DshDriver {
       }
     };
 
+    const parser = createJsonlParser(handleLine);
     const onAbort = () => this.interrupt(workerKey);
     if (signal?.aborted) onAbort();
     else signal?.addEventListener("abort", onAbort, { once: true });
 
     child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      buf += chunk;
-      for (let nl; (nl = buf.indexOf("\n")) !== -1; ) {
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        handleLine(line);
-      }
-    });
+    child.stdout.on("data", (chunk) => parser.push(chunk));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       stderr += chunk;
@@ -688,11 +856,8 @@ export class DshDriver {
         });
       });
       child.on("close", (code, sig) => {
-        if (buf.trim()) {
-          const tail = buf;
-          buf = "";
-          handleLine(tail);
-        }
+        // Flush trailing stdout BEFORE evaluating final/error state.
+        parser.flush();
         if (entry.interrupted || signal?.aborted) {
           finish({
             status: "interrupted",
@@ -740,9 +905,13 @@ export class DshDriver {
   }
 
   async close() {
+    const kills = [];
     for (const key of [...this.activeProcs.keys()]) {
       this.interrupt(key);
+      const p = this.activeProcs.get(key)?.killPromise;
+      if (p) kills.push(p);
     }
+    await Promise.allSettled(kills);
     this.activeProcs.clear();
   }
 }

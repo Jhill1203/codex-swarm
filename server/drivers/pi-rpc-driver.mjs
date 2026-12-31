@@ -1,12 +1,30 @@
-import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { normalizeEffortForHarness, resolveBinary } from "./index.mjs";
+import {
+  cleanupTempFile,
+  createJsonlParser,
+  describeLaunch,
+  isCmdSafeArg,
+  killProcessTree,
+  normalizeEffortForHarness,
+  promptFileThreshold,
+  resolveBinaryPlan,
+  scopedChildEnv,
+  spawnResolved,
+  writeTempPromptFile,
+} from "./index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PI_BOARD_EXT_PATH = path.resolve(__dirname, "pi-board-ext.mjs");
+
+const MODELS_CACHE_TTL_MS = 30_000;
+const MODELS_ERROR_TTL_MS = 5_000;
+// Fallback when only legacy `agent_end` is observed (no explicit settle event ever seen from this process).
+const LEGACY_SETTLE_GRACE_MS = 750;
+// Safety net when the process is known to emit settle events but this one never arrived.
+const MODERN_SETTLE_SAFETY_MS = 30_000;
 
 function normalizePiUsage(u) {
   if (!u || typeof u !== "object") return null;
@@ -36,16 +54,90 @@ function extractMessageText(message) {
     .join("\n");
 }
 
+/** Combine `modelProvider` + `model` unless the model is already qualified with that provider (or alias). */
+export function qualifyModel(model, modelProvider) {
+  const m = typeof model === "string" ? model.trim() : "";
+  const p = typeof modelProvider === "string" ? modelProvider.trim() : "";
+  if (!m) return "";
+  if (!p) return m;
+  const pLower = p.toLowerCase();
+  const mLower = m.toLowerCase();
+  if (mLower.startsWith(`${pLower}/`)) return m;
+  if ((pLower === "hf" || pLower === "huggingface") && mLower.startsWith("huggingface/")) {
+    return `${p}/${m.slice("huggingface/".length)}`;
+  }
+  if ((pLower === "hf" || pLower === "huggingface") && mLower.startsWith("hf/")) {
+    return `${p}/${m.slice("hf/".length)}`;
+  }
+  return `${p}/${m}`;
+}
+
+/**
+ * Clone an OMP session file into a fresh path and rewrite any first-line session header id/sessionId
+ * so the forked session cannot collide with the parent by either file path or session ID.
+ */
+function cloneOmpSessionFile(parentFile, forkedFile) {
+  const raw = fs.readFileSync(parentFile, "utf8");
+  const nl = raw.indexOf("\n");
+  const firstLine = nl >= 0 ? raw.slice(0, nl) : raw;
+  const rest = nl >= 0 ? raw.slice(nl) : "";
+  try {
+    const header = JSON.parse(firstLine);
+    if (header && typeof header === "object") {
+      const freshId = crypto.randomUUID();
+      let changed = false;
+      if (typeof header.sessionId === "string") { header.sessionId = freshId; changed = true; }
+      if (header.type === "session" && typeof header.id === "string") { header.id = freshId; changed = true; }
+      if (changed) {
+        header.parentSession = parentFile;
+        fs.writeFileSync(forkedFile, JSON.stringify(header) + rest, { encoding: "utf8", mode: 0o600 });
+        return;
+      }
+    }
+  } catch {}
+  fs.copyFileSync(parentFile, forkedFile);
+}
+
+function samePath(a, b) {
+  if (!a || !b) return false;
+  const na = path.resolve(String(a));
+  const nb = path.resolve(String(b));
+  return process.platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+function findSessionFileById(dir, id) {
+  if (!dir || !id) return null;
+  const walk = (d, depth) => {
+    let entries = [];
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return null; }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isFile() && e.name.includes(id) && /\.jsonl?$/i.test(e.name)) return p;
+    }
+    if (depth > 0) {
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        const hit = walk(path.join(d, e.name), depth - 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  return walk(dir, 2);
+}
+
 function buildPiRpcArgs({
   harness,
   sessionDir,
   sandbox,
   model,
+  modelProvider,
   effort,
   pure,
   resumeSession,
   forkSession,
   instructions,
+  instructionsFile,
   hasBridge,
 }) {
   const isOmp = harness === "omp";
@@ -53,14 +145,21 @@ function buildPiRpcArgs({
 
   // Sandbox / tool restriction
   if (sandbox === "read-only") {
-    if (isOmp) args.push("--tools=read,grep,glob");
-    else args.push("--tools", "read,grep,find,ls");
+    if (isOmp) {
+      args.push("--tools=read,grep,glob");
+    } else {
+      // Collaborative read-only Pi workers still need the board tools to talk to the swarm.
+      const tools = ["read", "grep", "find", "ls"];
+      if (!pure && hasBridge) tools.push("post_message", "read_board", "swarm");
+      args.push("--tools", tools.join(","));
+    }
   }
 
   // Model & thinking level
-  if (model) {
-    if (isOmp) args.push(`--model=${model}`);
-    else args.push("--model", String(model));
+  const qualified = qualifyModel(model, modelProvider);
+  if (qualified) {
+    if (isOmp) args.push(`--model=${qualified}`);
+    else args.push("--model", qualified);
   }
   const thinking = normalizeEffortForHarness(harness, effort);
   if (thinking) {
@@ -98,77 +197,107 @@ function buildPiRpcArgs({
     }
   }
 
-  if (instructions) {
-    if (isOmp) args.push(`--append-system-prompt=${instructions}`);
-    else args.push("--append-system-prompt", instructions);
+  const promptValue = instructionsFile || instructions;
+  if (promptValue) {
+    if (isOmp) args.push(`--append-system-prompt=${promptValue}`);
+    else args.push("--append-system-prompt", promptValue);
   }
 
   return args;
 }
 
 class RpcWorkerProc {
-  constructor({ harness, bin, args, cwd, env }) {
+  constructor({ harness, plan, args, cwd, env, tempFiles = [] }) {
     this.harness = harness;
-    this.bin = bin;
+    this.plan = plan;
     this.args = args;
     this.cwd = cwd;
-    this.child = spawn(bin, args, { cwd, stdio: ["pipe", "pipe", "pipe"], env });
-    this.buf = "";
     this.stderr = "";
     this.reqSeq = 0;
     this.pending = new Map(); // id -> { resolve, reject, timer }
     this.onNotification = null;
+    this.onClosed = null;
     this.closed = false;
-    this.readyPromise = harness === "omp"
-      ? new Promise((resolve) => {
-          this._resolveReady = resolve;
-          const t = setTimeout(resolve, 8000);
-          t.unref?.();
-        })
-      : Promise.resolve();
-
-    this.child.stdout.setEncoding("utf8");
-    this.child.stdout.on("data", (chunk) => {
-      this.buf += chunk;
-      for (let nl; (nl = this.buf.indexOf("\n")) !== -1; ) {
-        const line = this.buf.slice(0, nl).trim();
-        this.buf = this.buf.slice(nl + 1);
-        if (!line) continue;
-        let msg;
-        try { msg = JSON.parse(line); } catch { continue; }
-        this.#handleMessage(msg);
+    this.quarantined = false;
+    this.settleProtocol = false; // true once this process has shown explicit settle events
+    this.killPromise = null;
+    this.tempFiles = tempFiles;
+    this._resolveReady = null;
+    this.readyPromise = new Promise((resolve) => {
+      let readyTimer = null;
+      this._resolveReady = () => {
+        if (readyTimer) { clearTimeout(readyTimer); readyTimer = null; }
+        resolve();
+      };
+      if (harness === "omp") {
+        readyTimer = setTimeout(this._resolveReady, 8000);
+        readyTimer.unref?.();
+      } else {
+        this._resolveReady();
       }
     });
+
+    try {
+      this.child = spawnResolved(plan, args, { cwd, stdio: ["pipe", "pipe", "pipe"], env, windowsHide: true });
+    } catch (err) {
+      this.child = null;
+      this.spawnError = err;
+      this.closed = true;
+      this.#cleanupTemp();
+      this._resolveReady?.();
+      return;
+    }
+    this.child.stdin.on("error", () => {});
+    this.parser = createJsonlParser((msg) => this.#handleMessage(msg));
+    this.child.stdout.setEncoding("utf8");
+    this.child.stdout.on("data", (chunk) => this.parser.push(chunk));
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk) => {
       this.stderr += chunk;
       if (this.stderr.length > 8000) this.stderr = this.stderr.slice(-8000);
     });
     this.child.on("close", (code, sig) => {
+      // Flush trailing stdout BEFORE failing pending requests so a final response is not lost.
+      try { this.parser.flush(); } catch {}
       this.closed = true;
       this._resolveReady?.();
       const err = new Error(`${this.harness} rpc exited (${code ?? sig ?? "closed"})${this.stderr.trim() ? `: ${this.stderr.trim().slice(0, 300)}` : ""}`);
-      for (const p of this.pending.values()) {
-        clearTimeout(p.timer);
-        p.reject(err);
-      }
-      this.pending.clear();
+      this.#rejectAll(err);
+      this.#cleanupTemp();
+      try { this.onClosed?.(); } catch {}
       try { this.onNotification?.({ type: "_exit", code, signal: sig, stderr: this.stderr }); } catch {}
     });
     this.child.on("error", (err) => {
       this.closed = true;
       this._resolveReady?.();
-      for (const p of this.pending.values()) {
-        clearTimeout(p.timer);
-        p.reject(err);
-      }
-      this.pending.clear();
-      try { this.onNotification?.({ type: "_exit", error: err }); } catch {}
+      this.#rejectAll(err);
+      this.#cleanupTemp();
+      try { this.onClosed?.(); } catch {}
+      try { this.onNotification?.({ type: "_exit", error: err, stderr: this.stderr }); } catch {}
     });
+  }
+
+  #cleanupTemp() {
+    for (const f of this.tempFiles.splice(0)) cleanupTempFile(f);
+  }
+
+  #rejectAll(err) {
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  get usable() {
+    return !this.closed && !this.quarantined && Boolean(this.child);
   }
 
   #handleMessage(msg) {
     if (msg.type === "ready") {
+      if (this.harness === "omp" && (msg.protocolVersion !== undefined || Array.isArray(msg.supportedProtocolVersions))) {
+        this.settleProtocol = true;
+      }
       this._resolveReady?.();
       return;
     }
@@ -182,21 +311,41 @@ class RpcWorkerProc {
     try { this.onNotification?.(msg); } catch {}
   }
 
-  request(payload, timeoutMs = 15_000) {
-    if (this.closed || !this.child.stdin?.writable) {
-      const detail = this.stderr.trim().slice(0, 300);
+  nextId() {
+    return `r${++this.reqSeq}`;
+  }
+
+  /** `opts.id` lets callers reserve the request id BEFORE sending; `opts.quarantine=false` keeps the proc on timeout. */
+  request(payload, timeoutMs = 15_000, opts = {}) {
+    const stdin = this.child?.stdin;
+    if (this.closed || this.quarantined || !stdin || stdin.destroyed || !stdin.writable) {
+      const detail = this.spawnError?.message || this.stderr.trim().slice(0, 300);
       return Promise.reject(new Error(`${this.harness} rpc process is closed${detail ? `: ${detail}` : "."}`));
     }
-    const id = `r${++this.reqSeq}`;
+    const id = opts.id || this.nextId();
+    const quarantine = opts.quarantine !== false;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`${this.harness} rpc "${payload.type}" timed out after ${timeoutMs}ms`));
+        const err = new Error(`${this.harness} rpc "${payload.type}" timed out after ${timeoutMs}ms`);
+        err.code = "RPC_TIMEOUT";
+        if (quarantine) {
+          // An unresponsive process is never reused.
+          this.quarantined = true;
+          void this.close();
+        }
+        reject(err);
       }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
       try {
-        this.child.stdin.write(JSON.stringify({ id, ...payload }) + "\n");
+        stdin.write(JSON.stringify({ id, ...payload }) + "\n", (err) => {
+          if (!err) return;
+          if (this.pending.delete(id)) {
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -206,14 +355,21 @@ class RpcWorkerProc {
   }
 
   close() {
-    if (this.closed) return;
+    this.quarantined = true;
+    if (this.killPromise) return this.killPromise;
     this.closed = true;
+    this._resolveReady?.();
+    this.#rejectAll(new Error(`${this.harness} rpc closed`));
+    if (!this.child) {
+      this.#cleanupTemp();
+      return Promise.resolve(true);
+    }
     try { this.child.stdin.end(); } catch {}
-    try { this.child.kill("SIGTERM"); } catch {}
-    const t = setTimeout(() => {
-      try { this.child.kill("SIGKILL"); } catch {}
-    }, 1500);
-    t.unref?.();
+    this.killPromise = killProcessTree(this.child, { graceMs: 1500, signal: "SIGTERM" })
+      .catch(() => false)
+      .finally(() => this.#cleanupTemp());
+    try { this.onClosed?.(); } catch {}
+    return this.killPromise;
   }
 }
 
@@ -225,70 +381,149 @@ export class PiRpcDriver {
   constructor(harness, opts = {}) {
     if (harness !== "pi" && harness !== "omp") throw new Error(`Unsupported PiRpcDriver harness "${harness}".`);
     this.harness = harness;
-    const explicit = harness === "omp" ? opts.ompBin : opts.piBin;
-    const envVar = harness === "omp" ? "OMP_BIN" : "PI_BIN";
-    this.bin = resolveBinary(harness, { explicit, envVar });
+    this._binOpts = {
+      explicit: harness === "omp" ? opts.ompBin : opts.piBin,
+      envVar: harness === "omp" ? "OMP_BIN" : "PI_BIN",
+    };
+    this.plan = resolveBinaryPlan(harness, this._binOpts);
+    this.bin = this.plan.path || this.plan.requested || harness;
     this.procs = new Map(); // workerKey -> RpcWorkerProc
-    this.activeTurns = new Map(); // workerKey -> { proc, finish, aborted }
+    this.activeTurns = new Map(); // workerKey -> { proc, finish, aborted, ... }
+    this._modelsCache = null;
+    this._modelsInflight = null;
   }
 
-  async listModels({ all = false } = {}) {
+  /** Re-resolve lazily so installing pi/omp later works without restarting the MCP server. */
+  _ensurePlan() {
+    if (!this.plan.available || (this.plan.path && !fs.existsSync(this.plan.path))) {
+      this.plan = resolveBinaryPlan(this.harness, this._binOpts);
+      this.bin = this.plan.path || this.plan.requested || this.harness;
+    }
+    return this.plan;
+  }
+
+  _probeModels() {
+    const plan = this._ensurePlan();
+    const key = `${plan.available ? "1" : "0"}:${plan.path || plan.requested || ""}`;
+    const now = Date.now();
+    const c = this._modelsCache;
+    if (c && c.key === key && now - c.at < (c.value.error ? MODELS_ERROR_TTL_MS : MODELS_CACHE_TTL_MS)) return Promise.resolve(c.value);
+    if (this._modelsInflight && this._modelsInflight.key === key) return this._modelsInflight.promise;
+    const promise = (async () => {
+      const value = await this._runModelsProbe(plan);
+      this._modelsCache = { key, at: Date.now(), value };
+      return value;
+    })().finally(() => {
+      if (this._modelsInflight?.promise === promise) this._modelsInflight = null;
+    });
+    this._modelsInflight = { key, promise };
+    return promise;
+  }
+
+  async _runModelsProbe(plan) {
+    if (!plan.available) return { defModelObj: null, rawModels: [], error: `${this.harness} CLI is not available: ${plan.reason || "binary not found"}` };
     const args = this.harness === "omp"
       ? ["--mode=rpc", "--no-ui", "--no-session", "--no-extensions"]
       : ["--mode", "rpc", "--no-session", "--no-extensions"];
-    const proc = new RpcWorkerProc({ harness: this.harness, bin: this.bin, args, cwd: process.cwd(), env: { ...process.env } });
+    const proc = new RpcWorkerProc({ harness: this.harness, plan, args, cwd: process.cwd(), env: scopedChildEnv(this.harness) });
     try {
       await proc.readyPromise;
+      const errors = [];
       const [stateRes, modelsRes] = await Promise.all([
-        proc.request({ type: "get_state" }, 8_000).catch(() => null),
-        proc.request({ type: "get_available_models" }, 8_000).catch(() => null),
+        proc.request({ type: "get_state" }, 8_000).catch((e) => { errors.push(`get_state: ${e.message}`); return null; }),
+        proc.request({ type: "get_available_models" }, 8_000).catch((e) => { errors.push(`get_available_models: ${e.message}`); return null; }),
       ]);
-      const defModelObj = stateRes?.data?.model || null;
-      const defModel = defModelObj?.provider && defModelObj?.id
-        ? `${defModelObj.provider}/${defModelObj.id}`
-        : (defModelObj?.id || null);
-      const rawModels = Array.isArray(modelsRes?.data?.models) ? modelsRes.data.models : [];
-      const allModels = rawModels.map((m) => {
-        const slug = m.provider ? `${m.provider}/${m.id}` : m.id;
-        return {
-          slug,
-          id: m.id,
-          provider: m.provider || null,
-          name: m.name || m.id,
-          isDefault: Boolean(defModel && (m.id === defModel || slug === defModel || m.id === defModelObj?.id)),
-          reasoningLevels: m.reasoning ? ["low", "medium", "high", "xhigh", "max"] : [],
-        };
-      });
-      let models = allModels;
-      if (!all && allModels.length > 25) {
-        const defProv = defModelObj?.provider || null;
-        const prioritized = [
-          ...allModels.filter((m) => m.isDefault),
-          ...allModels.filter((m) => !m.isDefault && defProv && m.provider === defProv),
-          ...allModels.filter((m) => !m.isDefault && (!defProv || m.provider !== defProv) && /claude|gpt|gemini|deepseek|o3|o4/i.test(m.slug)),
-        ];
-        const seen = new Set();
-        models = [];
-        for (const m of prioritized) {
-          if (seen.has(m.slug)) continue;
-          seen.add(m.slug);
-          models.push(m);
-          if (models.length >= 20) break;
-        }
+      let defModelObj = stateRes?.data?.model || null;
+      if (typeof defModelObj === "string") {
+        const i = defModelObj.indexOf("/");
+        defModelObj = i > 0 ? { provider: defModelObj.slice(0, i), id: defModelObj.slice(i + 1) } : { provider: null, id: defModelObj };
       }
-      return { harness: this.harness, defaultModel: defModel, models, totalAvailable: allModels.length };
+      let rawModels = [];
+      let error = null;
+      if (modelsRes && modelsRes.success === false) {
+        error = `get_available_models failed: ${modelsRes.error || "unknown error"}`;
+      } else if (modelsRes) {
+        rawModels = Array.isArray(modelsRes.data?.models) ? modelsRes.data.models : [];
+      } else {
+        error = errors.find((e) => e.startsWith("get_available_models")) || `${this.harness} did not return a model list`;
+      }
+      return { defModelObj, rawModels, error };
     } catch (err) {
-      return { harness: this.harness, defaultModel: null, models: [], error: err.message };
+      return { defModelObj: null, rawModels: [], error: err.message };
     } finally {
-      proc.close();
+      void proc.close();
     }
+  }
+
+  async listModels({ all = false } = {}) {
+    const probe = await this._probeModels();
+    const defModelObj = probe.defModelObj;
+    const defModel = defModelObj?.provider && defModelObj?.id
+      ? `${defModelObj.provider}/${defModelObj.id}`
+      : (defModelObj?.id || null);
+    // isDefault must match provider + id exactly (ids collide across providers, e.g. gpt-oss on hf vs ollama).
+    const idCount = new Map();
+    for (const m of probe.rawModels) idCount.set(m.id, (idCount.get(m.id) || 0) + 1);
+    const isDefaultModel = (m) => {
+      if (!defModelObj?.id || m.id !== defModelObj.id) return false;
+      if (defModelObj.provider) return (m.provider || null) === defModelObj.provider;
+      return idCount.get(m.id) === 1;
+    };
+    const allModels = probe.rawModels.map((m) => {
+      const slug = m.provider ? `${m.provider}/${m.id}` : m.id;
+      return {
+        slug,
+        id: m.id,
+        provider: m.provider || null,
+        name: m.name || m.id,
+        isDefault: isDefaultModel(m),
+        reasoningLevels: m.reasoning ? ["low", "medium", "high", "xhigh", "max"] : [],
+      };
+    });
+    let models = allModels;
+    if (!all && allModels.length > 25) {
+      const defProv = defModelObj?.provider || null;
+      const isGptOss = (m) => /gpt-oss/i.test(m.slug);
+      const isHf = (m) => /^(hf|huggingface)$/i.test(m.provider || "");
+      const isLocal = (m) => /^(ollama|lmstudio|lm-studio|local)/i.test(m.provider || "");
+      const interesting = /claude|gpt|gemini|deepseek|o3|o4|qwen|llama/i;
+      const picked = [];
+      const seen = new Set();
+      const add = (m) => {
+        if (seen.has(m.slug)) return;
+        seen.add(m.slug);
+        picked.push(m);
+      };
+      for (const m of allModels) if (m.isDefault) add(m);
+      for (const m of allModels) if (isGptOss(m)) add(m);
+      let hfCount = 0;
+      for (const m of allModels) { if (isHf(m) && hfCount < 12) { add(m); hfCount++; } }
+      let localCount = 0;
+      for (const m of allModels) { if (isLocal(m) && localCount < 10) { add(m); localCount++; } }
+      let n = 0;
+      for (const m of allModels) {
+        if (defProv && m.provider === defProv && n < 12) { add(m); n++; }
+      }
+      const perProvider = new Map();
+      for (const m of allModels) {
+        if (seen.has(m.slug) || !interesting.test(m.slug)) continue;
+        const c = perProvider.get(m.provider) || 0;
+        if (c >= 4) continue;
+        perProvider.set(m.provider, c + 1);
+        add(m);
+      }
+      models = picked.slice(0, 48);
+    }
+    const result = { harness: this.harness, defaultModel: defModel, models, totalAvailable: allModels.length };
+    if (probe.error) result.error = probe.error;
+    return result;
   }
 
   async steer(workerKey, text) {
     const active = this.activeTurns.get(workerKey);
-    if (!active || active.proc.closed) return false;
+    if (!active?.proc || !active.proc.usable) return false;
     try {
-      const res = await active.proc.request({ type: "steer", message: String(text || "") }, 5_000);
+      const res = await active.proc.request({ type: "steer", message: String(text || "") }, 5_000, { quarantine: false });
       return Boolean(res?.success);
     } catch {
       return false;
@@ -298,20 +533,20 @@ export class PiRpcDriver {
   async interrupt(workerKey) {
     const active = this.activeTurns.get(workerKey);
     const proc = active?.proc || this.procs.get(workerKey);
-    if (!proc || proc.closed) return false;
-    if (active) active.aborted = true;
-    try {
-      await proc.request({ type: "abort" }, 3_000).catch(() => {});
-    } catch {}
-    if (active) {
-      const t = setTimeout(() => {
+    if (active) active.aborted = true; // also covers aborts that arrive while the process is still starting
+    if (!proc || !proc.usable) return Boolean(active);
+    if (active && !active.forceTimer) {
+      active.forceTimer = setTimeout(() => {
         if (this.activeTurns.get(workerKey) === active) {
-          proc.close();
+          void proc.close();
           active.finish({ status: "interrupted", error: null });
         }
       }, 1500);
-      t.unref?.();
+      active.forceTimer.unref?.();
     }
+    try {
+      await proc.request({ type: "abort" }, 3_000);
+    } catch {}
     return true;
   }
 
@@ -319,7 +554,7 @@ export class PiRpcDriver {
     const proc = this.procs.get(workerKey);
     if (proc) {
       this.procs.delete(workerKey);
-      proc.close();
+      void proc.close();
     }
   }
 
@@ -339,6 +574,7 @@ export class PiRpcDriver {
     cwd,
     sandbox,
     model,
+    modelProvider,
     effort,
     pure,
     threadId,
@@ -347,54 +583,87 @@ export class PiRpcDriver {
     instructions,
     bridgeSocketPath,
     bridgeToken,
+    extraEnv,
   }) {
     if (pure || modelReset) this.resetWorkerProcess(workerKey);
     const existing = this.procs.get(workerKey);
-    if (existing && !existing.closed) return { proc: existing, fresh: false };
+    if (existing && existing.usable) return { proc: existing, fresh: false, forkParentRef: null };
+    if (existing) this.procs.delete(workerKey);
+
+    const plan = this._ensurePlan();
+    if (!plan.available) throw new Error(`${this.harness} CLI is not available: ${plan.reason || "binary not found"}`);
 
     let resumeSession = null;
     let forkSession = false;
+    let forkParentRef = null;
     if (!pure) {
       if (threadId) {
         resumeSession = threadId;
       } else if (forkParentThreadId) {
-        if (this.harness === "omp" && fs.existsSync(forkParentThreadId)) {
-          // Clone parent's OMP session file so forking never mutates parent history.
+        forkParentRef = forkParentThreadId;
+        if (this.harness === "omp") {
+          // OMP has no native fork: clone the parent's session file so the fork never mutates parent history.
+          let parentFile = fs.existsSync(forkParentThreadId) ? forkParentThreadId : findSessionFileById(sessionDir, forkParentThreadId);
+          if (!parentFile) {
+            throw new Error(`Cannot fork OMP session "${forkParentThreadId}": parent session file was not found (refusing to resume and mutate the parent).`);
+          }
           fs.mkdirSync(sessionDir, { recursive: true });
           const forkedFile = path.join(sessionDir, `fork-${workerName}-${crypto.randomBytes(4).toString("hex")}.jsonl`);
-          fs.copyFileSync(forkParentThreadId, forkedFile);
+          cloneOmpSessionFile(parentFile, forkedFile);
           resumeSession = forkedFile;
+          forkParentRef = parentFile;
         } else {
           resumeSession = forkParentThreadId;
-          forkSession = this.harness === "pi";
+          forkSession = true;
         }
       }
     }
 
-    const env = { ...process.env };
     const hasBridge = !pure && Boolean(bridgeSocketPath && bridgeToken);
-    if (hasBridge) {
-      env.SWARM_BRIDGE_SOCK = bridgeSocketPath;
-      env.SWARM_BRIDGE_TOKEN = bridgeToken;
-    }
-
-    const args = buildPiRpcArgs({
-      harness: this.harness,
-      sessionDir: pure ? null : sessionDir,
-      sandbox,
-      model,
-      effort,
-      pure,
-      resumeSession,
-      forkSession,
-      instructions,
-      hasBridge,
+    const env = scopedChildEnv(this.harness, {
+      ...(extraEnv && typeof extraEnv === "object" ? extraEnv : {}),
+      ...(hasBridge ? { SWARM_BRIDGE_SOCK: bridgeSocketPath, SWARM_BRIDGE_TOKEN: bridgeToken } : {}),
     });
 
-    const proc = new RpcWorkerProc({ harness: this.harness, bin: this.bin, args, cwd, env });
+    // Huge instructions go through a private temp file (Windows CreateProcess / cmd.exe argv limits).
+    const tempFiles = [];
+    let instructionsFile = null;
+    if (instructions) {
+      const unsafeForShell = describeLaunch(plan) === "cmd.exe" && !isCmdSafeArg(instructions);
+      if (unsafeForShell || String(instructions).length > promptFileThreshold()) {
+        instructionsFile = writeTempPromptFile(sessionDir || process.cwd(), `${this.harness}-${workerName || "worker"}`, instructions);
+        tempFiles.push(instructionsFile);
+      }
+    }
+
+    let proc;
+    try {
+      const args = buildPiRpcArgs({
+        harness: this.harness,
+        sessionDir: pure ? null : sessionDir,
+        sandbox,
+        model,
+        modelProvider,
+        effort,
+        pure,
+        resumeSession,
+        forkSession,
+        instructions,
+        instructionsFile,
+        hasBridge,
+      });
+      proc = new RpcWorkerProc({ harness: this.harness, plan, args, cwd, env, tempFiles });
+    } catch (err) {
+      for (const f of tempFiles) cleanupTempFile(f);
+      throw err;
+    }
+    if (proc.spawnError) throw new Error(`Failed to spawn ${this.harness} (${plan.path}): ${proc.spawnError.message}`);
+    proc.onClosed = () => {
+      if (this.procs.get(workerKey) === proc) this.procs.delete(workerKey);
+    };
     if (!pure) this.procs.set(workerKey, proc);
     await proc.readyPromise;
-    return { proc, fresh: true };
+    return { proc, fresh: true, forkParentRef };
   }
 
   async runTurn({
@@ -404,6 +673,7 @@ export class PiRpcDriver {
     cwd,
     sandbox,
     model,
+    modelProvider,
     effort,
     pure,
     prompt,
@@ -413,51 +683,17 @@ export class PiRpcDriver {
     modelReset,
     bridgeSocketPath,
     bridgeToken,
+    extraEnv,
     signal,
     onEvent,
   }) {
     const harnessSessionDir = path.join(sessionDir, `sessions-${this.harness}`);
-    const { proc } = await this._ensureProc({
-      workerKey,
-      sessionDir: harnessSessionDir,
-      workerName,
-      cwd,
-      sandbox,
-      model,
-      effort,
-      pure,
-      threadId,
-      forkParentThreadId,
-      modelReset,
-      instructions,
-      bridgeSocketPath,
-      bridgeToken,
-    });
-
     const emit = (ev) => {
       try { onEvent?.(ev); } catch {}
     };
 
     let finalSessionRef = threadId || null;
-    let resolvedModel = model || null;
-
-    // Fetch live state to capture sessionFile / sessionId & active model.
-    try {
-      const st = await proc.request({ type: "get_state" }, 8_000);
-      if (st?.success && st.data) {
-        const ref = st.data.sessionFile || st.data.sessionId || null;
-        if (ref && ref !== finalSessionRef) {
-          finalSessionRef = ref;
-          emit({ type: "threadStarted", threadId: finalSessionRef });
-        }
-        const mObj = st.data.model;
-        if (mObj?.id) {
-          resolvedModel = mObj.provider ? `${mObj.provider}/${mObj.id}` : mObj.id;
-          emit({ type: "resolvedModel", model: resolvedModel });
-        }
-      }
-    } catch {}
-
+    let resolvedModel = qualifyModel(model, modelProvider) || null;
     let finalAnswer = "";
     let lastAssistantText = "";
     let usage = null;
@@ -465,253 +701,434 @@ export class PiRpcDriver {
     let turnError = null;
     const activeTools = new Map();
 
-    const addUsage = (delta) => {
-      if (!delta) return;
-      if (!usage) {
-        usage = { ...delta };
-      } else {
-        usage = {
-          inputTokens: usage.inputTokens + delta.inputTokens,
-          cachedInputTokens: usage.cachedInputTokens + delta.cachedInputTokens,
-          outputTokens: usage.outputTokens + delta.outputTokens,
-          reasoningOutputTokens: usage.reasoningOutputTokens + delta.reasoningOutputTokens,
-          totalTokens: usage.totalTokens + delta.totalTokens,
-        };
-      }
-      emit({ type: "usage", usage });
-    };
-
     let resolveDone;
     const donePromise = new Promise((r) => { resolveDone = r; });
     let finished = false;
     const active = {
-      proc,
+      proc: null,
       aborted: false,
+      promptId: null,
+      sawAgentActivity: false,
+      agentEnded: false,
+      forceTimer: null,
+      settleTimer: null,
       finish: (res) => {
         if (finished) return;
         finished = true;
+        clearTimeout(active.forceTimer);
+        clearTimeout(active.settleTimer);
         resolveDone(res);
       },
     };
+    const aborted = () => active.aborted || Boolean(signal?.aborted);
+
+    // Link abort BEFORE startup so an abort during process boot is never lost.
+    const onAbort = () => { active.aborted = true; void this.interrupt(workerKey); };
+    if (signal?.aborted) active.aborted = true;
+    else signal?.addEventListener("abort", onAbort, { once: true });
     this.activeTurns.set(workerKey, active);
 
-    const onAbort = () => { void this.interrupt(workerKey); };
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
-
-    proc.onNotification = (msg) => {
-      if (finished) return;
-
-      if (msg.type === "_exit") {
-        if (this.procs.get(workerKey) === proc) this.procs.delete(workerKey);
-        if (active.aborted || signal?.aborted) {
-          active.finish({ status: "interrupted", error: null });
-        } else {
-          const detail = msg.error?.message || msg.stderr?.trim() || `${this.harness} rpc disconnected (code=${msg.code ?? "null"})`;
-          active.finish({ status: "failed", error: { message: detail } });
-        }
-        return;
-      }
-
-      if (msg.type === "message_update" && msg.assistantMessageEvent) {
-        const ae = msg.assistantMessageEvent;
-        if (ae.type === "text_delta" && typeof ae.delta === "string") {
-          emit({ type: "delta", itemId: `pi-${ae.contentIndex ?? 0}`, delta: ae.delta });
-        } else if (ae.type === "text_end" && typeof ae.content === "string" && ae.content.trim()) {
-          lastAssistantText = ae.content;
-        }
-        return;
-      }
-
-      if (msg.type === "turn_start") {
-        stepUsageCounted = false;
-        return;
-      }
-
-      if (msg.type === "tool_execution_start") {
-        const toolName = String(msg.toolName || msg.name || "");
-        const args = msg.args || msg.arguments || {};
-        activeTools.set(msg.toolCallId || toolName, { toolName, args });
-        if (toolName === "bash") {
-          emit({ type: "item", phase: "started", item: { type: "commandExecution", command: String(args.command || "") } });
-        } else if (/^(edit|write|ast_edit)$/i.test(toolName)) {
-          const fp = args.path || args.file || "";
-          emit({
-            type: "item",
-            phase: "started",
-            item: { type: "fileChange", status: "in_progress", changes: fp ? [{ path: fp, kind: toolName.toLowerCase(), diff: "" }] : [] },
-          });
-        } else {
-          emit({ type: "item", phase: "started", item: { type: "dynamicToolCall", tool: toolName, arguments: args } });
-        }
-        return;
-      }
-
-      if (msg.type === "tool_execution_end") {
-        const key = msg.toolCallId || String(msg.toolName || msg.name || "");
-        const call = activeTools.get(key) || { toolName: String(msg.toolName || msg.name || ""), args: {} };
-        activeTools.delete(key);
-        const toolName = call.toolName;
-        const isErr = Boolean(msg.isError);
-        const outText = typeof msg.result === "string"
-          ? msg.result
-          : Array.isArray(msg.result?.content)
-            ? msg.result.content.map((c) => c?.text || "").join("\n")
-            : JSON.stringify(msg.result ?? "");
-        if (toolName === "bash") {
-          emit({
-            type: "item",
-            phase: "completed",
-            item: {
-              type: "commandExecution",
-              command: String(call.args?.command || ""),
-              status: isErr ? "failed" : "completed",
-              exitCode: isErr ? 1 : 0,
-              aggregatedOutput: outText,
-            },
-          });
-        } else if (/^(edit|write|ast_edit)$/i.test(toolName)) {
-          const fp = call.args?.path || call.args?.file || "";
-          emit({
-            type: "item",
-            phase: "completed",
-            item: {
-              type: "fileChange",
-              status: isErr ? "failed" : "completed",
-              changes: fp ? [{ path: fp, kind: toolName.toLowerCase(), diff: outText.slice(0, 2000) }] : [],
-            },
-          });
-        } else if (["post_message", "read_board", "swarm"].includes(toolName)) {
-          emit({
-            type: "item",
-            phase: "completed",
-            item: {
-              type: "dynamicToolCall",
-              tool: toolName,
-              arguments: call.args,
-              status: isErr ? "failed" : "completed",
-              success: !isErr,
-              contentItems: [{ type: "text", text: outText.slice(0, 1000) }],
-            },
-          });
-        } else {
-          emit({
-            type: "item",
-            phase: "completed",
-            item: {
-              type: "dynamicToolCall",
-              tool: toolName,
-              arguments: call.args,
-              status: isErr ? "failed" : "completed",
-              success: !isErr,
-              contentItems: [{ type: "text", text: outText.slice(0, 400) }],
-            },
-          });
-        }
-        return;
-      }
-
-      if ((msg.type === "message_end" || msg.type === "turn_end") && msg.message?.role === "assistant") {
-        const m = msg.message;
-        const normUsage = normalizePiUsage(m.usage);
-        if (msg.type === "message_end") {
-          if (normUsage) {
-            addUsage(normUsage);
-            stepUsageCounted = true;
-          }
-        } else {
-          if (normUsage && !stepUsageCounted) addUsage(normUsage);
-          stepUsageCounted = false;
-        }
-        const txt = extractMessageText(m);
-        if (txt.trim()) {
-          lastAssistantText = txt;
-          finalAnswer = txt;
-          if (msg.type === "message_end") {
-            emit({ type: "item", phase: "completed", item: { type: "agentMessage", text: txt, phase: "final_answer" } });
-          }
-        }
-        if (m.stopReason === "error") {
-          turnError = { message: String(m.errorMessage || `${this.harness} model error`), code: `${this.harness}_error` };
-        } else if (m.stopReason === "aborted") {
-          active.aborted = true;
-        }
-        return;
-      }
-
-      if (msg.type === "agent_end") {
-        if (!finalAnswer && Array.isArray(msg.messages)) {
-          const lastAsst = [...msg.messages].reverse().find((m) => m?.role === "assistant");
-          if (lastAsst) {
-            const txt = extractMessageText(lastAsst);
-            if (txt.trim()) finalAnswer = txt;
-            if (lastAsst.stopReason === "error" && !turnError) {
-              turnError = { message: String(lastAsst.errorMessage || `${this.harness} model error`), code: `${this.harness}_error` };
-            }
-            const u = normalizePiUsage(lastAsst.usage);
-            if (u && !usage) {
-              usage = u;
-              emit({ type: "usage", usage: u });
-            }
-          }
-        }
-        if (active.aborted || signal?.aborted) {
-          active.finish({ status: "interrupted", error: null });
-        } else if (turnError) {
-          active.finish({ status: "failed", error: turnError });
-        } else {
-          active.finish({ status: "completed", error: null });
-        }
-        return;
-      }
-
-      if (msg.type === "prompt_result" && msg.status && msg.status !== "completed" && msg.status !== "ok") {
-        if (active.aborted || signal?.aborted) active.finish({ status: "interrupted", error: null });
-        else active.finish({ status: "failed", error: turnError || { message: `${this.harness} prompt_result status=${msg.status}` } });
-      }
+    const cleanup = (proc) => {
+      signal?.removeEventListener("abort", onAbort);
+      clearTimeout(active.forceTimer);
+      clearTimeout(active.settleTimer);
+      if (this.activeTurns.get(workerKey) === active) this.activeTurns.delete(workerKey);
+      if (proc && proc.onNotification) proc.onNotification = null;
     };
-
-    try {
-      const promptRes = await proc.request({ type: "prompt", message: String(prompt || "") }, 15_000);
-      if (!promptRes?.success) {
-        active.finish({
-          status: "failed",
-          error: { message: promptRes?.error || `${this.harness} prompt rejected` },
-        });
-      }
-    } catch (err) {
-      active.finish({
-        status: active.aborted || signal?.aborted ? "interrupted" : "failed",
-        error: { message: err.message },
-      });
-    }
-
-    const completed = await donePromise;
-    signal?.removeEventListener("abort", onAbort);
-    if (this.activeTurns.get(workerKey) === active) this.activeTurns.delete(workerKey);
-    proc.onNotification = null;
-
-    if (pure) {
-      proc.close();
-    } else if (!proc.closed && !finalSessionRef) {
-      try {
-        const st = await proc.request({ type: "get_state" }, 4_000);
-        const ref = st?.data?.sessionFile || st?.data?.sessionId || null;
-        if (ref) {
-          finalSessionRef = ref;
-          emit({ type: "threadStarted", threadId: finalSessionRef });
-        }
-      } catch {}
-    }
-
-    return {
-      status: completed.status || "failed",
-      error: completed.error || null,
+    const result = (status, error = null) => ({
+      status,
+      error,
       finalAnswer: finalAnswer || lastAssistantText,
       threadId: finalSessionRef,
       resolvedModel,
       usage,
-    };
+    });
+
+    let proc = null;
+    try {
+      if (aborted()) {
+        cleanup(null);
+        return result("interrupted");
+      }
+      let fresh = false;
+      let forkParentRef = null;
+      try {
+        ({ proc, fresh, forkParentRef } = await this._ensureProc({
+          workerKey,
+          sessionDir: harnessSessionDir,
+          workerName,
+          cwd,
+          sandbox,
+          model,
+          modelProvider,
+          effort,
+          pure,
+          threadId,
+          forkParentThreadId,
+          modelReset,
+          instructions,
+          bridgeSocketPath,
+          bridgeToken,
+          extraEnv,
+        }));
+      } catch (err) {
+        cleanup(null);
+        return result(aborted() ? "interrupted" : "failed", aborted() ? null : { message: err.message });
+      }
+      active.proc = proc;
+      if (aborted()) {
+        if (pure || fresh) {
+          this.procs.delete(workerKey);
+          void proc.close();
+        }
+        cleanup(proc);
+        return result("interrupted");
+      }
+
+      // Fetch live state to capture sessionFile / sessionId & active model (and verify forks).
+      try {
+        const st = await proc.request({ type: "get_state" }, 8_000);
+        if (st?.success && st.data) {
+          const ref = st.data.sessionFile || st.data.sessionId || null;
+          if (fresh && forkParentRef && !threadId) {
+            const sameFile = samePath(st.data.sessionFile, forkParentRef) || samePath(ref, forkParentRef);
+            const sameId = Boolean(st.data.sessionId) && (st.data.sessionId === forkParentThreadId || st.data.sessionId === forkParentRef);
+            if (sameFile || sameId || ref === forkParentThreadId) {
+              void proc.close();
+              this.procs.delete(workerKey);
+              cleanup(proc);
+              return result("failed", { message: `${this.harness} fork did not produce a distinct session (still bound to parent ${forkParentThreadId}); refusing to mutate the parent.` });
+            }
+          }
+          if (ref && ref !== finalSessionRef) {
+            finalSessionRef = ref;
+            emit({ type: "threadStarted", threadId: finalSessionRef });
+          }
+          const mObj = st.data.model;
+          if (mObj?.id) {
+            resolvedModel = mObj.provider ? `${mObj.provider}/${mObj.id}` : mObj.id;
+            emit({ type: "resolvedModel", model: resolvedModel });
+          }
+        }
+      } catch (err) {
+        // A hung or dead process is quarantined, never reused.
+        void proc.close();
+        this.procs.delete(workerKey);
+        cleanup(proc);
+        return result(aborted() ? "interrupted" : "failed", aborted() ? null : { message: `${this.harness} get_state failed: ${err.message}` });
+      }
+      if (aborted()) {
+        if (pure) void proc.close();
+        cleanup(proc);
+        return result("interrupted");
+      }
+
+      const addUsage = (delta) => {
+        if (!delta) return;
+        if (!usage) {
+          usage = { ...delta };
+        } else {
+          usage = {
+            inputTokens: usage.inputTokens + delta.inputTokens,
+            cachedInputTokens: usage.cachedInputTokens + delta.cachedInputTokens,
+            outputTokens: usage.outputTokens + delta.outputTokens,
+            reasoningOutputTokens: usage.reasoningOutputTokens + delta.reasoningOutputTokens,
+            totalTokens: usage.totalTokens + delta.totalTokens,
+          };
+        }
+        emit({ type: "usage", usage });
+      };
+
+      // Settle this turn exactly once (active.finish is idempotent).
+      const settle = (override = null) => {
+        if (finished) return;
+        if (override) return active.finish(override);
+        if (aborted()) return active.finish({ status: "interrupted", error: null });
+        if (turnError) return active.finish({ status: "failed", error: turnError });
+        active.finish({ status: "completed", error: null });
+      };
+      const noteActivity = () => {
+        active.sawAgentActivity = true;
+        if (active.settleTimer) {
+          clearTimeout(active.settleTimer);
+          active.settleTimer = null;
+        }
+      };
+      const armLegacySettle = () => {
+        clearTimeout(active.settleTimer);
+        const ms = proc.settleProtocol ? MODERN_SETTLE_SAFETY_MS : LEGACY_SETTLE_GRACE_MS;
+        active.settleTimer = setTimeout(() => settle(), ms);
+        active.settleTimer.unref?.();
+      };
+
+      proc.onNotification = (msg) => {
+        if (finished) return;
+
+        if (msg.type === "_exit") {
+          if (this.procs.get(workerKey) === proc) this.procs.delete(workerKey);
+          if (aborted()) {
+            settle({ status: "interrupted", error: null });
+          } else {
+            const detail = msg.error?.message || msg.stderr?.trim() || `${this.harness} rpc disconnected (code=${msg.code ?? "null"})`;
+            settle({ status: "failed", error: { message: detail } });
+          }
+          return;
+        }
+
+        if (msg.type === "message_update" && msg.assistantMessageEvent) {
+          noteActivity();
+          const ae = msg.assistantMessageEvent;
+          if (ae.type === "text_delta" && typeof ae.delta === "string") {
+            emit({ type: "delta", itemId: `pi-${ae.contentIndex ?? 0}`, delta: ae.delta });
+          } else if (ae.type === "text_end" && typeof ae.content === "string" && ae.content.trim()) {
+            lastAssistantText = ae.content;
+          }
+          return;
+        }
+
+        if (msg.type === "agent_start" || msg.type === "turn_start" || msg.type === "message_start"
+          || msg.type === "auto_retry_start" || msg.type === "auto_compaction_start" || msg.type === "compaction_start") {
+          noteActivity();
+          if (msg.type === "turn_start") stepUsageCounted = false;
+          return;
+        }
+
+        // OMP prompt_result MUST be checked BEFORE generic sessionSettled checks so stale IDs and
+        // error/aborted statuses are handled accurately.
+        if (msg.type === "prompt_result") {
+          const evtId = msg.id ?? msg.requestId ?? msg.promptId;
+          if (evtId !== undefined && evtId !== null && active.promptId && evtId !== active.promptId) return;
+          proc.settleProtocol = true;
+          if (msg.aborted === true || msg.status === "aborted") {
+            active.aborted = true;
+            settle({ status: "interrupted", error: null });
+            return;
+          }
+          if (msg.agentInvoked === false || msg.disposition === "handled") {
+            settle();
+            return;
+          }
+          if (msg.status && msg.status !== "completed" && msg.status !== "ok") {
+            const errDetail = typeof msg.error === "string" ? msg.error : msg.error?.message;
+            if (aborted()) settle({ status: "interrupted", error: null });
+            else settle({ status: "failed", error: turnError || { message: errDetail || `${this.harness} prompt_result status=${msg.status}` } });
+            return;
+          }
+          if (msg.sessionSettled === false) return; // explicitly deferred to a later session_settled event
+          settle();
+          return;
+        }
+
+        // Modern Pi (`agent_settled`) and OMP (`session_settled` / `sessionSettled`).
+        if (msg.type === "agent_settled" || msg.type === "session_settled" || msg.type === "sessionSettled" || msg.sessionSettled === true) {
+          const evtId = msg.id ?? msg.requestId ?? msg.promptId;
+          if (evtId !== undefined && evtId !== null && active.promptId && evtId !== active.promptId) return;
+          proc.settleProtocol = true;
+          const handled = msg.disposition === "handled" || msg.agentInvoked === false;
+          // Ignore stale settle events that belong to a previous turn (nothing of ours has happened yet).
+          if (!active.sawAgentActivity && !handled && !active.promptAccepted) return;
+          if (msg.aborted === true || msg.status === "aborted") active.aborted = true;
+          if (msg.error && !turnError) {
+            const errMsg = typeof msg.error === "string" ? msg.error : (msg.error.message || `${this.harness} error`);
+            turnError = { message: errMsg, code: `${this.harness}_error` };
+          }
+          settle();
+          return;
+        }
+
+        if (msg.type === "tool_execution_start") {
+          noteActivity();
+          const toolName = String(msg.toolName || msg.name || "");
+          const args = msg.args || msg.arguments || {};
+          activeTools.set(msg.toolCallId || toolName, { toolName, args });
+          if (toolName === "bash") {
+            emit({ type: "item", phase: "started", item: { type: "commandExecution", command: String(args.command || "") } });
+          } else if (/^(edit|write|ast_edit)$/i.test(toolName)) {
+            const fp = args.path || args.file || "";
+            emit({
+              type: "item",
+              phase: "started",
+              item: { type: "fileChange", status: "in_progress", changes: fp ? [{ path: fp, kind: toolName.toLowerCase(), diff: "" }] : [] },
+            });
+          } else {
+            emit({ type: "item", phase: "started", item: { type: "dynamicToolCall", tool: toolName, arguments: args } });
+          }
+          return;
+        }
+
+        if (msg.type === "tool_execution_end") {
+          noteActivity();
+          const key = msg.toolCallId || String(msg.toolName || msg.name || "");
+          const call = activeTools.get(key) || { toolName: String(msg.toolName || msg.name || ""), args: {} };
+          activeTools.delete(key);
+          const toolName = call.toolName;
+          const isErr = Boolean(msg.isError);
+          const outText = typeof msg.result === "string"
+            ? msg.result
+            : Array.isArray(msg.result?.content)
+              ? msg.result.content.map((c) => c?.text || "").join("\n")
+              : JSON.stringify(msg.result ?? "");
+          if (toolName === "bash") {
+            emit({
+              type: "item",
+              phase: "completed",
+              item: {
+                type: "commandExecution",
+                command: String(call.args?.command || ""),
+                status: isErr ? "failed" : "completed",
+                exitCode: isErr ? 1 : 0,
+                aggregatedOutput: outText,
+              },
+            });
+          } else if (/^(edit|write|ast_edit)$/i.test(toolName)) {
+            const fp = call.args?.path || call.args?.file || "";
+            emit({
+              type: "item",
+              phase: "completed",
+              item: {
+                type: "fileChange",
+                status: isErr ? "failed" : "completed",
+                changes: fp ? [{ path: fp, kind: toolName.toLowerCase(), diff: outText.slice(0, 2000) }] : [],
+              },
+            });
+          } else if (["post_message", "read_board", "swarm"].includes(toolName)) {
+            emit({
+              type: "item",
+              phase: "completed",
+              item: {
+                type: "dynamicToolCall",
+                tool: toolName,
+                arguments: call.args,
+                status: isErr ? "failed" : "completed",
+                success: !isErr,
+                contentItems: [{ type: "text", text: outText.slice(0, 1000) }],
+              },
+            });
+          } else {
+            emit({
+              type: "item",
+              phase: "completed",
+              item: {
+                type: "dynamicToolCall",
+                tool: toolName,
+                arguments: call.args,
+                status: isErr ? "failed" : "completed",
+                success: !isErr,
+                contentItems: [{ type: "text", text: outText.slice(0, 400) }],
+              },
+            });
+          }
+          return;
+        }
+
+        if ((msg.type === "message_end" || msg.type === "turn_end") && msg.message?.role === "assistant") {
+          noteActivity();
+          const m = msg.message;
+          const normUsage = normalizePiUsage(m.usage);
+          if (msg.type === "message_end") {
+            if (normUsage) {
+              addUsage(normUsage);
+              stepUsageCounted = true;
+            }
+          } else {
+            if (normUsage && !stepUsageCounted) addUsage(normUsage);
+            stepUsageCounted = false;
+          }
+          const txt = extractMessageText(m);
+          if (txt.trim()) {
+            lastAssistantText = txt;
+            finalAnswer = txt;
+            if (msg.type === "message_end") {
+              emit({ type: "item", phase: "completed", item: { type: "agentMessage", text: txt, phase: "final_answer" } });
+            }
+          }
+          if (m.stopReason === "error") {
+            turnError = { message: String(m.errorMessage || `${this.harness} model error`), code: `${this.harness}_error` };
+          } else if (m.stopReason === "aborted") {
+            active.aborted = true;
+          } else if (["stop", "toolUse", "length"].includes(m.stopReason)) {
+            turnError = null; // a later successful message means an auto-retry recovered
+          }
+          return;
+        }
+
+        if (msg.type === "agent_end") {
+          active.agentEnded = true;
+          if (!finalAnswer && Array.isArray(msg.messages)) {
+            const lastAsst = [...msg.messages].reverse().find((m) => m?.role === "assistant");
+            if (lastAsst) {
+              const txt = extractMessageText(lastAsst);
+              if (txt.trim()) finalAnswer = txt;
+              if (lastAsst.stopReason === "error" && !turnError) {
+                turnError = { message: String(lastAsst.errorMessage || `${this.harness} model error`), code: `${this.harness}_error` };
+              }
+              const u = normalizePiUsage(lastAsst.usage);
+              if (u && !usage) {
+                usage = u;
+                emit({ type: "usage", usage: u });
+              }
+            }
+          }
+          if (aborted()) {
+            settle();
+          } else {
+            // Legacy fallback: wait briefly for an explicit settle event (retry/compaction may follow).
+            armLegacySettle();
+          }
+          return;
+        }
+      };
+
+      // Reserve the prompt request id BEFORE sending so early prompt_result events can be matched.
+      active.promptId = proc.nextId();
+      try {
+        const promptRes = await proc.request({ type: "prompt", message: String(prompt || "") }, 15_000, { id: active.promptId });
+        active.promptAccepted = true;
+        if (!promptRes?.success) {
+          settle({ status: "failed", error: { message: promptRes?.error || `${this.harness} prompt rejected` } });
+        } else if (promptRes.agentInvoked === false || promptRes.data?.agentInvoked === false
+          || promptRes.disposition === "handled" || promptRes.data?.disposition === "handled"
+          || promptRes.sessionSettled === true || promptRes.data?.sessionSettled === true) {
+          // Prompt was handled without invoking the agent (e.g. extension command): nothing else will settle it.
+          settle();
+        }
+      } catch (err) {
+        if (err?.code === "RPC_TIMEOUT") this.procs.delete(workerKey);
+        settle({
+          status: aborted() ? "interrupted" : "failed",
+          error: aborted() ? null : { message: err.message },
+        });
+      }
+
+      const completed = await donePromise;
+      cleanup(proc);
+
+      if (pure) {
+        void proc.close();
+      } else if (completed.status === "failed" && !proc.usable) {
+        this.procs.delete(workerKey);
+      } else if (proc.usable && !finalSessionRef) {
+        try {
+          const st = await proc.request({ type: "get_state" }, 4_000);
+          const ref = st?.data?.sessionFile || st?.data?.sessionId || null;
+          if (ref) {
+            finalSessionRef = ref;
+            emit({ type: "threadStarted", threadId: finalSessionRef });
+          }
+        } catch {}
+      }
+
+      return {
+        status: completed.status || "failed",
+        error: completed.error || null,
+        finalAnswer: finalAnswer || lastAssistantText,
+        threadId: finalSessionRef,
+        resolvedModel,
+        usage,
+      };
+    } finally {
+      cleanup(proc);
+    }
   }
 
   async close() {
@@ -721,7 +1138,9 @@ export class PiRpcDriver {
       a.finish({ status: "interrupted", error: null });
     }
     this.activeTurns.clear();
-    for (const proc of this.procs.values()) proc.close();
+    const closing = [];
+    for (const proc of this.procs.values()) closing.push(proc.close());
     this.procs.clear();
+    await Promise.allSettled(closing);
   }
 }
