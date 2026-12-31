@@ -112,7 +112,7 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_rules",
-    "Read, distill/add, replace, remove, or reset personal custom swarm rules stored in gitignored rules/AGENTS.local.md (trigger: always_on, auto-loaded by Antigravity and preserved across plugin updates; optional ## Worker Rules / ## Worker 规则 section also applies to non-pure workers).",
+    "Read, distill/add, replace, remove, or reset personal custom swarm rules stored in gitignored rules/AGENTS.local.md (trigger: always_on, auto-loaded by Antigravity and preserved across plugin updates; optional ## Worker Rules section also applies to non-pure workers).",
     {
       action: { type: "string", enum: ["get", "add", "set", "remove", "reset"] },
       rule: S, title: S, scope: { type: "string", enum: ["coordinator", "worker"] },

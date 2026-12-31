@@ -55,7 +55,7 @@ const BRIDGE_TOOLS = [
         tasks: { type: "array", items: S, minItems: 1, maxItems: 64 },
         channels: { type: "array", items: S },
         workspace: { type: "string", enum: ["inherit", "worktree", "share"] },
-        effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+        effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
         sandbox: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
         op: { type: "string", enum: ["create", "subscribe", "unsubscribe", "list", "archive"] },
         fromSeq: I(1),

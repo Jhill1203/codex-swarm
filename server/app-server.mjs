@@ -46,10 +46,11 @@ export const childEnv = (extra = {}) => ({
 
 export function resolveCodexBin() {
   if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) return process.env.CODEX_BIN;
-  const hit = BIN_DIRS.map((d) => path.join(d, "codex")).find((c) => fs.existsSync(c));
+  const hit = BIN_DIRS.map((d) => path.join(d, process.platform === "win32" ? "codex.exe" : "codex")).find((c) => fs.existsSync(c));
   if (hit) return hit;
-  const which = spawnSync("which", ["codex"], { encoding: "utf8", env: childEnv() });
-  return which.status === 0 && which.stdout.trim() ? which.stdout.trim().split(/\r?\n/)[0] : "codex";
+  const cmd = process.platform === "win32" ? "where.exe" : "which";
+  const which = spawnSync(cmd, ["codex"], { encoding: "utf8", env: childEnv() });
+  return which.status === 0 && which.stdout.trim() ? which.stdout.trim().split(/\r?\n/)[0].trim() : "codex";
 }
 
 export function isRoutingGroupModel(model) {
@@ -87,7 +88,10 @@ export function listLocalModels({ codexHome } = {}) {
     }
   } catch { /* missing or unreadable config.toml */ }
 
-  const catalogPath = catalogFile ? catalogFile.replace(/^~(?=\/|$)/, HOME) : path.join(home, "magpie-desktop-models.json");
+  const defaultCatalog = fs.existsSync(path.join(home, "magpie-desktop-models.json"))
+    ? path.join(home, "magpie-desktop-models.json")
+    : path.join(home, "models_cache.json");
+  const catalogPath = catalogFile ? catalogFile.replace(/^~(?=\/|$)/, HOME) : defaultCatalog;
   const models = [];
   const seen = new Set();
   try {
@@ -202,6 +206,7 @@ export function resolveCodexEffort(effort, model, { codexHome } = {}) {
     medium: ["high", "low", "max"],
     xhigh: ["max", "high", "ultra"],
     ultra: ["max", "high", "persistent"],
+    persistent: ["ultra", "max", "high"],
     low: ["medium", "high"],
     high: ["max", "medium", "low"],
   }[desired] || [];

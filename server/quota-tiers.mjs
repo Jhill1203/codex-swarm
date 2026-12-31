@@ -6,31 +6,31 @@ export const MAX_CONCURRENT_LIMIT = 64;
 
 export const QUOTA_TIERS = Object.freeze({
   plus: Object.freeze({
-    id: "plus", label: "Plus ($20/mo)", shortLabel: "Plus · 4路",
+    id: "plus", label: "Plus ($20/mo)", shortLabel: "Plus · 4 slots",
     maxConcurrent: 4, recommendedFanOut: "1-4",
     defaultReasoningEffort: "medium", defaultQualityProfile: "standard",
     defaultMaxRevisions: 1, defaultMaxReviewRounds: 1, allowBestOfN: false, autoCritic: false,
   }),
   pro100: Object.freeze({
-    id: "pro100", label: "Pro ($100/mo)", shortLabel: "Pro $100 · 12路",
+    id: "pro100", label: "Pro ($100/mo)", shortLabel: "Pro $100 · 12 slots",
     maxConcurrent: 12, recommendedFanOut: "2-8",
     defaultReasoningEffort: "medium", defaultQualityProfile: "standard",
     defaultMaxRevisions: 1, defaultMaxReviewRounds: 1, allowBestOfN: false, autoCritic: true,
   }),
   pro200: Object.freeze({
-    id: "pro200", label: "Pro ($200/mo)", shortLabel: "Pro $200 · 20路",
+    id: "pro200", label: "Pro ($200/mo)", shortLabel: "Pro $200 · 20 slots",
     maxConcurrent: 20, recommendedFanOut: "4-16",
     defaultReasoningEffort: "medium", defaultQualityProfile: "deep",
     defaultMaxRevisions: 2, defaultMaxReviewRounds: 2, allowBestOfN: true, autoCritic: true,
   }),
   pro500: Object.freeze({
-    id: "pro500", label: "Pro ($500/mo)", shortLabel: "Pro $500 · 24路",
+    id: "pro500", label: "Pro ($500/mo)", shortLabel: "Pro $500 · 24 slots",
     maxConcurrent: 24, recommendedFanOut: "6-20",
     defaultReasoningEffort: "medium", defaultQualityProfile: "deep",
     defaultMaxRevisions: 2, defaultMaxReviewRounds: 2, allowBestOfN: true, autoCritic: true,
   }),
   unlimited: Object.freeze({
-    id: "unlimited", label: "Unlimited / Pool", shortLabel: "Unlimited · 24路",
+    id: "unlimited", label: "Unlimited / Pool", shortLabel: "Unlimited · 24 slots",
     maxConcurrent: 24, recommendedFanOut: "all independent slices (up to 24)",
     defaultReasoningEffort: "medium", defaultQualityProfile: "deep",
     defaultMaxRevisions: 2, defaultMaxReviewRounds: 3, allowBestOfN: true, autoCritic: true,
@@ -80,9 +80,29 @@ function writeSettings(dataDir, settings) {
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, "settings.json");
   const tmp = `${file}.${randomUUID()}.tmp`;
+  const payload = JSON.stringify(settings, null, 2) + "\n";
   try {
-    fs.writeFileSync(tmp, JSON.stringify(settings, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-    fs.renameSync(tmp, file);
+    fs.writeFileSync(tmp, payload, { flag: "wx", mode: 0o600 });
+    let lastErr = null;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        fs.renameSync(tmp, file);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES") {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, 5 + attempt * 5));
+          continue;
+        }
+        break;
+      }
+    }
+    try {
+      fs.writeFileSync(file, payload, "utf8");
+      return;
+    } catch (fallbackErr) {
+      throw lastErr || fallbackErr;
+    }
   } finally {
     fs.rmSync(tmp, { force: true });
   }

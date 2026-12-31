@@ -32,4 +32,4 @@ For multi-agent delegation, independent verification, or parallel work across **
 
 ## Personal custom rules & distillation (`rules/AGENTS.local.md` / `codex_rules`)
 - Personal overrides in gitignored `rules/AGENTS.local.md` (`trigger: always_on`) take precedence over generic routing/orchestration defaults and survive plugin updates.
-- When the user establishes a reusable personal workflow preference, review gate, or routing habit (or asks to save/remember a rule), proactively distill and persist it via `codex_rules{action:"add", rule, title?, scope?}` (concise & deduplicated). Users can also edit directly in `rules/AGENTS.local.md` or the Dashboard's「自定义规则」view; optional `## Worker Rules` / `## Worker 规则` sections also apply to non-pure workers.
+- When the user establishes a reusable personal workflow preference, review gate, or routing habit (or asks to save/remember a rule), proactively distill and persist it via `codex_rules{action:"add", rule, title?, scope?}` (concise & deduplicated). Users can also edit directly in `rules/AGENTS.local.md` or the Dashboard's "Custom Rules" view; optional `## Worker Rules` sections also apply to non-pure workers.

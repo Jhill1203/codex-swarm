@@ -48,11 +48,38 @@ export function parseMentions(text) {
   return { all, members: [...members], channels: [...channels] };
 }
 
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 function writeJsonAtomic(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${++tmpCounter}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, filePath);
+  const payload = JSON.stringify(value, null, 2) + "\n";
+  fs.writeFileSync(tmp, payload, "utf8");
+  let lastErr = null;
+  for (let attempt = 0; attempt < 25; attempt++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err?.code;
+      if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+        sleepSync(Math.min(50, 5 + attempt * 5));
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    fs.writeFileSync(filePath, payload, "utf8");
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    return;
+  } catch (fallbackErr) {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw lastErr || fallbackErr;
+  }
 }
 
 const readJsonSafe = (filePath) => { try { return fs.existsSync(filePath) ? JSON.parse(fs.readFileSync(filePath, "utf8")) : null; } catch { return null; } };

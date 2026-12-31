@@ -4,7 +4,7 @@ let app = null;
 const seqs = { connect: 0, state: 0, detail: 0, rules: 0 };
 const timers = { poll: null, countdown: null, toast: null };
 const lastHtml = new WeakMap();
-const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 const blankInspector = () => ({ worker: null, tab: "stream", raw: false, detail: null, sig: "", loading: false, error: null, openFolds: new Set() });
 
 const state = {
@@ -125,7 +125,7 @@ function renderMarkdown(md) {
     }
     endList();
   });
-  return out.join("") || `<p class="muted">暂无输出。</p>`;
+  return out.join("") || `<p class="muted">No output yet.</p>`;
 }
 
 function extractContextId(ctx) {
@@ -160,7 +160,7 @@ function normalizeSwarm(raw) {
   const counts = new Map();
   for (const p of posts) counts.set(p.channel || "main", (counts.get(p.channel || "main") || 0) + 1);
   const chMap = new Map(toList(raw.channels).filter((c) => c?.name).map((c) => [c.name, { ...c, postCount: c.postCount ?? counts.get(c.name) ?? 0 }]));
-  if (!chMap.has("main")) chMap.set("main", { name: "main", topic: "主公告板", archived: false, postCount: counts.get("main") || 0 });
+  if (!chMap.has("main")) chMap.set("main", { name: "main", topic: "Main board", archived: false, postCount: counts.get("main") || 0 });
   const channels = [...chMap.values()].sort((a, b) =>
     a.name === "main" ? -1 : b.name === "main" ? 1 : Number(Boolean(a.archived)) - Number(Boolean(b.archived)) || a.name.localeCompare(b.name)
   );
@@ -178,10 +178,10 @@ function stateBadge(m) {
   if (m.retrying) {
     const ms = Date.parse(m.nextRetryAt);
     const cd = Number.isFinite(ms) ? ` · <span data-retry-at="${ms}">${retryLeft(ms)}</span>` : "";
-    return `<span class="badge b-warn">重试 #${esc(m.retryCount || 1)}${cd}</span>`;
+    return `<span class="badge b-warn">Retry #${esc(m.retryCount || 1)}${cd}</span>`;
   }
-  if (m.queued && st !== "working") return badge(m.queueReason === "serialized_non_git_writer" ? "串行排队" : "排队中", "b-warn");
-  const labels = { working: "运行中", waiting: "待命", stopped: "已停止", killed: "已终止" };
+  if (m.queued && st !== "working") return badge(m.queueReason === "serialized_non_git_writer" ? "Serialized" : "Queued", "b-warn");
+  const labels = { working: "Working", waiting: "Waiting", stopped: "Stopped", killed: "Killed" };
   return badge(labels[st] || st, st === "working" ? "b-info" : st === "waiting" ? "b-ok" : st === "stopped" ? "b-warn" : "b-muted");
 }
 
@@ -218,8 +218,8 @@ function applyHostContext(ctx) {
 }
 
 async function callAppTool(name, args = {}) {
-  if (!app || !state.connected) throw new Error("未连接到 MCP 宿主服务");
-  if (!state.canCallServer) throw new Error("当前视图不支持直接调用 MCP 工具");
+  if (!app || !state.connected) throw new Error("Not connected to MCP host");
+  if (!state.canCallServer) throw new Error("Current view does not support direct MCP tool calls");
   const res = await app.callServerTool({ name, arguments: args });
   if (res?.isError) throw new Error(res?.content?.[0]?.text || `Tool ${name} failed`);
   if (res?.structuredContent) return res.structuredContent;
@@ -284,7 +284,7 @@ function ingestState(payload) {
   if (jump) {
     state.pendingJump = null;
     if (nextId !== jump.swarmId || (jump.worker && !state.swarm?.memberByName.has(jump.worker))) {
-      showToast("目标蜂群或成员暂不可用");
+      showToast("Target swarm or worker is currently unavailable");
       return;
     }
     state.topView = "swarm";
@@ -339,7 +339,7 @@ async function refreshState({ silent = false } = {}) {
     if (seq !== seqs.state || selSeq !== state.selectionSeq) return;
     if (!payload || payload.selectionError === "SWARM_NOT_FOUND" ||
         (reqSwarmId && payload.currentSwarm?.meta?.swarmId !== reqSwarmId)) {
-      if (state.pendingJump || !payload) throw new Error("目标蜂群不存在");
+      if (state.pendingJump || !payload) throw new Error("Target swarm does not exist");
       payload = { ...payload, currentSwarm: null, selectionError: "SWARM_NOT_FOUND" };
     }
     ingestState(payload);
@@ -350,7 +350,7 @@ async function refreshState({ silent = false } = {}) {
     if (seq === seqs.state) {
       state.error = err.message;
       state.pendingJump = null;
-      if (!silent) showToast(`刷新失败: ${err.message}`);
+      if (!silent) showToast(`Refresh failed: ${err.message}`);
       render({ silent });
     }
   } finally {
@@ -397,8 +397,8 @@ function changeQuotaTier(tier) {
     }
     if (res?.maxConcurrentConfig && state.data) state.data.maxConcurrentConfig = res.maxConcurrentConfig;
     const locked = state.data?.quotaTier?.source === "env";
-    showToast(locked ? `已保存 ${choice.shortLabel}（CODEX_SWARM_TIER 锁定中）` : `额度档位已切换至 ${choice.shortLabel}`);
-  }, "切换档位失败");
+    showToast(locked ? `Saved ${choice.shortLabel} (locked by CODEX_SWARM_TIER)` : `Quota tier switched to ${choice.shortLabel}`);
+  }, "Failed to switch quota tier");
 }
 
 async function changeConcurrencyCap(rawValue) {
@@ -409,7 +409,7 @@ async function changeConcurrencyCap(rawValue) {
   if (!reset) {
     const parsed = Number.parseInt(String(rawValue).trim(), 10);
     if (!Number.isInteger(parsed) || parsed < 1 || parsed > maxLimit) {
-      showToast(`并发上限必须为 1–${maxLimit} 的整数`);
+      showToast(`Concurrency limit must be an integer from 1 to ${maxLimit}`);
       render();
       return;
     }
@@ -428,10 +428,10 @@ async function changeConcurrencyCap(rawValue) {
       if (state.data.slots) state.data.slots.max = res.maxConcurrent;
     }
     if (res?.maxConcurrentConfig && state.data) state.data.maxConcurrentConfig = res.maxConcurrentConfig;
-    showToast(reset ? `已恢复跟随档位默认并发 (${state.data?.maxConcurrent})` : `全局并发上限已设为 ${state.data?.maxConcurrent}`);
+    showToast(reset ? `Restored tier default concurrency (${state.data?.maxConcurrent})` : `Global concurrency limit set to ${state.data?.maxConcurrent}`);
     await refreshState({ silent: true });
   } catch (err) {
-    showToast(`设置并发上限失败: ${err.message}`);
+    showToast(`Failed to set concurrency limit: ${err.message}`);
   } finally {
     state.pendingCap = false;
     render();
@@ -443,7 +443,7 @@ function deleteSwarmAction(swarmId) {
   if (state.confirmDeleteSwarm?.id !== swarmId || Date.now() > state.confirmDeleteSwarm.until) {
     state.confirmDeleteSwarm = { id: swarmId, until: Date.now() + 4500 };
     render();
-    showToast("再次点击确认删除该蜂群及其 worktree");
+    showToast("Click again to confirm deleting this swarm and its worktrees");
     setTimeout(() => { if (state.confirmDeleteSwarm?.id === swarmId && Date.now() >= state.confirmDeleteSwarm.until) { state.confirmDeleteSwarm = null; render(); } }, 4600);
     return;
   }
@@ -454,8 +454,8 @@ function deleteSwarmAction(swarmId) {
       state.selectionMode = "auto";
       state.pinnedSwarmId = null;
     }
-    showToast(`已删除蜂群 ${swarmId}`);
-  }, "删除蜂群失败");
+    showToast(`Deleted swarm ${swarmId}`);
+  }, "Failed to delete swarm");
 }
 
 function composerKey() {
@@ -473,7 +473,7 @@ function postComposerMessage() {
   const isAgentMode = state.activeTab === "agents" && state.inspector.worker;
   const worker = isAgentMode ? state.swarm.memberByName.get(state.inspector.worker) : null;
   if (worker?.pure) {
-    showToast(`@${worker.name} 运行在纯净零记忆模式，不支持追问`);
+    showToast(`@${worker.name} is running in pure zero-memory mode and does not support follow-ups`);
     return;
   }
   const defaultCh = worker ? (worker.channels?.find((c) => c !== "main") || "main") : ($("composer-channel")?.value || state.composerChannel || "main");
@@ -482,8 +482,8 @@ function postComposerMessage() {
     await callAppTool("app_post_message", { swarmId, channel: defaultCh, text });
     if (state.composerKey === key) input.value = "";
     state.drafts.delete(key);
-    showToast(worker ? `已发送给 @${worker.name}` : `已发布到 #${defaultCh}`);
-  }, "发送失败", syncComposer);
+    showToast(worker ? `Sent to @${worker.name}` : `Posted to #${defaultCh}`);
+  }, "Failed to send", syncComposer);
 }
 
 function runWorkerAction(action, name, extra = {}) {
@@ -493,7 +493,7 @@ function runWorkerAction(action, name, extra = {}) {
     if (state.confirmKill?.name !== name || Date.now() > state.confirmKill.until) {
       state.confirmKill = { name, until: Date.now() + 4500 };
       render();
-      showToast(`再次点击确认终止 @${name}（会清理其 worktree）`);
+      showToast(`Click again to confirm killing @${name} (cleans up its worktree)`);
       setTimeout(() => { if (state.confirmKill?.name === name && Date.now() >= state.confirmKill.until) { state.confirmKill = null; render(); } }, 4600);
       return;
     }
@@ -501,10 +501,10 @@ function runWorkerAction(action, name, extra = {}) {
   }
   void runBusy(async () => {
     await callAppTool("app_worker_action", { swarmId, action, name, ...extra });
-    const label = action === "kill" ? `已终止 @${name}` : action === "interrupt" ? `已中断 @${name}` :
-      extra.effort !== undefined && extra.model === undefined ? `已切换 @${name} 推理深度: ${extra.effort || "默认"}` : `已切换 @${name} 模型: ${extra.model || "默认"}`;
+    const label = action === "kill" ? `Killed @${name}` : action === "interrupt" ? `Interrupted @${name}` :
+      extra.effort !== undefined && extra.model === undefined ? `Switched @${name} effort: ${extra.effort || "default"}` : `Switched @${name} model: ${extra.model || "default"}`;
     showToast(label);
-  }, `${action} @${name} 失败`);
+  }, `Failed to ${action} @${name}`);
 }
 
 function openAgent(name, tab = "stream") {
@@ -573,7 +573,7 @@ function syncRulesControls() {
   const saveBtn = $("btn-rules-save");
   if (saveBtn) {
     saveBtn.disabled = !r.dirty || r.saving || r.loading || bytes > max || !state.connected || !state.canCallServer;
-    saveBtn.textContent = r.saving ? "保存中…" : "保存规则";
+    saveBtn.textContent = r.saving ? "Saving…" : "Save Rules";
   }
   const reloadBtn = $("btn-rules-reload");
   if (reloadBtn) reloadBtn.disabled = r.loading || r.saving || !state.connected || !state.canCallServer;
@@ -581,7 +581,7 @@ function syncRulesControls() {
   if (clearBtn) {
     const confirming = Boolean(r.confirmReset && Date.now() <= r.confirmReset.until);
     clearBtn.disabled = r.saving || r.loading || !state.connected || !state.canCallServer || (!r.data?.exists && !r.draft.trim());
-    clearBtn.textContent = confirming ? "确认清空?" : "清空规则";
+    clearBtn.textContent = confirming ? "Confirm Clear?" : "Clear Rules";
     clearBtn.classList.toggle("btn-danger", confirming);
   }
   const dirtyBadge = $("rules-dirty-badge");
@@ -591,7 +591,7 @@ function syncRulesControls() {
 async function loadRules({ silent = false } = {}) {
   if (silent && state.rules.dirty) return;
   if (!state.connected || !state.canCallServer) {
-    state.rules.error = "当前视图不支持直接调用 MCP 工具";
+    state.rules.error = "Current view does not support direct MCP tool calls";
     invalidateMainSlot();
     return render();
   }
@@ -627,7 +627,7 @@ async function saveRules() {
   const max = r.data?.maxBytes || RULES_MAX_BYTES;
   const bytes = rulesByteLength(r.draft);
   if (bytes > max) {
-    showToast(`规则超出上限（${bytes}/${max} B），请精简内容`);
+    showToast(`Rules exceed limit (${bytes}/${max} B); please shorten the content`);
     return;
   }
   if (!r.dirty) return;
@@ -641,10 +641,10 @@ async function saveRules() {
     r.draft = res?.body ?? "";
     r.dirty = false;
     r.loaded = true;
-    showToast(res?.deleted ? "自定义规则已清空" : "自定义规则已保存并生效");
+    showToast(res?.deleted ? "Custom rules cleared" : "Custom rules saved and active");
   } catch (err) {
     r.error = err.message;
-    showToast(`保存规则失败: ${err.message}`);
+    showToast(`Failed to save rules: ${err.message}`);
   } finally {
     r.saving = false;
     if (state.topView === "rules") {
@@ -660,7 +660,7 @@ function clearRules() {
   if (!r.confirmReset || Date.now() > r.confirmReset.until) {
     r.confirmReset = { until: Date.now() + 4500 };
     syncRulesControls();
-    showToast("再次点击确认清空自定义规则");
+    showToast("Click again to confirm clearing custom rules");
     setTimeout(() => {
       if (r.confirmReset && Date.now() >= r.confirmReset.until) {
         r.confirmReset = null;
@@ -680,10 +680,10 @@ function clearRules() {
       r.draft = res?.body ?? "";
       r.dirty = false;
       r.loaded = true;
-      showToast("自定义规则已清空");
+      showToast("Custom rules cleared");
     } catch (err) {
       r.error = err.message;
-      showToast(`清空规则失败: ${err.message}`);
+      showToast(`Failed to clear rules: ${err.message}`);
     } finally {
       r.saving = false;
       if (state.topView === "rules") {
@@ -765,24 +765,24 @@ function insertRulesTemplate(kind) {
   if (kind === "omp-review") {
     const res = insertBulletInSection(next, {
       heading: "## Coordinator Rules", headingRe: RULES_COORD_HEADING_RE,
-      bullet: "- OMP 完成后须经 Self(Neon) 审核",
+      bullet: "- OMP work must be reviewed by Self (Neon) upon completion",
     });
     next = res.text; changed = res.changed;
-    toastMsg = res.changed ? "已插入规则：OMP 完成后须经 Self(Neon) 审核" : "该规则已存在";
+    toastMsg = res.changed ? "Inserted rule: OMP review by Self (Neon)" : "Rule already exists";
   } else if (kind === "worker-section") {
     const res = insertBulletInSection(next, {
       heading: "## Worker Rules", headingRe: RULES_WORKER_HEADING_RE,
-      bullet: "- 遵循仓库 AGENTS.md 与项目约定；完成后汇报改动文件与验证结果。",
+      bullet: "- Follow repository AGENTS.md and project conventions; report modified files and verification results when done.",
     });
     next = res.text; changed = res.changed;
-    toastMsg = res.changed ? "已插入 Worker 规则区块" : "Worker 规则区块已存在";
+    toastMsg = res.changed ? "Inserted Worker Rules section" : "Worker Rules section already exists";
   } else if (kind === "no-git-push") {
     const res = insertBulletInSection(next, {
       heading: "## Coordinator Rules", headingRe: RULES_COORD_HEADING_RE,
-      bullet: "- 禁止自动 git push（未经用户明确允许不得推送）",
+      bullet: "- Never auto git push (do not push without explicit user permission)",
     });
     next = res.text; changed = res.changed;
-    toastMsg = res.changed ? "已插入规则：禁止自动 git push" : "该规则已存在";
+    toastMsg = res.changed ? "Inserted rule: Never auto git push" : "Rule already exists";
   }
   if (changed) {
     r.draft = next;
@@ -799,7 +799,7 @@ function insertRulesTemplate(kind) {
 function renderRulesView() {
   const r = state.rules;
   if (r.loading && !r.loaded) {
-    return `<div class="scroll-pane rules-pane">${emptyBox("", "正在加载自定义规则…")}</div>`;
+    return `<div class="scroll-pane rules-pane">${emptyBox("", "Loading custom rules…")}</div>`;
   }
   const data = r.data;
   const max = data?.maxBytes || RULES_MAX_BYTES;
@@ -811,20 +811,20 @@ function renderRulesView() {
   const reloadDisabled = r.loading || r.saving || !state.connected || !state.canCallServer;
   const clearDisabled = r.saving || r.loading || !state.connected || !state.canCallServer || (!data?.exists && !r.draft.trim());
   const bytesCls = bytes > max ? "err" : bytes > max * 0.8 ? "warn" : "";
-  const updated = data?.updatedAt ? `更新于 ${fmtTime(data.updatedAt)}` : "尚未创建，保存后自动生成";
+  const updated = data?.updatedAt ? `Updated ${fmtTime(data.updatedAt)}` : "Not created yet; auto-generated on save";
   const errorHtml = r.error
-    ? `<div class="banner danger"><div class="banner-title">自定义规则操作失败</div><div>${esc(r.error)}</div></div>`
+    ? `<div class="banner danger"><div class="banner-title">Custom rules error</div><div>${esc(r.error)}</div></div>`
     : "";
   return `<div class="scroll-pane rules-pane"><div class="stack">
     <div class="card rules-head">
       <div class="row between">
         <div class="row">
-          <strong>自定义规则</strong>
-          ${badge(active ? "已生效" : "未配置", active ? "b-ok" : "b-muted")}
-          <span id="rules-dirty-badge" class="badge b-warn${r.dirty ? "" : " hidden"}">未保存</span>
-          ${itemsCount ? badge(`${itemsCount} 条规则`, "b-info") : ""}
-          ${r.loading ? badge("加载中…", "b-info") : ""}
-          ${r.saving ? badge("保存中…", "b-info") : ""}
+          <strong>Custom Rules</strong>
+          ${badge(active ? "Active" : "Not configured", active ? "b-ok" : "b-muted")}
+          <span id="rules-dirty-badge" class="badge b-warn${r.dirty ? "" : " hidden"}">Unsaved</span>
+          ${itemsCount ? badge(`${itemsCount} rules`, "b-info") : ""}
+          ${r.loading ? badge("Loading…", "b-info") : ""}
+          ${r.saving ? badge("Saving…", "b-info") : ""}
         </div>
         <span id="rules-bytes" class="rules-bytes ${bytesCls}">${esc(`${bytes.toLocaleString("en-US")} / ${max.toLocaleString("en-US")} B`)}</span>
       </div>
@@ -832,26 +832,26 @@ function renderRulesView() {
         <span class="rules-path" title="${esc(data?.path || "rules/AGENTS.local.md")}">rules/AGENTS.local.md</span>
         <span class="muted">${esc(updated)}</span>
       </div>
-      <div class="rules-note">写入本地 gitignored 文件，插件更新不覆盖；新对话自动注入 <code>&lt;user_rules&gt;</code>；若包含 <code>## Worker Rules</code> / <code>## Worker 规则</code> 区块，也会自动下发给非纯净 worker。</div>
+      <div class="rules-note">Saved to a local gitignored file preserved across plugin updates; auto-injected into <code>&lt;user_rules&gt;</code> on new chats. Any <code>## Worker Rules</code> section is also injected into non-pure workers.</div>
     </div>
     ${errorHtml}
     <div class="rules-editor-wrap">
       <div class="row between">
-        <span class="section-label">规则内容（Markdown 正文）</span>
+        <span class="section-label">Rule Content (Markdown Body)</span>
         <div class="rules-templates">
-          <button class="btn btn-xs" type="button" data-rules-template="omp-review">+ OMP 完成后须经 Self(Neon) 审核</button>
-          <button class="btn btn-xs" type="button" data-rules-template="worker-section">+ Worker 规则区块</button>
-          <button class="btn btn-xs" type="button" data-rules-template="no-git-push">+ 禁止自动 git push</button>
+          <button class="btn btn-xs" type="button" data-rules-template="omp-review">+ Require Self (Neon) review after OMP</button>
+          <button class="btn btn-xs" type="button" data-rules-template="worker-section">+ Worker Rules section</button>
+          <button class="btn btn-xs" type="button" data-rules-template="no-git-push">+ Never auto git push</button>
         </div>
       </div>
-      <textarea id="rules-editor" class="rules-editor" spellcheck="false" placeholder="在此编辑 Markdown 规则正文，例如：&#10;## Coordinator Rules&#10;- ...">${esc(r.draft)}</textarea>
-      <div class="rules-note">仅编辑正文即可：保存时自动写入 <code>--- trigger: always_on ---</code> frontmatter，使 Antigravity 始终加载，无需手动维护。</div>
+      <textarea id="rules-editor" class="rules-editor" spellcheck="false" placeholder="Edit Markdown rule body here, e.g.:&#10;## Coordinator Rules&#10;- ...">${esc(r.draft)}</textarea>
+      <div class="rules-note">Edit the body only: <code>--- trigger: always_on ---</code> frontmatter is added automatically on save so Antigravity always loads it.</div>
     </div>
     <div class="rules-actions">
-      <button id="btn-rules-save" class="btn btn-primary" type="button"${saveDisabled ? " disabled" : ""}>${r.saving ? "保存中…" : "保存规则"}</button>
-      <button id="btn-rules-reload" class="btn" type="button"${reloadDisabled ? " disabled" : ""}>重新加载</button>
-      <button id="btn-rules-clear" class="btn${confirming ? " btn-danger" : ""}" type="button"${clearDisabled ? " disabled" : ""}>${confirming ? "确认清空?" : "清空规则"}</button>
-      <span class="muted">快捷键: Cmd/Ctrl+S 保存</span>
+      <button id="btn-rules-save" class="btn btn-primary" type="button"${saveDisabled ? " disabled" : ""}>${r.saving ? "Saving…" : "Save Rules"}</button>
+      <button id="btn-rules-reload" class="btn" type="button"${reloadDisabled ? " disabled" : ""}>Reload</button>
+      <button id="btn-rules-clear" class="btn${confirming ? " btn-danger" : ""}" type="button"${clearDisabled ? " disabled" : ""}>${confirming ? "Confirm Clear?" : "Clear Rules"}</button>
+      <span class="muted">Shortcut: Cmd/Ctrl+S to save</span>
     </div>
   </div></div>`;
 }
@@ -870,7 +870,7 @@ function renderTopbar(data) {
   const swarms = data?.swarms || [];
   const curId = state.confirmedSwarmId || "";
   const pinned = state.selectionMode === "pinned";
-  const binding = !state.confirmedSwarmId ? "未绑定" : pinned ? "已固定" : (data?.selectionSource === "context" || Boolean(data?.contextId)) ? "当前会话" : "全局默认";
+  const binding = !state.confirmedSwarmId ? "Unbound" : pinned ? "Pinned" : (data?.selectionSource === "context" || Boolean(data?.contextId)) ? "Current Chat" : "Global Default";
   const delConfirm = curId && state.confirmDeleteSwarm?.id === curId && Date.now() <= state.confirmDeleteSwarm.until;
   const dis = state.busyAction || !state.connected || !state.canCallServer ? " disabled" : "";
   const capDis = state.pendingCap || !state.connected || !state.canCallServer ? " disabled" : "";
@@ -879,61 +879,61 @@ function renderTopbar(data) {
   const swarmItems = swarms.length
     ? swarms.map((s) => {
         const live = s.liveCount ?? s.memberCount ?? 0, busy = s.workingCount ?? 0;
-        return { value: s.swarmId, label: `${s.title || s.swarmId} (${busy > 0 ? `${busy}运行/` : ""}${live}人)${s.doneAt ? " ✓" : ""}` };
+        return { value: s.swarmId, label: `${s.title || s.swarmId} (${busy > 0 ? `${busy} active/` : ""}${live} live)${s.doneAt ? " ✓" : ""}` };
       })
-    : [{ value: "", label: "暂无蜂群" }];
-  const curSwarmLabel = swarmItems.find((o) => o.value === curId)?.label || (swarms.length ? "选择蜂群" : "暂无蜂群");
+    : [{ value: "", label: "No swarms" }];
+  const curSwarmLabel = swarmItems.find((o) => o.value === curId)?.label || (swarms.length ? "Select swarm" : "No swarms");
   const swarmDrop = renderDropdown({
     id: "swarm", value: curId, label: curSwarmLabel, options: swarmItems,
-    align: "left", ariaLabel: "选择蜂群", title: curSwarmLabel, disabled: dis,
+    align: "left", ariaLabel: "Select swarm", title: curSwarmLabel, disabled: dis,
   });
 
   const tiers = data?.quotaTiers || [];
   const selectedTier = data?.quotaTier?.id;
   const tierItems = tiers.map((t) => {
     const baseName = (t.shortLabel || t.id).split(" · ")[0];
-    const text = isCustomCap && t.id === selectedTier ? `${baseName} · 自定义${maxCap}路` : (t.shortLabel || t.id);
+    const text = isCustomCap && t.id === selectedTier ? `${baseName} · Custom ${maxCap}` : (t.shortLabel || t.id);
     return { value: t.id, label: text };
   });
-  const curTierLabel = tierItems.find((o) => o.value === selectedTier)?.label || selectedTier || "档位";
+  const curTierLabel = tierItems.find((o) => o.value === selectedTier)?.label || selectedTier || "Tier";
   const tierHtml = tiers.length
     ? renderDropdown({
         id: "tier", value: selectedTier, label: curTierLabel, options: tierItems,
-        align: "right", btnCls: "xs", ariaLabel: "全局额度档位", title: "切换档位会恢复该档位默认并发上限", disabled: dis,
+        align: "right", btnCls: "xs", ariaLabel: "Global quota tier", title: "Switching tier resets concurrency limit to that tier's default", disabled: dis,
       })
     : "";
 
   const delBtn = curId && state.topView === "swarm"
-    ? `<button class="btn btn-xs ${delConfirm ? "btn-danger" : "btn-ghost btn-icon"}" type="button" data-delete-swarm="${esc(curId)}" title="删除当前蜂群"${dis}>${ICONS.trash}${delConfirm ? "确认?" : ""}</button>`
+    ? `<button class="btn btn-xs ${delConfirm ? "btn-danger" : "btn-ghost btn-icon"}" type="button" data-delete-swarm="${esc(curId)}" title="Delete current swarm"${dis}>${ICONS.trash}${delConfirm ? "Confirm?" : ""}</button>`
     : "";
 
   return `<div class="topbar">
     <div class="brand"><span class="dot ${working ? "d-working pulse" : pending ? "d-stopped pulse" : "d-waiting"}"></span><span>Codex Swarm</span></div>
     <div class="seg">
-      <button class="seg-btn ${state.topView === "fleet" ? "active" : ""}" type="button" data-top-view="fleet">全局舰队 (${esc(data?.fleet?.length ?? active)})</button>
-      <button class="seg-btn ${state.topView === "swarm" ? "active" : ""}" type="button" data-top-view="swarm">当前蜂群</button>
-      <button class="seg-btn ${state.topView === "rules" ? "active" : ""}" type="button" data-top-view="rules">自定义规则</button>
+      <button class="seg-btn ${state.topView === "fleet" ? "active" : ""}" type="button" data-top-view="fleet">Global Fleet (${esc(data?.fleet?.length ?? active)})</button>
+      <button class="seg-btn ${state.topView === "swarm" ? "active" : ""}" type="button" data-top-view="swarm">Current Swarm</button>
+      <button class="seg-btn ${state.topView === "rules" ? "active" : ""}" type="button" data-top-view="rules">Custom Rules</button>
     </div>
     ${state.topView === "swarm" ? `<div class="swarm-picker">${swarmDrop}${delBtn}</div>` : ""}
     ${state.topView === "rules" ? "" : badge(binding, pinned ? "b-warn" : "b-muted")}
-    ${pinned && state.topView !== "rules" ? `<button id="btn-follow" class="btn btn-xs" type="button">回到当前对话</button>` : ""}
+    ${pinned && state.topView !== "rules" ? `<button id="btn-follow" class="btn btn-xs" type="button">Follow Chat</button>` : ""}
     <div class="grow"></div>
     <div class="cap-wrap">
       ${tierHtml}
-      <div class="cap-pill ${isCustomCap ? "cap-custom" : ""}" title="${isCustomCap ? `自定义并发上限 ${maxCap}（档位默认 ${tierDefault}）` : `全局并发上限 1–${capLimit}`}">
-        <span>并发 ${esc(active)}/</span>
+      <div class="cap-pill ${isCustomCap ? "cap-custom" : ""}" title="${isCustomCap ? `Custom concurrency limit ${maxCap} (tier default ${tierDefault})` : `Global concurrency limit 1–${capLimit}`}">
+        <span>Slots ${esc(active)}/</span>
         <span class="cap-ctrl">
-          <button id="btn-cap-dec" class="cap-step" type="button" aria-label="降低并发上限"${capDis || maxCap <= 1 ? " disabled" : ""}>−</button>
-          <input id="cap-input" class="cap-input" type="number" min="1" max="${esc(capLimit)}" value="${esc(inputVal)}" aria-label="全局并发上限"${capDis} />
-          <button id="btn-cap-inc" class="cap-step" type="button" aria-label="提高并发上限"${capDis || maxCap >= capLimit ? " disabled" : ""}>+</button>
-          ${isCustomCap ? `<button id="btn-cap-reset" class="cap-step" type="button" title="恢复档位默认 (${esc(tierDefault)})"${capDis}>↺</button>` : ""}
+          <button id="btn-cap-dec" class="cap-step" type="button" aria-label="Decrease concurrency limit"${capDis || maxCap <= 1 ? " disabled" : ""}>−</button>
+          <input id="cap-input" class="cap-input" type="number" min="1" max="${esc(capLimit)}" value="${esc(inputVal)}" aria-label="Global concurrency limit"${capDis} />
+          <button id="btn-cap-inc" class="cap-step" type="button" aria-label="Increase concurrency limit"${capDis || maxCap >= capLimit ? " disabled" : ""}>+</button>
+          ${isCustomCap ? `<button id="btn-cap-reset" class="cap-step" type="button" title="Reset to tier default (${esc(tierDefault)})"${capDis}>↺</button>` : ""}
         </span>
         <progress class="cap-bar ${fillCls}" value="${esc(active)}" max="${esc(maxCap)}"></progress>
       </div>
     </div>
-    <button id="btn-live" class="btn btn-xs" type="button" aria-pressed="${state.autoRefresh}"><span class="dot ${state.autoRefresh ? "d-waiting" : "d-killed"}"></span>${state.autoRefresh ? "实时" : "暂停"}</button>
-    <button id="btn-refresh" class="btn btn-xs btn-icon" type="button" title="刷新">${ICONS.refresh}</button>
-  </div>${state.error ? `<div class="error-bar" role="status">同步异常: ${esc(state.error)}</div>` : ""}`;
+    <button id="btn-live" class="btn btn-xs" type="button" aria-pressed="${state.autoRefresh}"><span class="dot ${state.autoRefresh ? "d-waiting" : "d-killed"}"></span>${state.autoRefresh ? "Live" : "Paused"}</button>
+    <button id="btn-refresh" class="btn btn-xs btn-icon" type="button" title="Refresh">${ICONS.refresh}</button>
+  </div>${state.error ? `<div class="error-bar" role="status">Sync error: ${esc(state.error)}</div>` : ""}`;
 }
 
 function renderTabs(swarm) {
@@ -942,16 +942,16 @@ function renderTabs(swarm) {
   const working = live.filter((m) => m.state === "working").length;
   const alerts = live.filter((m) => m.lastError || m.retrying).length + (swarm.worktreeOverview?.status && swarm.worktreeOverview.status !== "clean" ? 1 : 0);
   const tabs = [
-    ["overview", "概览", alerts > 0 ? badge(alerts, "b-warn") : ""],
-    ["agents", "成员", badge(`${working}/${live.length}`, working > 0 ? "b-info" : "b-muted")],
-    ["board", "消息板", badge(swarm.boardTruncated ? `${swarm.posts.length}/${swarm.totalBoardPosts}` : swarm.posts.length)],
+    ["overview", "Overview", alerts > 0 ? badge(alerts, "b-warn") : ""],
+    ["agents", "Workers", badge(`${working}/${live.length}`, working > 0 ? "b-info" : "b-muted")],
+    ["board", "Board", badge(swarm.boardTruncated ? `${swarm.posts.length}/${swarm.totalBoardPosts}` : swarm.posts.length)],
   ];
   const tokStr = swarm.usageStatus === "pending" || !swarm.cumulativeUsage
-    ? "Token — / — 待上报"
-    : `Token ${fmtNum(swarm.cumulativeUsage.inputTokens)} / ${fmtNum(swarm.cumulativeUsage.outputTokens)}${swarm.reportedWorkers < swarm.totalWorkers ? ` (${swarm.reportedWorkers}/${swarm.totalWorkers})` : ""}${swarm.usageStatus === "partial" ? " 部分上报" : ""}`;
+    ? "Tokens — / — pending"
+    : `Token ${fmtNum(swarm.cumulativeUsage.inputTokens)} / ${fmtNum(swarm.cumulativeUsage.outputTokens)}${swarm.reportedWorkers < swarm.totalWorkers ? ` (${swarm.reportedWorkers}/${swarm.totalWorkers})` : ""}${swarm.usageStatus === "partial" ? " partial" : ""}`;
   const cwdBase = swarm.meta.cwd ? swarm.meta.cwd.split("/").filter(Boolean).pop() : "";
   const btns = tabs.map(([id, label, b]) => `<button class="seg-btn ${state.activeTab === id ? "active" : ""}" type="button" role="tab" aria-selected="${state.activeTab === id}" data-tab="${id}">${label}${b}</button>`).join("");
-  const meta = `${swarm.meta.defaultPure ? badge("默认纯净", "b-pure") : ""}${swarm.meta.doneAt ? badge("已完成", "b-ok") : ""}<span class="kpi-chip">${esc(tokStr)}</span>${cwdBase ? `<span class="mono" title="${esc(swarm.meta.cwd)}">${esc(cwdBase)}</span>` : ""}${state.lastUpdated ? `<span>${esc(state.lastUpdated)}</span>` : ""}`;
+  const meta = `${swarm.meta.defaultPure ? badge("Default Pure", "b-pure") : ""}${swarm.meta.doneAt ? badge("Done", "b-ok") : ""}<span class="kpi-chip">${esc(tokStr)}</span>${cwdBase ? `<span class="mono" title="${esc(swarm.meta.cwd)}">${esc(cwdBase)}</span>` : ""}${state.lastUpdated ? `<span>${esc(state.lastUpdated)}</span>` : ""}`;
   return `<div class="nav-bar" role="tablist"><div class="seg">${btns}</div><div class="nav-meta">${meta}</div></div>`;
 }
 
@@ -959,19 +959,19 @@ function renderFleetView(data) {
   const fleet = data?.fleet || [];
   const alerts = data?.recentAlerts || [];
   const cards = fleet.map((f) => {
-    const mdl = `${f.resolvedModel || f.model || "默认模型"} · ${f.effort || defaultEffortFor(f.harness)}`;
+    const mdl = `${f.resolvedModel || f.model || "Default model"} · ${f.effort || defaultEffortFor(f.harness)}`;
     return `<button class="agent-card" type="button" data-jump-swarm="${esc(f.swarmId)}" data-jump-worker="${esc(f.name)}">
-      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(f.state || "working")}"></span><strong class="trunc" title="@${esc(f.name)}">@${esc(f.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(f.harness)}${f.pure ? badge("纯净", "b-pure") : ""}${stateBadge(f)}</span></div>
+      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(f.state || "working")}"></span><strong class="trunc" title="@${esc(f.name)}">@${esc(f.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(f.harness)}${f.pure ? badge("Pure", "b-pure") : ""}${stateBadge(f)}</span></div>
       <div class="muted trunc">${esc(f.swarmTitle || f.swarmId)}${f.workspace?.branch ? ` · ${esc(f.workspace.branch)}` : ""}</div>
       <div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${f.autoWorktree ? badge("auto-worktree", "b-info") : ""}</div>
-      <div class="sub trunc">${esc(f.lastError?.message || f.lastActivity || "运行中…")}</div>
+      <div class="sub trunc">${esc(f.lastError?.message || f.lastActivity || "Working…")}</div>
     </button>`;
   }).join("");
-  const alertRows = alerts.map((a) => `<div class="list-row"><div class="grow"><strong>@${esc(a.name)}</strong> <span class="muted">· ${esc(a.swarmTitle || a.swarmId)}</span><div class="muted trunc">${esc(a.message)}</div></div><button class="btn btn-xs" type="button" data-jump-swarm="${esc(a.swarmId)}" data-jump-worker="${esc(a.name)}">查看</button></div>`).join("");
+  const alertRows = alerts.map((a) => `<div class="list-row"><div class="grow"><strong>@${esc(a.name)}</strong> <span class="muted">· ${esc(a.swarmTitle || a.swarmId)}</span><div class="muted trunc">${esc(a.message)}</div></div><button class="btn btn-xs" type="button" data-jump-swarm="${esc(a.swarmId)}" data-jump-worker="${esc(a.name)}">View</button></div>`).join("");
   return `<div class="scroll-pane"><div class="stack">
-    <div class="section-label">全局活跃成员 (${fleet.length})</div>
-    ${cards ? `<div class="grid">${cards}</div>` : `<div class="card"><div class="muted">当前全局无运行中或排队中的 worker。</div></div>`}
-    ${alertRows ? `<div class="section-label">最近异常 (${alerts.length})</div><div class="stack-sm">${alertRows}</div>` : ""}
+    <div class="section-label">Global Active Workers (${fleet.length})</div>
+    ${cards ? `<div class="grid">${cards}</div>` : `<div class="card"><div class="muted">No active or queued workers globally.</div></div>`}
+    ${alertRows ? `<div class="section-label">Recent Alerts (${alerts.length})</div><div class="stack-sm">${alertRows}</div>` : ""}
   </div></div>`;
 }
 
@@ -982,43 +982,43 @@ function renderOverview(swarm) {
     const items = (wt.overlaps || []).slice(0, 5).map((ov) =>
       `<div class="mono">${workerLink(ov.a, "git")} ↔ ${workerLink(ov.b, "git")}: ${esc((ov.paths || []).slice(0, 4).join(", "))}</div>`
     ).join("");
-    parts.push(`<div class="banner ${wt.status === "overlap" ? "danger" : ""}"><div class="banner-title">Worktree ${esc(wt.status)}</div>${items || `<div class="muted">集成前请先检查成员 Git 页签。</div>`}</div>`);
+    parts.push(`<div class="banner ${wt.status === "overlap" ? "danger" : ""}"><div class="banner-title">Worktree ${esc(wt.status)}</div>${items || `<div class="muted">Review worker Git tabs before integrating.</div>`}</div>`);
   }
   const live = swarm.workers.filter((m) => !m.killed);
   const cnt = (st) => live.filter((m) => m.state === st).length;
   const goalTitle = swarm.plan?.goal?.title || swarm.meta.title || swarm.meta.swarmId;
   const goalLine = swarm.plan?.goal?.line || swarm.meta.cwd || "";
-  parts.push(`<div class="card"><div class="row between"><strong>${esc(goalTitle)}</strong><div class="row">${cnt("working") ? badge(`${cnt("working")} 运行中`, "b-info") : ""}${badge(`${cnt("waiting")} 待命`, "b-ok")}${cnt("stopped") ? badge(`${cnt("stopped")} 已停止`, "b-warn") : ""}${swarm.meta.doneAt ? badge("已完成", "b-ok") : ""}</div></div>${goalLine ? `<div class="muted mono trunc mt" title="${esc(goalLine)}">${esc(goalLine)}</div>` : ""}</div>`);
+  parts.push(`<div class="card"><div class="row between"><strong>${esc(goalTitle)}</strong><div class="row">${cnt("working") ? badge(`${cnt("working")} working`, "b-info") : ""}${badge(`${cnt("waiting")} waiting`, "b-ok")}${cnt("stopped") ? badge(`${cnt("stopped")} stopped`, "b-warn") : ""}${swarm.meta.doneAt ? badge("Done", "b-ok") : ""}</div></div>${goalLine ? `<div class="muted mono trunc mt" title="${esc(goalLine)}">${esc(goalLine)}</div>` : ""}</div>`);
 
   const errWorkers = live.filter((m) => m.lastError || m.retrying);
   const stalls = swarm.posts.filter((p) => p.kind === "stall" || /\[stall\]/i.test(p.text || "")).slice(-3).reverse();
   if (errWorkers.length || stalls.length) {
     const rows = [
-      ...errWorkers.map((m) => `<div class="list-row"><div class="grow"><div class="row">${workerLink(m.name, "stream")}${stateBadge(m)}</div><div class="muted trunc">${esc(m.lastError?.message || m.lastActivity || "重试中")}</div></div></div>`),
-      ...stalls.map((p) => `<div class="list-row"><div class="grow"><span class="mono">#${esc(p.seq)}</span> <span class="muted">${esc(fmtTime(p.ts))}</span><div class="post-body">${formatPostText(p.text)}</div></div><button class="btn btn-xs" type="button" data-jump-channel="${esc(p.channel || "main")}">查看消息板</button></div>`),
+      ...errWorkers.map((m) => `<div class="list-row"><div class="grow"><div class="row">${workerLink(m.name, "stream")}${stateBadge(m)}</div><div class="muted trunc">${esc(m.lastError?.message || m.lastActivity || "Retrying")}</div></div></div>`),
+      ...stalls.map((p) => `<div class="list-row"><div class="grow"><span class="mono">#${esc(p.seq)}</span> <span class="muted">${esc(fmtTime(p.ts))}</span><div class="post-body">${formatPostText(p.text)}</div></div><button class="btn btn-xs" type="button" data-jump-channel="${esc(p.channel || "main")}">View Board</button></div>`),
     ].join("");
-    parts.push(`<div class="banner"><div class="banner-title">需要关注</div><div class="stack-sm">${rows}</div></div>`);
+    parts.push(`<div class="banner"><div class="banner-title">Needs Attention</div><div class="stack-sm">${rows}</div></div>`);
   }
 
   if (swarm.workers.length) {
     const cards = swarm.workers.map((m) => {
-      const mdl = `${m.resolvedModel || m.model || "默认模型"} · ${m.effort || defaultEffortFor(m.harness)}`;
-      const act = m.lastError?.message || m.lastActivity || (m.killed ? "已终止" : "待命中");
+      const mdl = `${m.resolvedModel || m.model || "Default model"} · ${m.effort || defaultEffortFor(m.harness)}`;
+      const act = m.lastError?.message || m.lastActivity || (m.killed ? "Killed" : "Waiting");
       const ws = m.workspace?.mode === "worktree" ? badge(m.autoWorktree ? "auto-worktree" : (m.workspace.branch || "worktree"), "b-info") : "";
-      return `<button class="agent-card" type="button" data-inspect="${esc(m.name)}"><div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong class="trunc" title="@${esc(m.name)}">@${esc(m.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(m.harness)}${m.pure ? badge("纯净", "b-pure") : ""}${stateBadge(m)}</span></div><div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${ws}</div><div class="sub trunc">${esc(act)}</div></button>`;
+      return `<button class="agent-card" type="button" data-inspect="${esc(m.name)}"><div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong class="trunc" title="@${esc(m.name)}">@${esc(m.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(m.harness)}${m.pure ? badge("Pure", "b-pure") : ""}${stateBadge(m)}</span></div><div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${ws}</div><div class="sub trunc">${esc(act)}</div></button>`;
     }).join("");
-    parts.push(`<div class="section-label">成员 (${swarm.workers.length})</div><div class="grid">${cards}</div>`);
-  } else parts.push(`<div class="card"><div class="muted">当前蜂群还没有派出 worker。</div></div>`);
+    parts.push(`<div class="section-label">Workers (${swarm.workers.length})</div><div class="grid">${cards}</div>`);
+  } else parts.push(`<div class="card"><div class="muted">No workers spawned in this swarm yet.</div></div>`);
 
   const swarms = state.data?.swarms || [];
   if (swarms.length > 1) {
     const rows = swarms.map((s) => {
       const cur = s.swarmId === swarm.meta.swarmId;
       const confirming = state.confirmDeleteSwarm?.id === s.swarmId && Date.now() <= state.confirmDeleteSwarm.until;
-      return `<div class="list-row"><div class="grow"><div class="row"><strong>${esc(s.title || s.swarmId)}</strong>${cur ? badge("当前", "b-info") : ""}${s.defaultPure ? badge("纯净", "b-pure") : ""}${s.doneAt ? badge("完成", "b-ok") : ""}</div><div class="muted mono">${esc(s.swarmId)} · ${esc(s.liveCount ?? 0)} 人 · #${esc(s.head || 0)}</div></div><div class="row">${!cur ? `<button class="btn btn-xs" type="button" data-select-swarm="${esc(s.swarmId)}">打开</button>` : ""}<button class="btn btn-xs ${confirming ? "btn-danger" : "btn-ghost"}" type="button" data-delete-swarm="${esc(s.swarmId)}">${ICONS.trash}${confirming ? "确认删除" : "删除"}</button></div></div>`;
+      return `<div class="list-row"><div class="grow"><div class="row"><strong>${esc(s.title || s.swarmId)}</strong>${cur ? badge("Current", "b-info") : ""}${s.defaultPure ? badge("Pure", "b-pure") : ""}${s.doneAt ? badge("Done", "b-ok") : ""}</div><div class="muted mono">${esc(s.swarmId)} · ${esc(s.liveCount ?? 0)} live · #${esc(s.head || 0)}</div></div><div class="row">${!cur ? `<button class="btn btn-xs" type="button" data-select-swarm="${esc(s.swarmId)}">Open</button>` : ""}<button class="btn btn-xs ${confirming ? "btn-danger" : "btn-ghost"}" type="button" data-delete-swarm="${esc(s.swarmId)}">${ICONS.trash}${confirming ? "Confirm Delete" : "Delete"}</button></div></div>`;
     }).join("");
     const truncNote = state.data?.swarmsTruncated ? ` (${swarms.length}/${state.data.totalSwarms})` : ` (${swarms.length})`;
-    parts.push(`<div class="section-label">历史蜂群${truncNote}</div><div class="stack-sm">${rows}</div>`);
+    parts.push(`<div class="section-label">Swarm History${truncNote}</div><div class="stack-sm">${rows}</div>`);
   }
   return `<div class="scroll-pane"><div class="stack">${parts.join("")}</div></div>`;
 }
@@ -1026,10 +1026,10 @@ function renderOverview(swarm) {
 function renderModelControls(m, live) {
   const canSwap = live && !m.pure && (m.state === "waiting" || m.state === "stopped");
   const dis = !canSwap || state.busyAction ? " disabled" : "";
-  const title = m.pure ? ` title="纯净零记忆模式不支持热切模型/续跑"` : canSwap ? "" : ` title="仅在成员待命或停止时可切换"`;
+  const title = m.pure ? ` title="Pure zero-memory mode does not support model hot-swap or resume"` : canSwap ? "" : ` title="Only changeable when worker is waiting or stopped"`;
   const h = m.harness || "codex";
   const curModel = m.model || "";
-  const mOpts = [`<option value=""${curModel === "" ? " selected" : ""}>${esc(m.resolvedModel ? `默认 (${m.resolvedModel})` : "默认模型")}</option>`];
+  const mOpts = [`<option value=""${curModel === "" ? " selected" : ""}>${esc(m.resolvedModel ? `Default (${m.resolvedModel})` : "Default model")}</option>`];
   const presetModels = h === "claude"
     ? [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }, { id: "claude-opus-4-6", label: "Claude Opus 4.6" }, { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" }]
     : h === "dsh"
@@ -1039,12 +1039,12 @@ function renderModelControls(m, live) {
   if (curModel && !seen.has(curModel)) mOpts.push(`<option value="${esc(curModel)}" selected>${esc(curModel)}</option>`);
   const curEffort = m.effort || defaultEffortFor(h);
   const efforts = h === "codex" ? getEffortOptions(curModel, m.resolvedModel, curEffort) : DEFAULT_EFFORTS;
-  const eOpts = efforts.map((lv) => `<option value="${esc(lv)}"${curEffort === lv ? " selected" : ""}>深度: ${esc(lv)}</option>`);
+  const eOpts = efforts.map((lv) => `<option value="${esc(lv)}"${curEffort === lv ? " selected" : ""}>Effort: ${esc(lv)}</option>`);
   return `<div class="row">
-    <select class="ctrl-select sm" data-model-swap="${esc(m.name)}" aria-label="模型"${dis}${title}>${mOpts.join("")}</select>
-    <select class="ctrl-select xs" data-effort-swap="${esc(m.name)}" aria-label="推理深度"${dis}${title}>${eOpts.join("")}</select>
+    <select class="ctrl-select sm" data-model-swap="${esc(m.name)}" aria-label="Model"${dis}${title}>${mOpts.join("")}</select>
+    <select class="ctrl-select xs" data-effort-swap="${esc(m.name)}" aria-label="Reasoning effort"${dis}${title}>${eOpts.join("")}</select>
     ${badge(m.sandbox || "read-only")}
-    ${m.pure ? badge("纯净", "b-pure") : ""}
+    ${m.pure ? badge("Pure", "b-pure") : ""}
     ${m.workspace?.mode === "worktree" ? badge(m.autoWorktree ? `auto-wt · ${m.workspace.branch || "worktree"}` : (m.workspace.branch || "worktree"), "b-info") : ""}
   </div>`;
 }
@@ -1057,7 +1057,7 @@ function renderStreamEntry(entry, idx, openFolds) {
 
   if (type === "agentMessage") {
     const text = item.text || entry?.text || "";
-    return `<article class="msg-card"><div class="msg-card-head"><span>回复</span><span>${esc(ts)}</span></div><div class="md-box">${renderMarkdown(text)}</div></article>`;
+    return `<article class="msg-card"><div class="msg-card-head"><span>Reply</span><span>${esc(ts)}</span></div><div class="md-box">${renderMarkdown(text)}</div></article>`;
   }
   const stepCard = (tag, cls, summary, detailText) => {
     const hasDetail = Boolean(detailText && String(detailText).trim());
@@ -1072,11 +1072,11 @@ function renderStreamEntry(entry, idx, openFolds) {
   if (type === "commandExecution" || type === "command") {
     const exit = item.exitCode != null ? `exit ${item.exitCode}` : item.status || "";
     const out = item.aggregatedOutput || item.output || "";
-    return stepCard(exit || "cmd", item.exitCode ? "b-err" : "b-info", item.command || item.label || "command", out || "(无输出)");
+    return stepCard(exit || "cmd", item.exitCode ? "b-err" : "b-info", item.command || item.label || "command", out || "(no output)");
   }
   if (type === "fileChange" || type === "file") {
     const changes = Array.isArray(item.changes) ? item.changes : [];
-    const summary = changes.map((c) => `${c.kind || "edit"} ${c.path || ""}`).join(", ") || item.path || "文件变更";
+    const summary = changes.map((c) => `${c.kind || "edit"} ${c.path || ""}`).join(", ") || item.path || "File change";
     return stepCard("file", "b-warn", summary, changes.map((c) => c.diff).filter(Boolean).join("\n\n"));
   }
   if (type === "dynamicToolCall" || type === "tool") {
@@ -1093,7 +1093,7 @@ function renderStreamEntry(entry, idx, openFolds) {
 }
 
 function renderGitTab(g) {
-  if (!g?.isGit) return emptyBox("", "该成员不在 Git 仓库中。");
+  if (!g?.isGit) return emptyBox("", "This worker is not inside a Git repository.");
   const c = g.counts || {}, files = Array.isArray(g.files) ? g.files : [];
   const meta = `<div class="row muted mt"><span>base <code class="mono">${esc(String(g.baseCommit || "-").slice(0, 8))}</code></span><span>head <code class="mono">${esc(String(g.headCommit || "-").slice(0, 8))}</code></span>${g.commitsAhead ? `<span>ahead</span>` : ""}</div>`;
   const counts = `<div class="row mt"><span class="stat-add">+${esc(c.insertions || 0)}</span><span class="stat-del">-${esc(c.deletions || 0)}</span>${badge(`${c.totalFiles ?? files.length} files`)}${c.untracked ? badge(`${c.untracked} untracked`) : ""}${c.conflicted ? badge(`${c.conflicted} conflicted`, "b-err") : ""}</div>`;
@@ -1102,20 +1102,20 @@ function renderGitTab(g) {
     const fp = typeof f === "string" ? f : f.oldPath ? `${f.oldPath} → ${f.path}` : f.path || "";
     const st = typeof f === "string" ? "M" : f.status || f.xy || f.code || (f.untracked ? "?" : "M");
     return `<div class="git-file">${badge(st)}<span class="mono trunc grow" title="${esc(fp)}">${esc(fp)}</span></div>`;
-  }).join("") : `<div class="muted">工作区干净。</div>`;
+  }).join("") : `<div class="muted">Working tree clean.</div>`;
   return `<div class="stack">${summary}${rows}</div>`;
 }
 
 function renderAgentsView(swarm) {
-  if (!swarm.workers.length) return emptyBox("暂无成员", "派出 Codex worker 后即可在此查看实时对话流、切换推理深度与审阅 Diff。");
+  if (!swarm.workers.length) return emptyBox("No Workers", "Spawn Codex workers to inspect live conversation streams, switch reasoning effort, and review Git diffs here.");
   const ins = state.inspector;
   const m = swarm.memberByName.get(ins.worker) || swarm.workers[0];
   if (ins.worker !== m.name) ins.worker = m.name;
 
   const rail = swarm.workers.map((w) => {
-    const mdl = `${w.resolvedModel || w.model || "默认"} · ${w.effort || defaultEffortFor(w.harness)}`;
+    const mdl = `${w.resolvedModel || w.model || "default"} · ${w.effort || defaultEffortFor(w.harness)}`;
     return `<button class="rail-item ${w.name === m.name ? "active" : ""} ${w.killed ? "is-killed" : ""}" type="button" data-inspect="${esc(w.name)}">
-      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(w.killed ? "killed" : w.state || "waiting")}"></span><span class="rail-name trunc" title="@${esc(w.name)}">@${esc(w.name)}</span></div><span class="row nowrap rail-badges">${harnessBadge(w.harness)}${w.pure ? badge("纯", "b-pure") : ""}${w.state === "working" ? badge("run", "b-info") : w.lastError ? badge("err", "b-err") : ""}</span></div>
+      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(w.killed ? "killed" : w.state || "waiting")}"></span><span class="rail-name trunc" title="@${esc(w.name)}">@${esc(w.name)}</span></div><span class="row nowrap rail-badges">${harnessBadge(w.harness)}${w.pure ? badge("P", "b-pure") : ""}${w.state === "working" ? badge("run", "b-info") : w.lastError ? badge("err", "b-err") : ""}</span></div>
       <div class="muted mono trunc">${esc(mdl)}</div>
       <div class="muted trunc">${esc(w.lastError?.message || w.lastActivity || w.state)}</div>
     </button>`;
@@ -1123,44 +1123,44 @@ function renderAgentsView(swarm) {
 
   const detail = ins.detail?.member?.name === m.name ? ins.detail : null;
   const live = !m.killed && m.state !== "killed";
-  const tokStr = m.usageReported && m.usage ? `${fmtNum(m.usage.inputTokens)}/${fmtNum(m.usage.outputTokens)} tok` : "tok 待上报";
+  const tokStr = m.usageReported && m.usage ? `${fmtNum(m.usage.inputTokens)}/${fmtNum(m.usage.outputTokens)} tok` : "tokens pending";
   const confirming = state.confirmKill?.name === m.name && Date.now() <= state.confirmKill.until;
   const dis = state.busyAction ? " disabled" : "";
   const actions = [
-    live && m.state === "working" ? `<button class="btn btn-xs btn-warn" type="button" data-interrupt="${esc(m.name)}"${dis}>${ICONS.stop}中断</button>` : "",
-    live ? `<button class="btn btn-xs btn-danger" type="button" data-kill="${esc(m.name)}"${dis}>${confirming ? "确认终止" : "终止"}</button>` : "",
+    live && m.state === "working" ? `<button class="btn btn-xs btn-warn" type="button" data-interrupt="${esc(m.name)}"${dis}>${ICONS.stop}Interrupt</button>` : "",
+    live ? `<button class="btn btn-xs btn-danger" type="button" data-kill="${esc(m.name)}"${dis}>${confirming ? "Confirm Kill" : "Kill"}</button>` : "",
   ].join("");
 
   let body = "";
   const items = detail?.transcript || [];
-  if (ins.error) body = `<div class="banner danger"><div class="banner-title">读取成员详情失败</div><div>${esc(ins.error)}</div></div>`;
-  else if (!detail && ins.loading) body = emptyBox("", `正在加载 @${esc(m.name)}…`);
+  if (ins.error) body = `<div class="banner danger"><div class="banner-title">Failed to load worker details</div><div>${esc(ins.error)}</div></div>`;
+  else if (!detail && ins.loading) body = emptyBox("", `Loading @${esc(m.name)}…`);
   else if (ins.tab === "stream") {
     const rows = items.map((e, i) => renderStreamEntry(e, i, ins.openFolds));
-    if (detail?.liveText) rows.push(`<article class="msg-card"><div class="msg-card-head"><span>实时输出中…</span>${badge("LIVE", "b-info")}</div><div class="md-box">${renderMarkdown(detail.liveText)}</div></article>`);
-    body = rows.length ? `<div class="stack-sm">${rows.join("")}</div>` : emptyBox("", "暂无执行步骤或消息。");
+    if (detail?.liveText) rows.push(`<article class="msg-card"><div class="msg-card-head"><span>Streaming live…</span>${badge("LIVE", "b-info")}</div><div class="md-box">${renderMarkdown(detail.liveText)}</div></article>`);
+    body = rows.length ? `<div class="stack-sm">${rows.join("")}</div>` : emptyBox("", "No execution steps or messages yet.");
   } else if (ins.tab === "final") {
     const lastMsg = [...items].reverse().find((e) => (e?.item?.type || e?.type) === "agentMessage");
     const text = detail?.liveText || lastMsg?.item?.text || lastMsg?.text || "";
-    body = ins.raw ? `<pre class="raw-box">${esc(text || "暂无输出。")}</pre>` : `<div class="msg-card"><div class="md-box">${renderMarkdown(text)}</div></div>`;
-  } else if (ins.tab === "git" && !detail?.git && ins.loading) body = emptyBox("", `正在加载 @${esc(m.name)} 的 Git 状态…`);
+    body = ins.raw ? `<pre class="raw-box">${esc(text || "No output yet.")}</pre>` : `<div class="msg-card"><div class="md-box">${renderMarkdown(text)}</div></div>`;
+  } else if (ins.tab === "git" && !detail?.git && ins.loading) body = emptyBox("", `Loading Git status for @${esc(m.name)}…`);
   else body = renderGitTab(detail?.git);
 
-  const subTabs = [["stream", `对话流 (${items.length})`], ["final", "最终产出"], ["git", "Git"]].map(([id, lbl]) =>
+  const subTabs = [["stream", `Stream (${items.length})`], ["final", "Final Output"], ["git", "Git"]].map(([id, lbl]) =>
     `<button class="seg-btn ${ins.tab === id ? "active" : ""}" type="button" data-inspect-tab-btn="${id}">${esc(lbl)}</button>`
   ).join("");
   const rightTool = ins.tab === "final"
-    ? `<button id="btn-toggle-raw" class="btn btn-xs" type="button">${ins.raw ? "渲染 Markdown" : "查看原文"}</button>`
+    ? `<button id="btn-toggle-raw" class="btn btn-xs" type="button">${ins.raw ? "Render Markdown" : "View Raw"}</button>`
     : `<span class="muted mono">r#${esc(m.read_seq || 0)} · p#${esc(m.last_post_seq || 0)}</span>`;
 
   return `<div class="agents-layout">
-    <aside class="agent-rail" aria-label="成员列表">${rail}</aside>
+    <aside class="agent-rail" aria-label="Worker list">${rail}</aside>
     <section class="inspector-pane">
       <div class="insp-head">
         <div class="row between"><div class="row"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong>@${esc(m.name)}</strong>${harnessBadge(m.harness)}${stateBadge(m)}<span class="muted">T${esc(m.turns || 0)} · ${esc(tokStr)}</span></div><div class="row">${actions}</div></div>
         ${renderModelControls(m, live)}
       </div>
-      ${m.pure ? `<div class="notice-bar" role="status">纯净零记忆模式（${esc(HARNESS_LABELS[m.harness || "codex"] || "Codex")} zero-memory）：会话不落盘，不支持 resume 追问或热切模型。</div>` : ""}
+      ${m.pure ? `<div class="notice-bar" role="status">Pure zero-memory mode (${esc(HARNESS_LABELS[m.harness || "codex"] || "Codex")} zero-memory): session is ephemeral and does not support resume follow-ups or model hot-swap.</div>` : ""}
       <div class="insp-subnav"><div class="seg">${subTabs}</div>${rightTool}</div>
       <div id="insp-body" class="insp-body">${body}</div>
     </section>
@@ -1169,8 +1169,8 @@ function renderAgentsView(swarm) {
 
 function renderBoard(swarm) {
   const pills = [
-    `<button class="pill ${state.selectedChannel === "*" ? "active" : ""}" type="button" data-channel="*">全部 (${swarm.posts.length})</button>`,
-    ...swarm.channels.map((ch) => `<button class="pill ${state.selectedChannel === ch.name ? "active" : ""}" type="button" data-channel="${esc(ch.name)}">#${esc(ch.name)} (${esc(ch.postCount || 0)})${ch.archived ? ` ${badge("已归档")}` : ""}</button>`),
+    `<button class="pill ${state.selectedChannel === "*" ? "active" : ""}" type="button" data-channel="*">All (${swarm.posts.length})</button>`,
+    ...swarm.channels.map((ch) => `<button class="pill ${state.selectedChannel === ch.name ? "active" : ""}" type="button" data-channel="${esc(ch.name)}">#${esc(ch.name)} (${esc(ch.postCount || 0)})${ch.archived ? ` ${badge("Archived")}` : ""}</button>`),
   ].join("");
   const q = state.boardQuery.trim().toLowerCase();
   const posts = swarm.posts.filter((p) => (state.selectedChannel === "*" || (p.channel || "main") === state.selectedChannel) && (!q || `${p.agent} ${p.text}`.toLowerCase().includes(q)));
@@ -1179,10 +1179,10 @@ function renderBoard(swarm) {
     const agent = swarm.memberByName.has(p.agent) && p.agent !== "coordinator" ? workerLink(p.agent) : `<strong>@${esc(p.agent)}</strong>`;
     const kindTag = p.kind && p.kind !== "post" ? badge(p.kind, p.kind === "stall" ? "b-warn" : "b-info") : "";
     const head = `<span class="mono">#${esc(p.seq)}</span>${agent}${badge(`#${p.channel || "main"}`)}${kindTag}${p.autoPosted ? badge("auto") : ""}<span class="muted">${esc(fmtTime(p.ts))}</span>`;
-    const toggle = isLong ? `<button class="btn btn-xs mt" type="button" data-expand-post="${esc(p.seq)}">${expanded ? "收起" : "展开"}</button>` : "";
+    const toggle = isLong ? `<button class="btn btn-xs mt" type="button" data-expand-post="${esc(p.seq)}">${expanded ? "Collapse" : "Expand"}</button>` : "";
     return `<article class="post ${p.kind === "stall" ? "is-stall" : p.kind === "brief" ? "is-brief" : ""}"><div class="post-head">${head}</div><div class="post-body">${formatPostText(isLong && !expanded ? `${text.slice(0, 360)}…` : text)}</div>${toggle}</article>`;
-  }).join("") : emptyBox("暂无匹配的消息");
-  return `<div class="scroll-pane"><div class="pill-bar">${pills}<input id="board-search" class="search-box" type="text" value="${esc(state.boardQuery)}" placeholder="筛选消息…" aria-label="筛选消息" /></div><div id="board-feed" class="stack">${feed}</div></div>`;
+  }).join("") : emptyBox("No matching messages");
+  return `<div class="scroll-pane"><div class="pill-bar">${pills}<input id="board-search" class="search-box" type="text" value="${esc(state.boardQuery)}" placeholder="Filter messages…" aria-label="Filter messages" /></div><div id="board-feed" class="stack">${feed}</div></div>`;
 }
 
 function syncComposer() {
@@ -1206,9 +1206,9 @@ function syncComposer() {
   target.classList.toggle("hidden", !agentLive);
   if (agentLive) {
     target.textContent = `@${activeWorker.name}`;
-    input.placeholder = `发给 @${activeWorker.name}…（运行中将实时 steer 注入，待命时唤醒）`;
+    input.placeholder = `Message @${activeWorker.name}… (steers live if working, wakes if waiting)`;
   } else {
-    input.placeholder = "发布到消息板… (@worker, @#channel, @all)";
+    input.placeholder = "Post to board… (@worker, @#channel, @all)";
     const writable = state.swarm.channels.filter((c) => !c.archived);
     const sig = writable.map((c) => c.name).join(",");
     if (select.dataset.sig !== sig) {
@@ -1235,18 +1235,18 @@ function render({ silent = false } = {}) {
     const prevRail = mainSlot.querySelector(".agent-rail")?.scrollTop || 0;
     let html;
     if (!state.data) {
-      html = emptyBox(state.error ? "连接失败" : state.connecting ? "正在连接 Codex Swarm…" : "加载中…", esc(state.error || "同步蜂群状态与成员信息。"), `<button id="btn-retry" class="btn btn-primary" type="button"${state.connecting ? " disabled" : ""}>${state.connecting ? "连接中…" : "重试"}</button>`);
+      html = emptyBox(state.error ? "Connection Failed" : state.connecting ? "Connecting to Codex Swarm…" : "Loading…", esc(state.error || "Syncing swarm status and worker details."), `<button id="btn-retry" class="btn btn-primary" type="button"${state.connecting ? " disabled" : ""}>${state.connecting ? "Connecting…" : "Retry"}</button>`);
     } else if (state.topView === "rules") {
       html = renderRulesView();
     } else if (state.topView === "fleet") {
       html = renderFleetView(state.data);
     } else if (!swarm) {
       const msg = state.data.selectionSource === "context_unbound"
-        ? "当前对话尚未绑定 Codex Swarm，可在上方下拉选择一个历史蜂群或开启新蜂群。"
+        ? "This chat is not bound to a Codex Swarm yet. Pick an existing swarm from the top dropdown or start a new one."
         : state.data.selectionError === "SWARM_NOT_FOUND"
-          ? "所选蜂群不存在或已被删除。"
-          : "当前暂无活跃的 Codex Swarm。";
-      html = emptyBox("暂无绑定蜂群", msg, `<button id="btn-empty-refresh" class="btn btn-primary" type="button">刷新</button>`);
+          ? "The selected swarm does not exist or has been deleted."
+          : "No active Codex Swarm right now.";
+      html = emptyBox("No Bound Swarm", msg, `<button id="btn-empty-refresh" class="btn btn-primary" type="button">Refresh</button>`);
     } else {
       html = state.activeTab === "agents" ? renderAgentsView(swarm) : state.activeTab === "board" ? renderBoard(swarm) : renderOverview(swarm);
     }

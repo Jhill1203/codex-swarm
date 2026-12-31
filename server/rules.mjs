@@ -170,7 +170,22 @@ function writeAtomic(filePath, content) {
   const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
   try {
     fs.writeFileSync(tmp, content, "utf8");
-    fs.renameSync(tmp, filePath);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        fs.renameSync(tmp, filePath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES") {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, 5 + attempt * 5));
+          continue;
+        }
+        break;
+      }
+    }
+    fs.writeFileSync(filePath, content, "utf8");
+    try { fs.rmSync(tmp, { force: true }); } catch {}
   } catch (err) {
     try { fs.rmSync(tmp, { force: true }); } catch {}
     throw err;

@@ -31,8 +31,31 @@ function readJsonSafe(filePath, fallback = null) {
 function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, filePath);
+  const payload = JSON.stringify(data, null, 2) + "\n";
+  fs.writeFileSync(tmp, payload, "utf8");
+  let lastErr = null;
+  for (let attempt = 0; attempt < 25; attempt++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err?.code;
+      if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+        sleepSync(Math.min(50, 5 + attempt * 5));
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    fs.writeFileSync(filePath, payload, "utf8");
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    return;
+  } catch (fallbackErr) {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw lastErr || fallbackErr;
+  }
 }
 
 /**
@@ -57,7 +80,8 @@ export function withFileLock(lockPath, fn) {
           const stat = fs.statSync(lockPath);
           const owner = readJsonSafe(ownerFile);
           const ownerAlive = owner?.pid ? isPidAlive(owner.pid) : false;
-          const corruptAndStale = !owner?.pid && Date.now() - stat.mtimeMs > LOCK_STALE_MS;
+          const corruptAndStale = (!owner?.pid && Date.now() - stat.mtimeMs > LOCK_STALE_MS)
+            || (owner?.pid === process.pid && owner?.ts && Date.now() - owner.ts > LOCK_STALE_MS);
           if ((owner?.pid && !ownerAlive) || corruptAndStale) {
             const claim = path.join(lockPath, ".reaping");
             try {
@@ -70,10 +94,12 @@ export function withFileLock(lockPath, fn) {
               continue;
             }
             const fresh = readJsonSafe(ownerFile);
-            if (fs.statSync(lockPath).ino === stat.ino && fresh?.token === owner?.token && !isPidAlive(fresh?.pid)) {
+            const stillStale = !isPidAlive(fresh?.pid)
+              || (fresh?.pid === process.pid && fresh?.ts && Date.now() - fresh.ts > LOCK_STALE_MS);
+            if (fs.statSync(lockPath).ino === stat.ino && fresh?.token === owner?.token && stillStale) {
               const retired = `${lockPath}.${token}.stale`;
               fs.renameSync(lockPath, retired);
-              fs.rmSync(retired, { recursive: true, force: true });
+              fs.rmSync(retired, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 });
             } else {
               try { fs.rmdirSync(claim); } catch {}
             }
@@ -99,7 +125,7 @@ export function withFileLock(lockPath, fn) {
     try {
       const currentOwner = readJsonSafe(ownerFile);
       if (currentOwner?.token === token) {
-        fs.rmSync(lockPath, { recursive: true, force: true });
+        fs.rmSync(lockPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 });
       }
     } catch { /* ignore */ }
   }

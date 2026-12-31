@@ -37,7 +37,7 @@ import {
 } from "./worktree.mjs";
 
 const SANDBOX_RANK = { "read-only": 0, "workspace-write": 1, "danger-full-access": 2 };
-const EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max", "ultra"]);
+const EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 const RETRY_CAPS_MS = [3_000, 8_000, 18_000, 36_000, 72_000, 144_000];
 const DEFAULT_EFFORT = "medium";
 const HARNESS_DEFAULT_EFFORT = Object.freeze({ omp: "max" });
