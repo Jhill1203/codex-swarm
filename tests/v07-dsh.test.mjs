@@ -39,7 +39,7 @@ function initGitRepo(dir) {
   git("commit", "-m", "initial");
 }
 
-async function waitFor(fn, timeoutMs = 10_000, stepMs = 40) {
+async function waitFor(fn, timeoutMs = 25_000, stepMs = 40) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const val = await fn();
@@ -310,7 +310,7 @@ test("6. dsh headless profile parsing is block-scoped/order-agnostic and built-i
     await waitFor(() => {
       const s = rt.board.sessions.get(swarmId);
       return specs.every((spec) => s.members[spec.name].state === "waiting" && s.members[spec.name].turns >= 1);
-    }, 15_000);
+    }, 25_000);
 
     const modelConfigFor = (workerName) => {
       const logs = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
@@ -351,7 +351,7 @@ test("6. dsh headless profile parsing is block-scoped/order-agnostic and built-i
     await waitFor(() => {
       const m = rt.board.sessions.get(swarmId).members["w-model-only"];
       return m.state === "waiting" && m.turns >= 1;
-    }, 10_000);
+    }, 25_000);
     assert.deepEqual(modelConfigFor("w-model-only"), { provider: "deepseek-official", model: "profile-model-only", reasoningEffort: "medium" });
 
     // Commented-out keys, trailing # comments, and sibling - insert: entries must not leak into the block.

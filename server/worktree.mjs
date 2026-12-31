@@ -14,10 +14,20 @@ const APPLY_ARGS = ["apply", "--binary", "--whitespace=nowarn"];
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const MAX_BUFFER = 64 * 1024 * 1024;
+const DEFAULT_GIT_PROBE_TIMEOUT_MS = 15_000;
 const WORKTREE_ADD_TIMEOUT_MS = 60_000;
 const BRANCH_EXISTS_RE = /already exists|already checked out|already used by worktree/i;
 const RETRYABLE_FS = new Set(["EPERM", "EBUSY", "EACCES"]);
 const IS_CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin";
+
+function gitProbeTimeoutMs() {
+  const raw = process.env.CODEX_SWARM_GIT_PROBE_TIMEOUT_MS;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
+    const n = Number.parseInt(String(raw).trim(), 10);
+    if (Number.isInteger(n) && n >= 1_000 && n <= 120_000) return n;
+  }
+  return DEFAULT_GIT_PROBE_TIMEOUT_MS;
+}
 
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -99,7 +109,7 @@ async function resolveCanonicalPathAsync(dir) {
 
 // ---------- git execution helpers (sync & async, always windowsHide: true) ----------
 
-function gitExec(cwd, args, { timeout = 15_000, input } = {}) {
+function gitExec(cwd, args, { timeout = Math.max(DEFAULT_GIT_PROBE_TIMEOUT_MS, gitProbeTimeoutMs()), input } = {}) {
   const res = spawnSync("git", ["--no-optional-locks", ...args], {
     cwd,
     shell: false,
@@ -116,7 +126,7 @@ function gitExec(cwd, args, { timeout = 15_000, input } = {}) {
   };
 }
 
-function gitExecAsync(cwd, args, { timeout = 15_000, input } = {}) {
+function gitExecAsync(cwd, args, { timeout = Math.max(DEFAULT_GIT_PROBE_TIMEOUT_MS, gitProbeTimeoutMs()), input } = {}) {
   return new Promise((resolve) => {
     let child;
     try {
@@ -248,21 +258,22 @@ function validateManagedIds(swarmId, name) {
 // ---------- repo identity ----------
 
 export function getGitRepoRoot(cwd) {
-  return cwd && fs.existsSync(cwd) ? gitOpt(cwd, ["rev-parse", "--show-toplevel"], { timeout: 4_000 }) : null;
+  return cwd && fs.existsSync(cwd) ? gitOpt(cwd, ["rev-parse", "--show-toplevel"], { timeout: gitProbeTimeoutMs() }) : null;
 }
 
 export async function getGitRepoRootAsync(cwd) {
-  return cwd && await pathExistsAsync(cwd) ? gitOptAsync(cwd, ["rev-parse", "--show-toplevel"], { timeout: 4_000 }) : null;
+  return cwd && await pathExistsAsync(cwd) ? gitOptAsync(cwd, ["rev-parse", "--show-toplevel"], { timeout: gitProbeTimeoutMs() }) : null;
 }
 
 export function getGitCheckoutIdentity(cwd) {
   const canonicalPath = resolveCanonicalPath(cwd);
   if (!fs.existsSync(canonicalPath)) return { isGit: false, hasHead: false, canonicalPath };
-  const info = gitExec(canonicalPath, ["rev-parse", "--git-common-dir", "--show-toplevel"], { timeout: 3_000 });
+  const probeTimeout = gitProbeTimeoutMs();
+  const info = gitExec(canonicalPath, ["rev-parse", "--git-common-dir", "--show-toplevel"], { timeout: probeTimeout });
   const lines = info.ok ? info.stdout.toString("utf8").split(/\r?\n/) : [];
   const [common, root] = lines;
   if (!info.ok || !common || !root) return { isGit: false, hasHead: false, canonicalPath };
-  const hasHead = gitExec(canonicalPath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { timeout: 3_000 }).ok;
+  const hasHead = gitExec(canonicalPath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { timeout: probeTimeout }).ok;
   return {
     isGit: true,
     hasHead,
@@ -275,11 +286,12 @@ export function getGitCheckoutIdentity(cwd) {
 export async function getGitCheckoutIdentityAsync(cwd) {
   const canonicalPath = await resolveCanonicalPathAsync(cwd);
   if (!await pathExistsAsync(canonicalPath)) return { isGit: false, hasHead: false, canonicalPath };
-  const info = await gitExecAsync(canonicalPath, ["rev-parse", "--git-common-dir", "--show-toplevel"], { timeout: 3_000 });
+  const probeTimeout = gitProbeTimeoutMs();
+  const info = await gitExecAsync(canonicalPath, ["rev-parse", "--git-common-dir", "--show-toplevel"], { timeout: probeTimeout });
   const lines = info.ok ? info.stdout.toString("utf8").split(/\r?\n/) : [];
   const [common, root] = lines;
   if (!info.ok || !common || !root) return { isGit: false, hasHead: false, canonicalPath };
-  const hasHead = (await gitExecAsync(canonicalPath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { timeout: 3_000 })).ok;
+  const hasHead = (await gitExecAsync(canonicalPath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { timeout: probeTimeout })).ok;
   return {
     isGit: true,
     hasHead,
@@ -297,7 +309,7 @@ function cleanupPartialWorktreeSync(repoRoot, worktreeRoot) {
       fs.rmSync(worktreeRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   } catch {}
-  try { gitExec(repoRoot, ["worktree", "prune"], { timeout: 8_000 }); } catch {}
+  try { gitExec(repoRoot, ["worktree", "prune"], { timeout: gitProbeTimeoutMs() }); } catch {}
 }
 
 async function cleanupPartialWorktreeAsync(repoRoot, worktreeRoot) {
@@ -306,7 +318,7 @@ async function cleanupPartialWorktreeAsync(repoRoot, worktreeRoot) {
       await fs.promises.rm(worktreeRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   } catch {}
-  try { await gitExecAsync(repoRoot, ["worktree", "prune"], { timeout: 8_000 }); } catch {}
+  try { await gitExecAsync(repoRoot, ["worktree", "prune"], { timeout: gitProbeTimeoutMs() }); } catch {}
 }
 
 export function createWorktree({ dataDir, swarmId, name, baseCwd }) {
@@ -470,9 +482,11 @@ export function inspectWorktreeRetention(workspace, { fallbackBaseCommit = null 
     ? baseCommit
     : (typeof fallbackBaseCommit === "string" && COMMIT_RE.test(fallbackBaseCommit) ? fallbackBaseCommit : null);
 
+  const probeTimeout = gitProbeTimeoutMs();
+
   if (!worktreeRoot || !fs.existsSync(worktreeRoot)) {
     if (typeof branch === "string" && branch.startsWith("swarm/") && repoRoot && fs.existsSync(repoRoot)) {
-      const refRes = gitExec(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { timeout: 4_000 });
+      const refRes = gitExec(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { timeout: probeTimeout });
       if (refRes.ok) {
         if (!effectiveBase) {
           return finalizeRetention({
@@ -480,7 +494,7 @@ export function inspectWorktreeRetention(workspace, { fallbackBaseCommit = null 
             unknownReason: "missing_base_commit", worktreeRoot, branch, headCommit: refRes.stdout.toString("utf8").trim(),
           });
         }
-        const ahead = parseRevListCount(gitExec(repoRoot, ["rev-list", "--count", `${effectiveBase}..refs/heads/${branch}`], { timeout: 5_000 }));
+        const ahead = parseRevListCount(gitExec(repoRoot, ["rev-list", "--count", `${effectiveBase}..refs/heads/${branch}`], { timeout: probeTimeout }));
         if (ahead === null) {
           return finalizeRetention({
             exists: false, dirty: false, commitsAhead: 0, statusKnown: false,
@@ -498,7 +512,7 @@ export function inspectWorktreeRetention(workspace, { fallbackBaseCommit = null 
     });
   }
 
-  const statusRes = gitExec(worktreeRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { timeout: 8_000 });
+  const statusRes = gitExec(worktreeRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { timeout: probeTimeout });
   if (!statusRes.ok) {
     return finalizeRetention({
       exists: true, dirty: true, commitsAhead: 0, statusKnown: false,
@@ -506,8 +520,8 @@ export function inspectWorktreeRetention(workspace, { fallbackBaseCommit = null 
     });
   }
   const dirty = statusRes.stdout.length > 0;
-  const headCommit = gitOpt(worktreeRoot, ["rev-parse", "--verify", "HEAD"], { timeout: 4_000 });
-  const liveBranch = gitOpt(worktreeRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: 4_000 }) || branch || null;
+  const headCommit = gitOpt(worktreeRoot, ["rev-parse", "--verify", "HEAD"], { timeout: probeTimeout });
+  const liveBranch = gitOpt(worktreeRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: probeTimeout }) || branch || null;
   if (!headCommit) {
     return finalizeRetention({
       exists: true, dirty, commitsAhead: 0, statusKnown: false,
@@ -520,7 +534,7 @@ export function inspectWorktreeRetention(workspace, { fallbackBaseCommit = null 
       unknownReason: "missing_base_commit", worktreeRoot, branch: liveBranch, headCommit,
     });
   }
-  let commitsAhead = parseRevListCount(gitExec(worktreeRoot, ["rev-list", "--count", `${effectiveBase}..HEAD`], { timeout: 5_000 }));
+  let commitsAhead = parseRevListCount(gitExec(worktreeRoot, ["rev-list", "--count", `${effectiveBase}..HEAD`], { timeout: probeTimeout }));
   if (commitsAhead === null) {
     return finalizeRetention({
       exists: true, dirty, commitsAhead: 0, statusKnown: false,
@@ -528,9 +542,9 @@ export function inspectWorktreeRetention(workspace, { fallbackBaseCommit = null 
     });
   }
   if (typeof branch === "string" && branch.startsWith("swarm/") && branch !== liveBranch && repoRoot && fs.existsSync(repoRoot)) {
-    const refExists = gitExec(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { timeout: 4_000 }).ok;
+    const refExists = gitExec(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { timeout: probeTimeout }).ok;
     if (refExists) {
-      const bAhead = parseRevListCount(gitExec(repoRoot, ["rev-list", "--count", `${effectiveBase}..refs/heads/${branch}`], { timeout: 5_000 }));
+      const bAhead = parseRevListCount(gitExec(repoRoot, ["rev-list", "--count", `${effectiveBase}..refs/heads/${branch}`], { timeout: probeTimeout }));
       if (bAhead === null) {
         return finalizeRetention({
           exists: true, dirty, commitsAhead, statusKnown: false,
@@ -558,9 +572,11 @@ export async function inspectWorktreeRetentionAsync(workspace, { fallbackBaseCom
     ? baseCommit
     : (typeof fallbackBaseCommit === "string" && COMMIT_RE.test(fallbackBaseCommit) ? fallbackBaseCommit : null);
 
+  const probeTimeout = gitProbeTimeoutMs();
+
   if (!worktreeRoot || !await pathExistsAsync(worktreeRoot)) {
     if (typeof branch === "string" && branch.startsWith("swarm/") && repoRoot && await pathExistsAsync(repoRoot)) {
-      const refRes = await gitExecAsync(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { timeout: 4_000 });
+      const refRes = await gitExecAsync(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { timeout: probeTimeout });
       if (refRes.ok) {
         const refSha = refRes.stdout.toString("utf8").trim();
         if (!effectiveBase) {
@@ -569,7 +585,7 @@ export async function inspectWorktreeRetentionAsync(workspace, { fallbackBaseCom
             unknownReason: "missing_base_commit", worktreeRoot, branch, headCommit: refSha,
           });
         }
-        const ahead = parseRevListCount(await gitExecAsync(repoRoot, ["rev-list", "--count", `${effectiveBase}..refs/heads/${branch}`], { timeout: 5_000 }));
+        const ahead = parseRevListCount(await gitExecAsync(repoRoot, ["rev-list", "--count", `${effectiveBase}..refs/heads/${branch}`], { timeout: probeTimeout }));
         if (ahead === null) {
           return finalizeRetention({
             exists: false, dirty: false, commitsAhead: 0, statusKnown: false,
@@ -588,9 +604,9 @@ export async function inspectWorktreeRetentionAsync(workspace, { fallbackBaseCom
   }
 
   const [statusRes, headCommit, symBranch] = await Promise.all([
-    gitExecAsync(worktreeRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { timeout: 8_000 }),
-    gitOptAsync(worktreeRoot, ["rev-parse", "--verify", "HEAD"], { timeout: 4_000 }),
-    gitOptAsync(worktreeRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: 4_000 }),
+    gitExecAsync(worktreeRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { timeout: probeTimeout }),
+    gitOptAsync(worktreeRoot, ["rev-parse", "--verify", "HEAD"], { timeout: probeTimeout }),
+    gitOptAsync(worktreeRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: probeTimeout }),
   ]);
   if (!statusRes.ok) {
     return finalizeRetention({
@@ -612,7 +628,7 @@ export async function inspectWorktreeRetentionAsync(workspace, { fallbackBaseCom
       unknownReason: "missing_base_commit", worktreeRoot, branch: liveBranch, headCommit,
     });
   }
-  let commitsAhead = parseRevListCount(await gitExecAsync(worktreeRoot, ["rev-list", "--count", `${effectiveBase}..HEAD`], { timeout: 5_000 }));
+  let commitsAhead = parseRevListCount(await gitExecAsync(worktreeRoot, ["rev-list", "--count", `${effectiveBase}..HEAD`], { timeout: probeTimeout }));
   if (commitsAhead === null) {
     return finalizeRetention({
       exists: true, dirty, commitsAhead: 0, statusKnown: false,
@@ -620,9 +636,9 @@ export async function inspectWorktreeRetentionAsync(workspace, { fallbackBaseCom
     });
   }
   if (typeof branch === "string" && branch.startsWith("swarm/") && branch !== liveBranch && repoRoot && await pathExistsAsync(repoRoot)) {
-    const refExists = (await gitExecAsync(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { timeout: 4_000 })).ok;
+    const refExists = (await gitExecAsync(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { timeout: probeTimeout })).ok;
     if (refExists) {
-      const bAhead = parseRevListCount(await gitExecAsync(repoRoot, ["rev-list", "--count", `${effectiveBase}..refs/heads/${branch}`], { timeout: 5_000 }));
+      const bAhead = parseRevListCount(await gitExecAsync(repoRoot, ["rev-list", "--count", `${effectiveBase}..refs/heads/${branch}`], { timeout: probeTimeout }));
       if (bAhead === null) {
         return finalizeRetention({
           exists: true, dirty, commitsAhead, statusKnown: false,
@@ -730,9 +746,10 @@ export function removeWorktree(workspace, { discard = false } = {}) {
 
   // Prune BEFORE branch deletion so Git clears the worktree ref lock and `branch -D` succeeds.
   if (fs.existsSync(repoRoot)) {
-    gitExec(repoRoot, ["worktree", "prune"], { timeout: 10_000 });
+    const probeTimeout = gitProbeTimeoutMs();
+    gitExec(repoRoot, ["worktree", "prune"], { timeout: probeTimeout });
     if (typeof branch === "string" && branch.startsWith("swarm/")) {
-      gitExec(repoRoot, ["branch", "-D", branch], { timeout: 8_000 });
+      gitExec(repoRoot, ["branch", "-D", branch], { timeout: probeTimeout });
     }
   }
   if (swarmDir) {
@@ -810,9 +827,10 @@ export async function removeWorktreeAsync(workspace, { discard = false } = {}) {
   }
 
   if (await pathExistsAsync(repoRoot)) {
-    await gitExecAsync(repoRoot, ["worktree", "prune"], { timeout: 10_000 });
+    const probeTimeout = gitProbeTimeoutMs();
+    await gitExecAsync(repoRoot, ["worktree", "prune"], { timeout: probeTimeout });
     if (typeof branch === "string" && branch.startsWith("swarm/")) {
-      await gitExecAsync(repoRoot, ["branch", "-D", branch], { timeout: 8_000 });
+      await gitExecAsync(repoRoot, ["branch", "-D", branch], { timeout: probeTimeout });
     }
   }
   if (swarmDir) {
@@ -860,7 +878,8 @@ export async function pruneWorktreeTrash(dataDir) {
 }
 
 async function inferRepoRootForWorktreeAsync(worktreeRoot, fallbackRepoRoot = null) {
-  const wtList = await gitExecAsync(worktreeRoot, ["worktree", "list", "--porcelain"], { timeout: 5_000 });
+  const probeTimeout = gitProbeTimeoutMs();
+  const wtList = await gitExecAsync(worktreeRoot, ["worktree", "list", "--porcelain"], { timeout: probeTimeout });
   if (wtList.ok) {
     for (const line of wtList.stdout.toString("utf8").split(/\r?\n/)) {
       if (line.startsWith("worktree ")) {
@@ -870,7 +889,7 @@ async function inferRepoRootForWorktreeAsync(worktreeRoot, fallbackRepoRoot = nu
       }
     }
   }
-  const common = await gitOptAsync(worktreeRoot, ["rev-parse", "--git-common-dir"], { timeout: 4_000 });
+  const common = await gitOptAsync(worktreeRoot, ["rev-parse", "--git-common-dir"], { timeout: probeTimeout });
   if (common) {
     const absCommon = path.resolve(worktreeRoot, common);
     if (path.basename(absCommon) === ".git") {
@@ -924,11 +943,12 @@ export async function pruneWorktrees({ dataDir, swarmId = null, baseCwd = null, 
     }
 
     const repoHeadCache = new Map();
+    const probeTimeout = gitProbeTimeoutMs();
     const getRepoHead = async (rRoot) => {
       if (!rRoot) return null;
       const key = canonicalKey(rRoot);
       if (!repoHeadCache.has(key)) {
-        repoHeadCache.set(key, await gitOptAsync(rRoot, ["rev-parse", "--verify", "HEAD"], { timeout: 4_000 }));
+        repoHeadCache.set(key, await gitOptAsync(rRoot, ["rev-parse", "--verify", "HEAD"], { timeout: probeTimeout }));
       }
       return repoHeadCache.get(key);
     };
@@ -949,7 +969,7 @@ export async function pruneWorktrees({ dataDir, swarmId = null, baseCwd = null, 
         try {
           const inferredRepo = await inferRepoRootForWorktreeAsync(wtRoot, fallbackRepoRoot);
           if (inferredRepo) touchedRepos.add(inferredRepo);
-          const branch = await gitOptAsync(wtRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: 4_000 });
+          const branch = await gitOptAsync(wtRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: probeTimeout });
           const repoHead = await getRepoHead(inferredRepo);
 
           if (!inferredRepo) {
@@ -1003,7 +1023,7 @@ export async function pruneWorktrees({ dataDir, swarmId = null, baseCwd = null, 
 
   for (const rRoot of touchedRepos) {
     if (await pathExistsAsync(rRoot)) {
-      await gitExecAsync(rRoot, ["worktree", "prune"], { timeout: 10_000 });
+      await gitExecAsync(rRoot, ["worktree", "prune"], { timeout: gitProbeTimeoutMs() });
     }
   }
 
@@ -1107,23 +1127,24 @@ export function captureGitSnapshot(workspace) {
   const snap = makeEmptySnapshot(repoRoot, actualCwd, baseCommit);
   if (!repoRoot) return snap;
 
-  const headCommit = gitOpt(actualCwd, ["rev-parse", "HEAD"], { timeout: 4_000 });
-  const branch = gitOpt(actualCwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: 4_000 });
-  const statusRes = gitExec(repoRoot, ["status", "--porcelain=v2", "-z", "--untracked-files=all"], { timeout: 8_000 });
+  const probeTimeout = gitProbeTimeoutMs();
+  const headCommit = gitOpt(actualCwd, ["rev-parse", "HEAD"], { timeout: probeTimeout });
+  const branch = gitOpt(actualCwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: probeTimeout });
+  const statusRes = gitExec(repoRoot, ["status", "--porcelain=v2", "-z", "--untracked-files=all"], { timeout: probeTimeout });
   const commitsAhead = Boolean(baseCommit && headCommit && baseCommit !== headCommit);
   const diffOutputs = [];
   if (commitsAhead) {
     if (COMMIT_RE.test(baseCommit)) {
-      diffOutputs.push({ res: gitExec(repoRoot, [...DIFF_BASE, "--numstat", "-z", baseCommit, headCommit, "--"], { timeout: 8_000 }), committed: true });
+      diffOutputs.push({ res: gitExec(repoRoot, [...DIFF_BASE, "--numstat", "-z", baseCommit, headCommit, "--"], { timeout: probeTimeout }), committed: true });
     } else {
       diffOutputs.push({ markUnknown: true });
     }
   }
   if (headCommit) {
-    diffOutputs.push({ res: gitExec(repoRoot, [...DIFF_BASE, "--numstat", "-z", headCommit, "--"], { timeout: 8_000 }), committed: false });
+    diffOutputs.push({ res: gitExec(repoRoot, [...DIFF_BASE, "--numstat", "-z", headCommit, "--"], { timeout: probeTimeout }), committed: false });
   } else {
-    diffOutputs.push({ res: gitExec(repoRoot, [...DIFF_BASE, "--numstat", "-z", "--cached", "--"], { timeout: 8_000 }), committed: false });
-    diffOutputs.push({ res: gitExec(repoRoot, [...DIFF_BASE, "--numstat", "-z", "--"], { timeout: 8_000 }), committed: false });
+    diffOutputs.push({ res: gitExec(repoRoot, [...DIFF_BASE, "--numstat", "-z", "--cached", "--"], { timeout: probeTimeout }), committed: false });
+    diffOutputs.push({ res: gitExec(repoRoot, [...DIFF_BASE, "--numstat", "-z", "--"], { timeout: probeTimeout }), committed: false });
     if (baseCommit || !branch) diffOutputs.push({ markUnknown: true });
   }
   return applySnapshotData(snap, { headCommit, branch, baseCommit, statusRes, diffOutputs });
@@ -1137,25 +1158,26 @@ export async function captureGitSnapshotAsync(workspace) {
   const snap = makeEmptySnapshot(repoRoot, actualCwd, baseCommit);
   if (!repoRoot) return snap;
 
+  const probeTimeout = gitProbeTimeoutMs();
   const [headCommit, branch, statusRes] = await Promise.all([
-    gitOptAsync(actualCwd, ["rev-parse", "HEAD"], { timeout: 4_000 }),
-    gitOptAsync(actualCwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: 4_000 }),
-    gitExecAsync(repoRoot, ["status", "--porcelain=v2", "-z", "--untracked-files=all"], { timeout: 8_000 }),
+    gitOptAsync(actualCwd, ["rev-parse", "HEAD"], { timeout: probeTimeout }),
+    gitOptAsync(actualCwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: probeTimeout }),
+    gitExecAsync(repoRoot, ["status", "--porcelain=v2", "-z", "--untracked-files=all"], { timeout: probeTimeout }),
   ]);
   const commitsAhead = Boolean(baseCommit && headCommit && baseCommit !== headCommit);
   const diffJobs = [];
   if (commitsAhead) {
     if (COMMIT_RE.test(baseCommit)) {
-      diffJobs.push(gitExecAsync(repoRoot, [...DIFF_BASE, "--numstat", "-z", baseCommit, headCommit, "--"], { timeout: 8_000 }).then((res) => ({ res, committed: true })));
+      diffJobs.push(gitExecAsync(repoRoot, [...DIFF_BASE, "--numstat", "-z", baseCommit, headCommit, "--"], { timeout: probeTimeout }).then((res) => ({ res, committed: true })));
     } else {
       diffJobs.push(Promise.resolve({ markUnknown: true }));
     }
   }
   if (headCommit) {
-    diffJobs.push(gitExecAsync(repoRoot, [...DIFF_BASE, "--numstat", "-z", headCommit, "--"], { timeout: 8_000 }).then((res) => ({ res, committed: false })));
+    diffJobs.push(gitExecAsync(repoRoot, [...DIFF_BASE, "--numstat", "-z", headCommit, "--"], { timeout: probeTimeout }).then((res) => ({ res, committed: false })));
   } else {
-    diffJobs.push(gitExecAsync(repoRoot, [...DIFF_BASE, "--numstat", "-z", "--cached", "--"], { timeout: 8_000 }).then((res) => ({ res, committed: false })));
-    diffJobs.push(gitExecAsync(repoRoot, [...DIFF_BASE, "--numstat", "-z", "--"], { timeout: 8_000 }).then((res) => ({ res, committed: false })));
+    diffJobs.push(gitExecAsync(repoRoot, [...DIFF_BASE, "--numstat", "-z", "--cached", "--"], { timeout: probeTimeout }).then((res) => ({ res, committed: false })));
+    diffJobs.push(gitExecAsync(repoRoot, [...DIFF_BASE, "--numstat", "-z", "--"], { timeout: probeTimeout }).then((res) => ({ res, committed: false })));
     if (baseCommit || !branch) diffJobs.push(Promise.resolve({ markUnknown: true }));
   }
   const diffOutputs = await Promise.all(diffJobs);

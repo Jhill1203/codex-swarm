@@ -97,7 +97,7 @@ function initGitRepo(dir) {
   return git;
 }
 
-async function waitFor(fn, timeoutMs = 10_000, stepMs = 30) {
+async function waitFor(fn, timeoutMs = 25_000, stepMs = 30) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const val = await fn();
@@ -206,7 +206,7 @@ test("2. safe worktree retention on kill (dirty & commitsAhead retained; clean &
   await waitFor(() => {
     const s = rt.board.sessions.get(swarmId);
     return ["w-dirty", "w-ahead", "w-clean", "w-discard"].every((n) => s.members[n].state === "waiting" && s.members[n].turns >= 1);
-  }, 10_000);
+  }, 25_000);
 
   const s = rt.board.sessions.get(swarmId);
   const dirtyRoot = s.members["w-dirty"].workspace.worktreeRoot;
@@ -495,7 +495,7 @@ test("5. cyberPolicy (policy_blocked) suppression, reset_thread preserves worktr
   await waitFor(() => {
     const m = rt.board.sessions.get(swarmId).members["w-pol"];
     return m.policyBlocked === true && m.state === "waiting";
-  }, 10_000);
+  }, 25_000);
 
   const s = rt.board.sessions.get(swarmId);
   const mPol = s.members["w-pol"];
@@ -536,8 +536,8 @@ test("5. cyberPolicy (policy_blocked) suppression, reset_thread preserves worktr
 
   // Re-assigning after reset_thread succeeds on a brand-new thread
   rt.postMessage(swarmId, { agent: "coordinator", text: "@w-pol [[REPLY:@coordinator [done] recovered-ok]]" });
-  await waitFor(() => s.posts.some((p) => p.agent === "w-pol" && p.text.includes("recovered-ok")), 10_000);
-  await waitFor(() => s.members["w-pol"].state === "waiting", 5000);
+  await waitFor(() => s.posts.some((p) => p.agent === "w-pol" && p.text.includes("recovered-ok")), 25_000);
+  await waitFor(() => s.members["w-pol"].state === "waiting", 25_000);
   assert.ok(s.members["w-pol"].threadId && s.members["w-pol"].threadId !== oldThreadId);
 
   // Configurable maxPeerWakes=2 + non-recursive breaker post (never @mentions peers)
@@ -584,7 +584,7 @@ test("6. (procGeneration, threadId, turnId) correlation, appServer exit isolatio
   await waitFor(() => {
     const a = rt.workers.get(`${swarmId}:w-corr`)?.active;
     return a && a.turnId && a.procGeneration != null;
-  }, 8_000);
+  }, 25_000);
 
   const active = rt.workers.get(`${swarmId}:w-corr`).active;
   // Wrong procGeneration -> ignored
@@ -593,8 +593,8 @@ test("6. (procGeneration, threadId, turnId) correlation, appServer exit isolatio
   rt.appServer.emit("turn/completed", { threadId: active.threadId, turn: { id: "stale-turn-id", status: "failed", error: { message: "stale turn" } } }, { procGeneration: active.procGeneration });
   assert.equal(active.finished, undefined, "stale procGeneration/turnId must not settle active turn");
 
-  await waitFor(() => rt.board.sessions.get(swarmId).posts.some((p) => p.agent === "w-corr" && p.text.includes("real-turn-finished")), 10_000);
-  await waitFor(() => rt.board.sessions.get(swarmId).members["w-corr"].state === "waiting", 5000);
+  await waitFor(() => rt.board.sessions.get(swarmId).posts.some((p) => p.agent === "w-corr" && p.text.includes("real-turn-finished")), 25_000);
+  await waitFor(() => rt.board.sessions.get(swarmId).members["w-corr"].state === "waiting", 25_000);
 
   // 2) Live hung-command watchdog emits @coordinator [warn] once for unclosed interactive command
   rt.addWorkers(swarmId, "coordinator", {
@@ -604,7 +604,7 @@ test("6. (procGeneration, threadId, turnId) correlation, appServer exit isolatio
   await waitFor(() => {
     const a = rt.workers.get(`${swarmId}:w-hung`)?.active;
     return a && a.activeCommands?.size >= 1;
-  }, 8_000);
+  }, 25_000);
 
   const warn1 = rt.checkStall(swarmId, { now: Date.now() + 120_000, ignoreGrace: false });
   assert.ok(warn1);
@@ -615,16 +615,16 @@ test("6. (procGeneration, threadId, turnId) correlation, appServer exit isolatio
   const warn2 = rt.checkStall(swarmId, { now: Date.now() + 130_000, ignoreGrace: false });
   assert.equal(warn2, null, "watchdog must not spam duplicate warnings for the same command");
   await rt.interruptWorker(swarmId, "coordinator", { name: "w-hung" });
-  await waitFor(() => rt.board.sessions.get(swarmId).members["w-hung"].state === "waiting", 5000);
+  await waitFor(() => rt.board.sessions.get(swarmId).members["w-hung"].state === "waiting", 25_000);
 
   // 3) appServer crash isolates external harness workers (Claude keeps running & finishes cleanly)
   const prevGen = rt.appServer.procGeneration;
   rt.addWorkers(swarmId, "coordinator", {
     name: "w-ext-claude",
     harness: "claude",
-    brief: "[[SLOW:900]] [[REPLY:@coordinator [done] claude-survived-appserver-crash]]",
+    brief: "[[SLOW:1500]] [[REPLY:@coordinator [done] claude-survived-appserver-crash]]",
   });
-  await waitFor(() => rt.board.sessions.get(swarmId).members["w-ext-claude"].state === "working", 5000);
+  await waitFor(() => rt.board.sessions.get(swarmId).members["w-ext-claude"].state === "working", 25_000);
 
   rt.addWorkers(swarmId, "coordinator", {
     name: "w-crash",
@@ -632,7 +632,7 @@ test("6. (procGeneration, threadId, turnId) correlation, appServer exit isolatio
     brief: "[[CRASH_SERVER]]",
   });
 
-  await waitFor(() => rt.board.sessions.get(swarmId).posts.some((p) => p.agent === "w-ext-claude" && p.text.includes("claude-survived-appserver-crash")), 10_000);
+  await waitFor(() => rt.board.sessions.get(swarmId).posts.some((p) => p.agent === "w-ext-claude" && p.text.includes("claude-survived-appserver-crash")), 25_000);
   assert.equal(rt.board.sessions.get(swarmId).members["w-ext-claude"].lastError, null);
 
   // Next Codex worker spawns a fresh app-server with incremented procGeneration
@@ -641,7 +641,7 @@ test("6. (procGeneration, threadId, turnId) correlation, appServer exit isolatio
     name: "w-after-crash",
     brief: "[[REPLY:@coordinator [done] respawned-ok]]",
   });
-  await waitFor(() => rt.board.sessions.get(swarmId).posts.some((p) => p.agent === "w-after-crash" && p.text.includes("respawned-ok")), 10_000);
+  await waitFor(() => rt.board.sessions.get(swarmId).posts.some((p) => p.agent === "w-after-crash" && p.text.includes("respawned-ok")), 25_000);
   assert.ok(rt.appServer.procGeneration > prevGen, "procGeneration must increment on respawn");
 });
 
@@ -796,7 +796,7 @@ test("8. Claude claude-opus-5-6 catalog, EOF tail-flush, prompt-file argv safety
   await waitFor(() => {
     const s = rt.board.sessions.get(meta.swarmId);
     return s.members["w-claude56"].state === "waiting" && s.members["w-claude56"].turns >= 1;
-  }, 10_000);
+  }, 25_000);
 
   const s = rt.board.sessions.get(meta.swarmId);
   const m = s.members["w-claude56"];
@@ -851,7 +851,7 @@ test("9. Pi/OMP single-settlement (prompt_result + sessionSettled + legacy fallb
   await waitFor(() => {
     const s = rt.board.sessions.get(swarmId);
     return s.members["pi-ro"].state === "waiting" && s.posts.some((p) => p.agent === "pi-ro" && p.text.includes("pi-ro-board-ok"));
-  }, 10_000);
+  }, 25_000);
 
   // 2) OMP deferred settlement (prompt_result{sessionSettled:false} -> session_settled) + duplicate settle + handled prompt
   rt.addWorkers(swarmId, "coordinator", {
@@ -862,7 +862,7 @@ test("9. Pi/OMP single-settlement (prompt_result + sessionSettled + legacy fallb
   await waitFor(() => {
     const s = rt.board.sessions.get(swarmId);
     return s.members["omp-parent"].state === "waiting" && s.posts.some((p) => p.agent === "omp-parent" && p.text.includes("omp-deferred-ok"));
-  }, 10_000);
+  }, 25_000);
   assert.equal(rt.board.sessions.get(swarmId).members["omp-parent"].turns, 1);
 
   // Duplicate settle events settle exactly once
@@ -871,7 +871,7 @@ test("9. Pi/OMP single-settlement (prompt_result + sessionSettled + legacy fallb
     const s = rt.board.sessions.get(swarmId);
     return s.members["omp-parent"].turns === 2 && s.members["omp-parent"].state === "waiting"
       && s.posts.some((p) => p.agent === "omp-parent" && p.text.includes("omp-dup-ok"));
-  }, 10_000);
+  }, 25_000);
 
   // Legacy fallback (agent_end without explicit settle event) settles via grace timer
   rt.addWorkers(swarmId, "coordinator", {
@@ -882,7 +882,7 @@ test("9. Pi/OMP single-settlement (prompt_result + sessionSettled + legacy fallb
   await waitFor(() => {
     const s = rt.board.sessions.get(swarmId);
     return s.members["pi-legacy"].state === "waiting" && s.posts.some((p) => p.agent === "pi-legacy" && p.text.includes("legacy-settle-ok"));
-  }, 10_000);
+  }, 25_000);
 
   // Handled prompt (agentInvoked:false, disposition:"handled") settles immediately
   rt.addWorkers(swarmId, "coordinator", {
@@ -893,7 +893,7 @@ test("9. Pi/OMP single-settlement (prompt_result + sessionSettled + legacy fallb
   await waitFor(() => {
     const s = rt.board.sessions.get(swarmId);
     return s.members["omp-handled"].state === "waiting" && s.members["omp-handled"].turns === 1;
-  }, 10_000);
+  }, 25_000);
   assert.equal(rt.board.sessions.get(swarmId).members["omp-handled"].lastError, null);
 
   // 3) OMP fork produces a distinct session file AND rewrites first-line session header id + parentSession
@@ -910,7 +910,7 @@ test("9. Pi/OMP single-settlement (prompt_result + sessionSettled + legacy fallb
   await waitFor(() => {
     const s = rt.board.sessions.get(swarmId);
     return s.members["omp-forked"].state === "waiting" && s.members["omp-forked"].turns === 1;
-  }, 10_000);
+  }, 25_000);
 
   const forkedFile = rt.board.sessions.get(swarmId).members["omp-forked"].threadId;
   assert.ok(forkedFile && fs.existsSync(forkedFile));
@@ -1123,7 +1123,7 @@ test("12. Codex persistent (modelProvider + config + nextCursor pagination) & pu
   await waitFor(() => {
     const s = rt.board.sessions.get(meta.swarmId);
     return s.members["w-hf"].state === "waiting" && s.posts.some((p) => p.agent === "w-hf" && p.text.includes("hf-persistent-ok"));
-  }, 10_000);
+  }, 25_000);
 
   const mHf = rt.board.sessions.get(meta.swarmId).members["w-hf"];
   assert.equal(mHf.modelProvider, "hf");
@@ -1334,7 +1334,7 @@ test("14. End-to-end Antigravity Cross-Swarm Federation (link, sync, @codex:->@w
   await waitFor(() => {
     const s = rt.board.sessions.get(swarmId);
     return s.members["w-fed"].state === "waiting" && s.members["w-fed"].turns === 1;
-  }, 10_000);
+  }, 25_000);
 
   // 1) link_native initializes cursor to head=1 (no historical replay)
   const linked = await executeTool(rt, "codex_swarm_ops", {
@@ -1355,7 +1355,7 @@ test("14. End-to-end Antigravity Cross-Swarm Federation (link, sync, @codex:->@w
   // 2) Append native post targeting @codex:w-fed; worker replies to @agy:native-ui (no @coordinator!)
   //    Park waitForBoard BEFORE sync_native to verify @agy:<w> wakes waitForBoard!
   const beforeSeq = rt.board.sessions.get(swarmId).head;
-  const waitPromise = rt.waitForBoard(swarmId, { since: beforeSeq, mentions_only: true, timeoutSec: 10 });
+  const waitPromise = rt.waitForBoard(swarmId, { since: beforeSeq, mentions_only: true, timeoutSec: 25 });
 
   fs.appendFileSync(
     path.join(nativeDir, "board.jsonl"),

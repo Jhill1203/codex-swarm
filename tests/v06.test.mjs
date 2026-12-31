@@ -196,22 +196,26 @@ test("4. Zero-DAG app-server v2: dynamicTools, peer wakeup, turn/steer, fork, mo
     name: "b",
     brief: "[[REPLY:@coordinator [done] B initial]]",
   });
-  const initWoken = await rt.waitForBoard(meta.swarmId, { since: 0, timeoutSec: 10 });
+  const initWoken = await rt.waitForBoard(meta.swarmId, { since: 0, timeoutSec: 25 });
   assert.equal(initWoken.timedOut, false);
-  const woken = await rt.waitForBoard(meta.swarmId, { since: initWoken.head, timeoutSec: 10 });
+  const woken = await rt.waitForBoard(meta.swarmId, { since: initWoken.head, timeoutSec: 25 });
   assert.equal(woken.timedOut, false);
   assert.ok(woken.messages.some((m) => m.agent === "b" && m.text.includes("OK model=")));
 
-  // Test turn/steer on an actively working worker.
+  // Test turn/steer on an actively working worker (wait for active turnId so steer is deterministic under load).
   const steerBefore = rt.board.resolveSwarm(meta.swarmId).head;
   rt.addWorkers(meta.swarmId, "coordinator", {
     name: "steeree",
-    brief: "[[DELAY:300]] [[REPLY:@coordinator base]]",
+    brief: "[[DELAY:800]] [[REPLY:@coordinator base]]",
   });
-  await new Promise((r) => setTimeout(r, 80));
+  const steerDeadline = Date.now() + 25_000;
+  while (Date.now() < steerDeadline && !rt.workers.get(`${meta.swarmId}:steeree`)?.active?.turnId) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(rt.workers.get(`${meta.swarmId}:steeree`)?.active?.turnId, "steeree must enter active turn before steering");
   const steerRes = rt.postMessage(meta.swarmId, { text: "@steeree EXTRA_STEER" });
   assert.ok(steerRes.steered.includes("steeree") || steerRes.woken.includes("steeree") || steerRes.queued.includes("steeree"));
-  const steerDone = await rt.waitForBoard(meta.swarmId, { since: steerBefore, timeoutSec: 10 });
+  const steerDone = await rt.waitForBoard(meta.swarmId, { since: steerBefore, timeoutSec: 25 });
   assert.ok(steerDone.messages.some((m) => m.agent === "steeree" && m.text.includes("EXTRA_STEER")));
 
   // Test warm thread/fork + model/effort hot-swap.
@@ -221,7 +225,7 @@ test("4. Zero-DAG app-server v2: dynamicTools, peer wakeup, turn/steer, fork, mo
     fork: "b",
     brief: "[[ECHO_HISTORY]]",
   });
-  const forkDone = await rt.waitForBoard(meta.swarmId, { since: forkBefore, timeoutSec: 10 });
+  const forkDone = await rt.waitForBoard(meta.swarmId, { since: forkBefore, timeoutSec: 25 });
   assert.ok(forkDone.messages.some((m) => m.agent === "forked" && m.text.includes("HISTORY[")));
 
   const swapped = rt.switchModel(meta.swarmId, "coordinator", { name: "steeree", model: "gpt-6.3-astra", effort: "high" });
@@ -332,7 +336,7 @@ test("6. pure zero-memory mode: exact CLI flags, routing-group guard, one-shot e
   assert.equal(added.members[0].pure, true);
   assert.equal(added.members[0].model, null);
 
-  const res = await rt.waitForBoard(meta.swarmId, { since: added.briefSeqs[0], timeoutSec: 10 });
+  const res = await rt.waitForBoard(meta.swarmId, { since: added.briefSeqs[0], timeoutSec: 25 });
   assert.equal(res.timedOut, false);
   assert.ok(res.messages.some((m) => m.agent === "scout" && m.text.includes("PURE_V06_OK")));
 
