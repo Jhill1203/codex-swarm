@@ -1,6 +1,6 @@
 import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.8.1";
+const APP_VERSION = typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.8.2";
 
 let app = null;
 const seqs = { connect: 0, state: 0, detail: 0, rules: 0, telemetry: 0 };
@@ -10,6 +10,7 @@ const MD_CACHE_MAX = 200;
 const mdCache = new Map();
 
 const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+const PROVIDER_EFFORTS = ["low", "medium", "high"];
 const HARNESS_DEFAULT_EFFORTS = {
   codex: DEFAULT_EFFORTS,
   claude: ["low", "medium", "high", "xhigh", "max"],
@@ -33,6 +34,12 @@ const FALLBACK_DSH_MODELS = [
   { id: "deepseek-v4-flash", label: "DeepSeek V4 Flash", harness: "dsh", reasoningLevels: ["low", "medium", "high"] },
   { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", harness: "dsh", reasoningLevels: ["low", "medium", "high", "max"] },
 ];
+
+const FALLBACK_GEMINI_MODELS = [
+  "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen",
+  "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite",
+  "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite",
+].map((id) => ({ id, label: id, harness: "gemini" }));
 
 const FALLBACK_HF_PRESETS = [
   { id: "hf/openai/gpt-oss-120b", label: "GPT-OSS 120B (HF)", harness: "codex", modelProvider: "hf", reasoningLevels: ["low", "medium", "high"], preset: true },
@@ -74,8 +81,9 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 const badge = (text, cls = "b-muted") => `<span class="badge ${cls}">${esc(text)}</span>`;
 const caps = () => state.data?.capabilities || {};
 
-const HARNESS_LABELS = { codex: "Codex", claude: "Claude", pi: "Pi", omp: "OMP", dsh: "DSH" };
+const HARNESS_LABELS = { codex: "Codex", claude: "Claude", pi: "Pi", omp: "OMP", dsh: "DSH", gemini: "Gemini CLI" };
 const PROVIDER_META = {
+  gemini: { label: "Gemini API", cls: "b-gemini" },
   hf: { label: "HF", cls: "b-hf" },
   huggingface: { label: "HF", cls: "b-hf" },
   ollama: { label: "Ollama", cls: "b-local" },
@@ -96,21 +104,57 @@ function harnessLabel(h) {
   return HARNESS_LABELS[key] || String(h);
 }
 
-function normalizeProviderId(raw) {
+function normalizeProviderId(raw, harness = "codex") {
   const s = String(raw || "").trim().toLowerCase();
-  if (!s) return null;
+  if (!s || harness === "gemini") return null;
+  if (harness === "codex" && s === "google") return "gemini";
   if (s === "huggingface") return "hf";
   return s;
 }
 
-function detectProviderFromSlug(slug) {
+function detectProviderFromSlug(slug, harness = "codex") {
   const s = String(slug || "").trim();
+  if (harness === "codex" && /^(gemini|google)\//i.test(s)) return "gemini";
   const m = /^(hf|huggingface|ollama|lmstudio|local)[/:]/i.exec(s);
-  return m ? normalizeProviderId(m[1]) : null;
+  return m ? normalizeProviderId(m[1], harness) : null;
 }
 
-function providerBadge(provider) {
-  const id = normalizeProviderId(provider);
+function memberProvider(m) {
+  return normalizeProviderId(m.modelProvider, m.harness) || detectProviderFromSlug(m.model, m.harness);
+}
+
+// The credential, endpoint configuration and protocol support are separate facts.
+// Never echo the supplied endpoint in an error or tooltip.
+function providerNotice(id, p = state.providers.find((row) => normalizeProviderId(row?.id) === id)) {
+  if (!id || !p) return null;
+  const label = PROVIDER_META[id]?.label || id;
+  const overrides = "CODEX_SWARM_GEMINI_BASE_URL or GEMINI_OPENAI_BASE_URL";
+  if (p.status === "invalid-url") {
+    const setting = id === "gemini" ? overrides : "the provider's base URL setting";
+    return { blocked: true, mark: "✗ invalid URL", note: `Invalid ${label} URL. Check ${setting}.` };
+  }
+  if (id !== "gemini") {
+    return p.status === "no-token"
+      ? { blocked: true, mark: "✗ missing key", note: `Configure ${p.envKey || "credentials"} for ${label}.` }
+      : null;
+  }
+  const ready = p.status ? p.status === "ready" : Boolean(p.configured ?? p.tokenPresent);
+  const key = ready ? "✓ key" : "✗ missing key";
+  const setup = ready ? "" : "Set GEMINI_API_KEY or GOOGLE_API_KEY.";
+  if (p.requiresResponsesGateway) {
+    const gateway = `Google's default uses Chat Completions. Codex needs a Responses-compatible gateway via ${overrides}.`;
+    return { blocked: !ready, mark: `${key} · Responses gateway required`, note: [setup, gateway].filter(Boolean).join(" ") };
+  }
+  const custom = p.baseUrlOverridden ? "Custom Gemini endpoint. Verify support for the Responses API." : "";
+  return {
+    blocked: !ready,
+    mark: p.baseUrlOverridden ? `${key} · custom endpoint` : key,
+    note: [setup, custom].filter(Boolean).join(" ") || "Gemini API key configured.",
+  };
+}
+
+function providerBadge(provider, harness) {
+  const id = normalizeProviderId(provider, harness);
   if (!id) return "";
   const info = PROVIDER_META[id];
   return badge(info ? info.label : id, info ? info.cls : "b-local");
@@ -125,6 +169,19 @@ function policyBadge(m) {
 }
 
 const defaultEffortFor = (h) => (h === "omp" ? "max" : "medium");
+
+function displayEffort(m) {
+  if (m.harness === "gemini") return null; // The CLI driver has no effort switch.
+  const effort = m.effort || defaultEffortFor(m.harness);
+  return (m.harness || "codex") === "codex" && memberProvider(m) === "gemini" && !PROVIDER_EFFORTS.includes(effort)
+    ? "high" : effort;
+}
+
+function modelSummary(m) {
+  const model = m.resolvedModel || m.model || "Default model";
+  const effort = displayEffort(m);
+  return effort ? `${model} · ${effort}` : model;
+}
 const workerLink = (name, tab = "stream") => `<button class="btn-link" type="button" data-inspect="${esc(name)}" data-inspect-tab="${esc(tab)}">@${esc(name)}</button>`;
 const retryLeft = (ms) => `${Math.max(0, Math.ceil((ms - Date.now()) / 1000))}s`;
 const fmtNum = (n) => (!Number.isFinite(n) ? "0" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
@@ -320,34 +377,23 @@ function invalidateScope() {
 
 function normalizeModelEntry(m, fallbackHarness = null) {
   if (!m) return null;
-  if (typeof m === "string") {
-    const id = m.trim();
-    if (!id) return null;
-    return {
-      id,
-      label: id,
-      displayName: id,
-      harness: fallbackHarness || "codex",
-      modelProvider: detectProviderFromSlug(id),
-      reasoningLevels: [],
-      isDefault: false,
-      preset: false,
-    };
-  }
-  const id = String(m.slug || m.id || m.model || "").trim();
-  if (!id) return null;
+  if (typeof m === "string") m = { id: m };
+  const harness = m.harness || fallbackHarness || "codex";
+  const slug = String(m.slug || m.id || m.model || "").trim();
+  if (!slug) return null;
+  const provider = normalizeProviderId(m.modelProvider, harness) || detectProviderFromSlug(slug, harness);
+  const id = harness === "codex" ? formatQualifiedModel(slug, provider, harness) : slug;
   const levels = Array.isArray(m.reasoningLevels)
     ? m.reasoningLevels
     : Array.isArray(m.supportedReasoningEfforts)
       ? m.supportedReasoningEfforts
       : [];
-  const provider = normalizeProviderId(m.modelProvider) || detectProviderFromSlug(id);
   const displayName = m.displayName && m.displayName !== id ? `${m.displayName} (${id})` : id;
   return {
     id,
-    label: displayName,
+    label: harness === "codex" && provider === "gemini" ? id.slice("gemini/".length) : displayName,
     displayName: m.displayName || id,
-    harness: m.harness || fallbackHarness || "codex",
+    harness,
     modelProvider: provider,
     reasoningLevels: levels,
     isDefault: Boolean(m.isDefault),
@@ -413,21 +459,22 @@ const workerSig = (m) => (m
 function getModelsForHarness(harness) {
   const h = String(harness || "codex").toLowerCase();
   const fromServer = state.modelsByHarness?.[h];
-  const allowProviders = Boolean(caps().providers);
-  if (Array.isArray(fromServer) && fromServer.length) {
-    if (h === "codex" && allowProviders && !fromServer.some((m) => m.modelProvider === "hf")) {
-      return [...fromServer, ...FALLBACK_HF_PRESETS];
+  if (h === "codex") {
+    const base = fromServer?.length ? fromServer : state.models;
+    if (!caps().providers) return base;
+    const models = [...base];
+    if (!base.some((m) => m.modelProvider === "hf")) models.push(...FALLBACK_HF_PRESETS);
+    if (!base.some((m) => m.modelProvider === "gemini") && state.providers.some((p) => normalizeProviderId(p?.id) === "gemini")) {
+      for (const { id } of FALLBACK_GEMINI_MODELS) {
+        models.push({ id: `gemini/${id}`, label: id, harness: h, modelProvider: "gemini", reasoningLevels: PROVIDER_EFFORTS, preset: true });
+      }
     }
-    return fromServer;
+    return models;
   }
+  if (fromServer?.length) return fromServer;
   if (h === "claude") return FALLBACK_CLAUDE_MODELS;
   if (h === "dsh") return FALLBACK_DSH_MODELS;
-  if (h === "codex") {
-    const base = state.models.length ? state.models : [];
-    if (!allowProviders) return base;
-    const seen = new Set(base.map((m) => m.id));
-    return [...base, ...FALLBACK_HF_PRESETS.filter((p) => !seen.has(p.id))];
-  }
+  if (h === "gemini") return FALLBACK_GEMINI_MODELS;
   return [];
 }
 
@@ -435,11 +482,13 @@ function getEffortOptions(harness, modelId, resolvedModel, currentEffort) {
   const h = String(harness || "codex").toLowerCase();
   const list = getModelsForHarness(h);
   const target = modelId || resolvedModel || "";
-  const targetProvider = detectProviderFromSlug(target);
+  const targetProvider = detectProviderFromSlug(target, h);
+  if (targetProvider === "gemini") return PROVIDER_EFFORTS;
   const baseTarget = targetProvider ? target.replace(/:[^/]+$/, "") : target;
   let found = list.find((m) => m.id === target) || (baseTarget !== target ? list.find((m) => m.id === baseTarget) : null);
   if (!found && !targetProvider) found = list.find((m) => m.isDefault);
-  const fallback = targetProvider ? ["low", "medium", "high"] : (HARNESS_DEFAULT_EFFORTS[h] || DEFAULT_EFFORTS);
+  if (h === "gemini" && !found?.reasoningLevels?.length) return [];
+  const fallback = targetProvider ? PROVIDER_EFFORTS : (HARNESS_DEFAULT_EFFORTS[h] || DEFAULT_EFFORTS);
   const levels = Array.isArray(found?.reasoningLevels) && found.reasoningLevels.length ? found.reasoningLevels : fallback;
   return currentEffort && !levels.includes(currentEffort) ? [...levels, currentEffort] : levels;
 }
@@ -906,6 +955,10 @@ function runWorkerAction(action, name, extra = {}, expectedSwarmId = null) {
   }
 
   if (action === "reset_thread") {
+    if ((member.harness || "codex") === "codex" && extra.modelProvider === undefined) {
+      const info = providerNotice(memberProvider(member));
+      if (info?.blocked) return showToast(info.note);
+    }
     const skipConfirm = Boolean(extra._skipConfirm);
     if (!skipConfirm) {
       const matches = state.confirmReset?.swarmId === swarmId &&
@@ -931,6 +984,7 @@ function runWorkerAction(action, name, extra = {}, expectedSwarmId = null) {
   if (extra.model !== undefined) payload.model = extra.model;
   if (extra.effort !== undefined) payload.effort = extra.effort;
   if (extra.modelProvider !== undefined && caps().providers) payload.modelProvider = extra.modelProvider;
+  if (extra.resetThread && caps().resetThread) payload.resetThread = true;
   if (action === "kill" && extra.discard && caps().discardWorktree) payload.discard = true;
 
   void runBusy(async () => {
@@ -970,18 +1024,24 @@ function handleModelSelection(swarmId, workerName, rawModelVal, explicitProvider
     return;
   }
   const trimmed = String(rawModelVal ?? "").trim();
-  const model = trimmed || null;
+  const h = member.harness || "codex";
   const inferredProvider = explicitProvider !== undefined
-    ? normalizeProviderId(explicitProvider)
-    : detectProviderFromSlug(trimmed);
-  const curProvider = normalizeProviderId(member.modelProvider);
+    ? normalizeProviderId(explicitProvider, h)
+    : detectProviderFromSlug(trimmed, h);
+  const info = h === "codex" ? providerNotice(inferredProvider) : null;
+  if (info?.blocked) return showToast(info.note);
+  const model = h === "codex" && inferredProvider === "gemini"
+    ? formatQualifiedModel(trimmed, inferredProvider, h) || null
+    : trimmed || null;
+  const curProvider = memberProvider(member);
   const providerChanged = Boolean(caps().providers) && inferredProvider !== curProvider;
 
-  if (providerChanged && (member.turns || 0) > 0 && caps().resetThread) {
+  if (providerChanged && caps().resetThread && (isPolicyBlocked(member) || (h !== "codex" && member.turns > 0))) {
     runWorkerAction("reset_thread", workerName, { model, modelProvider: inferredProvider, _skipConfirm: true }, swarmId);
     return;
   }
   const extra = { model };
+  if (providerChanged && h === "codex") extra.resetThread = true;
   if (caps().providers && (inferredProvider !== null || curProvider !== null)) {
     extra.modelProvider = inferredProvider;
   }
@@ -1589,11 +1649,17 @@ function renderReadinessStrip(data) {
   const pPills = providers.map((p) => {
     const id = normalizeProviderId(p?.id) || p?.id || "";
     const label = PROVIDER_META[id]?.label || p?.name || id;
+    const info = providerNotice(id, p);
+    if (info) {
+      const source = !info.blocked && /^env:(GEMINI|GOOGLE)_API_KEY$/.test(p.tokenSource) ? ` (${p.tokenSource})` : "";
+      return `<span class="readiness-pill ${info.blocked ? "missing" : "opt"}" title="${esc(info.note + source)}">${esc(label)} ${esc(info.mark)}</span>`;
+    }
     const isRemote = p?.kind === "remote";
-    const ok = isRemote ? Boolean(p?.tokenPresent || p?.configured) : Boolean(p?.baseUrlOverridden);
+    const ok = isRemote ? (p.status ? p.status === "ready" : Boolean(p.tokenPresent || p.configured)) : Boolean(p?.baseUrlOverridden);
     const cls = isRemote ? (ok ? "ok" : "missing") : (ok ? "ok" : "opt");
     const mark = isRemote ? (ok ? "✓" : "✗") : (ok ? "✓" : "opt");
-    const tip = `${p?.name || label} · ${p?.baseUrl || ""}${isRemote ? (ok ? ` (${p.tokenSource || "token ready"})` : ` (set ${p?.envKey || "token"})`) : (ok ? " (configured)" : " (local opt-in)")}`;
+    const envKey = p?.envKey || "token";
+    const tip = `${p?.name || label} · ${p?.baseUrl || ""}${isRemote ? (ok ? ` (${p.tokenSource || "token ready"})` : ` (set ${envKey})`) : (ok ? " (configured)" : " (local opt-in)")}`;
     return `<span class="readiness-pill ${cls}" title="${esc(tip)}">${esc(label)} ${mark}</span>`;
   }).join("");
 
@@ -1779,9 +1845,9 @@ function renderFleetView(data) {
   const alerts = data?.recentAlerts || [];
   const readiness = renderReadinessStrip(data);
   const cards = fleet.map((f) => {
-    const mdl = `${f.resolvedModel || f.model || "Default model"} · ${f.effort || defaultEffortFor(f.harness)}`;
+    const mdl = modelSummary(f);
     return `<button class="agent-card" type="button" data-jump-swarm="${esc(f.swarmId)}" data-jump-worker="${esc(f.name)}">
-      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(f.state || "working")}"></span><strong class="trunc" title="@${esc(f.name)}">@${esc(f.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(f.harness)}${providerBadge(f.modelProvider)}${policyBadge(f)}${f.pure ? badge("Pure", "b-pure") : ""}${stateBadge(f)}</span></div>
+      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(f.state || "working")}"></span><strong class="trunc" title="@${esc(f.name)}">@${esc(f.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(f.harness)}${providerBadge(f.modelProvider, f.harness)}${policyBadge(f)}${f.pure ? badge("Pure", "b-pure") : ""}${stateBadge(f)}</span></div>
       <div class="muted trunc">${esc(f.swarmTitle || f.swarmId)}${f.workspace?.branch ? ` · ${esc(f.workspace.branch)}` : ""}</div>
       <div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${f.autoWorktree ? badge("auto-worktree", "b-info") : ""}</div>
       <div class="sub trunc">${esc(f.lastError?.message || f.lastActivity || "Working…")}</div>
@@ -1865,10 +1931,10 @@ function renderOverview(swarm) {
 
   if (swarm.workers.length) {
     const cards = swarm.workers.map((m) => {
-      const mdl = `${m.resolvedModel || m.model || "Default model"} · ${m.effort || defaultEffortFor(m.harness)}`;
+      const mdl = modelSummary(m);
       const act = m.lastError?.message || m.lastActivity || (m.killed ? "Killed" : "Waiting");
       const ws = m.workspace?.mode === "worktree" ? badge(m.autoWorktree ? "auto-worktree" : (m.workspace.branch || "worktree"), "b-info") : "";
-      return `<button class="agent-card" type="button" data-inspect="${esc(m.name)}"><div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong class="trunc" title="@${esc(m.name)}">@${esc(m.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(m.harness)}${providerBadge(m.modelProvider)}${policyBadge(m)}${m.pure ? badge("Pure", "b-pure") : ""}${stateBadge(m)}</span></div><div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${ws}</div><div class="sub trunc">${esc(act)}</div></button>`;
+      return `<button class="agent-card" type="button" data-inspect="${esc(m.name)}"><div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong class="trunc" title="@${esc(m.name)}">@${esc(m.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(m.harness)}${providerBadge(m.modelProvider, m.harness)}${policyBadge(m)}${m.pure ? badge("Pure", "b-pure") : ""}${stateBadge(m)}</span></div><div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${ws}</div><div class="sub trunc">${esc(act)}</div></button>`;
     }).join("");
     parts.push(`<div class="section-label">Workers (${swarm.workers.length})</div><div class="grid">${cards}</div>`);
   } else parts.push(`<div class="card"><div class="muted">No workers spawned in this swarm yet.</div></div>`);
@@ -1886,13 +1952,18 @@ function renderOverview(swarm) {
   return `<div class="scroll-pane"><div class="stack">${parts.join("")}</div></div>`;
 }
 
-function formatQualifiedModel(curModel, curProvider) {
+function formatQualifiedModel(curModel, curProvider, harness = "codex") {
   const model = String(curModel || "").trim();
   if (!model) return "";
-  const prov = normalizeProviderId(curProvider);
-  if (!prov) return model;
+  const prov = normalizeProviderId(curProvider, harness);
+  const prefix = detectProviderFromSlug(model, harness);
+  // A raw HF model can start with its publisher's name, e.g. google/gemma-2-2b-it.
+  if (prefix === "gemini" && (!prov || prov === prefix)) {
+    return model.replace(/^(?:gemini|google)\//i, "gemini/");
+  }
+  if (!prov || prefix === prov) return model;
   const lower = model.toLowerCase();
-  if (lower.startsWith(`${prov}/`) || lower.startsWith(`${prov}:`) || detectProviderFromSlug(model)) {
+  if (lower.startsWith(`${prov}/`) || lower.startsWith(`${prov}:`) || (harness !== "codex" && prefix)) {
     return model;
   }
   return `${prov}/${model}`;
@@ -1901,9 +1972,10 @@ function formatQualifiedModel(curModel, curProvider) {
 function buildModelPickerItems(m, query) {
   const h = String(m.harness || "codex").toLowerCase();
   const curModel = m.model || "";
-  const curProvider = normalizeProviderId(m.modelProvider);
-  const fullCurSlug = formatQualifiedModel(curModel, curProvider);
-  const q = String(query || "").trim().toLowerCase();
+  const curProvider = memberProvider(m);
+  const fullCurSlug = formatQualifiedModel(curModel, curProvider, h);
+  const trimmedQ = formatQualifiedModel(query, null, h);
+  const q = trimmedQ.toLowerCase();
 
   const models = getModelsForHarness(h);
   const primary = [];
@@ -1913,7 +1985,7 @@ function buildModelPickerItems(m, query) {
   for (const mod of models) {
     if (seen.has(mod.id)) continue;
     seen.add(mod.id);
-    const hay = `${mod.id} ${mod.label} ${mod.modelProvider || ""}`.toLowerCase();
+    const hay = `${mod.id} ${mod.label} ${mod.modelProvider || ""} ${mod.modelProvider === "gemini" || h === "gemini" ? "Google" : ""}`.toLowerCase();
     if (q && !hay.includes(q)) continue;
     if (mod.modelProvider) providerModels.push(mod);
     else primary.push(mod);
@@ -1941,14 +2013,13 @@ function buildModelPickerItems(m, query) {
     options.push({ value: mod.id, label: mod.label, provider: mod.modelProvider || null, group: harnessLabel(h) });
   }
   for (const mod of providerModels) {
-    options.push({ value: mod.id, label: mod.label, provider: mod.modelProvider || null, group: "Providers (HF / Local)" });
+    options.push({ value: mod.id, label: mod.label, provider: mod.modelProvider || null, group: "Providers" });
   }
-  const trimmedQ = String(query || "").trim();
   if (trimmedQ && !seen.has(trimmedQ)) {
     options.push({
       value: trimmedQ,
       label: `Use custom slug: ${trimmedQ}`,
-      provider: detectProviderFromSlug(trimmedQ),
+      provider: detectProviderFromSlug(trimmedQ, h),
       group: "Custom",
       isCustom: true,
     });
@@ -1959,13 +2030,21 @@ function buildModelPickerItems(m, query) {
 function renderModelMenuOptions(swarmId, m, query) {
   const { options, fullCurSlug } = buildModelPickerItems(m, query);
   if (!options.length) return `<div class="dd-empty">Type a custom model slug and press Enter</div>`;
+  const isCodex = (m.harness || "codex") === "codex";
+  const shownNotices = new Set();
   let lastGroup = null;
   return options.map((o, idx) => {
-    const grp = o.group !== lastGroup ? `<div class="dd-group">${esc(o.group)}</div>` : "";
+    let grp = o.group !== lastGroup ? `<div class="dd-group">${esc(o.group)}</div>` : "";
     lastGroup = o.group;
+    const info = isCodex && o.provider ? providerNotice(o.provider) : null;
+    if (info && !shownNotices.has(o.provider)) {
+      grp += `<div class="dd-hint hint-inline warn">${esc(info.note)}</div>`;
+      shownNotices.add(o.provider);
+    }
+    const disabled = info?.blocked ? ' disabled aria-disabled="true"' : "";
     const sel = !o.isCustom && String(o.value) === String(fullCurSlug || "");
     const foc = idx === state.menuFocusIdx;
-    return `${grp}<button class="dd-opt ${sel ? "selected" : ""} ${foc ? "focused" : ""}" type="button" role="option" aria-selected="${sel}" data-model-pick="${esc(m.name)}" data-swarm-id="${esc(swarmId)}" data-model-val="${esc(o.value)}" data-model-provider="${esc(o.provider || "")}" title="${esc(o.value || o.label)}"><span class="dd-chk">${sel ? "✓" : ""}</span><span class="trunc grow">${esc(o.label)}</span>${o.provider ? providerBadge(o.provider) : ""}</button>`;
+    return `${grp}<button class="dd-opt ${sel ? "selected" : ""} ${foc ? "focused" : ""}" type="button" role="option" aria-selected="${sel}"${disabled} data-model-pick="${esc(m.name)}" data-swarm-id="${esc(swarmId)}" data-model-val="${esc(o.value)}" data-model-provider="${esc(o.provider || "")}" title="${esc(info?.blocked ? info.note : o.value || o.label)}"><span class="dd-chk">${sel ? "✓" : ""}</span><span class="trunc grow">${esc(o.label)}</span>${o.provider ? providerBadge(o.provider, m.harness) : ""}</button>`;
   }).join("");
 }
 
@@ -1979,19 +2058,22 @@ function renderModelControls(swarmId, m, live) {
       : canSwap ? "" : ` title="Only changeable when worker is waiting or stopped"`;
   const h = m.harness || "codex";
   const curModel = m.model || "";
-  const curProvider = normalizeProviderId(m.modelProvider);
-  const fullCurSlug = formatQualifiedModel(curModel, curProvider);
+  const curProvider = memberProvider(m);
+  const fullCurSlug = formatQualifiedModel(curModel, curProvider, h);
   const triggerLabel = fullCurSlug || (m.resolvedModel ? `Default (${m.resolvedModel})` : "Default model");
   const menuId = `model:${m.name}`;
   const isOpen = state.openMenu === menuId && !dis;
 
-  const customTip = h === "claude"
-    ? "Type any Claude model slug or alias (e.g. claude-opus-5-6, opus) and press Enter."
-    : "Custom slugs: hf/org/model[:backend], ollama/model, lmstudio/model, local/model";
+  const customTip = {
+    claude: "Enter a Claude model slug or alias such as claude-opus-5-6 or opus.",
+    gemini: "Enter a Gemini CLI model ID such as gemini-2.5-pro.",
+    codex: "Use gemini/<id>, google/<id>, hf/org/model[:backend], ollama/model, lmstudio/model or local/model. Changing providers starts a new thread.",
+  }[h] || "Enter a model ID or a provider/model slug.";
+  const placeholder = h === "gemini" ? "Filter or enter a Gemini model ID" : "Filter or enter a model slug";
 
   const modelMenu = isOpen
     ? `<div class="dd-menu model-menu" role="listbox" data-model-menu="${esc(m.name)}" data-swarm-id="${esc(swarmId)}">
-        <div class="dd-search-wrap"><input id="model-search-input" class="dd-search" type="text" autocomplete="off" value="${esc(state.modelSearch)}" placeholder="Filter or type slug (hf/..., claude-opus-5-6)…" aria-label="Search or enter custom model slug" data-model-search-worker="${esc(m.name)}" data-swarm-id="${esc(swarmId)}" /></div>
+        <div class="dd-search-wrap"><input id="model-search-input" class="dd-search" type="text" autocomplete="off" value="${esc(state.modelSearch)}" placeholder="${esc(placeholder)}" aria-label="Search or enter custom model slug" data-model-search-worker="${esc(m.name)}" data-swarm-id="${esc(swarmId)}" /></div>
         <div id="model-menu-list">${renderModelMenuOptions(swarmId, m, state.modelSearch)}</div>
         <div class="dd-hint">${esc(customTip)}</div>
       </div>`
@@ -2004,7 +2086,7 @@ function renderModelControls(swarmId, m, live) {
     ${modelMenu}
   </div>`;
 
-  const curEffort = m.effort || defaultEffortFor(h);
+  const curEffort = displayEffort(m);
   const efforts = getEffortOptions(h, fullCurSlug, m.resolvedModel, curEffort);
   const eOpts = efforts.map((lv) => `<option value="${esc(lv)}"${curEffort === lv ? " selected" : ""}>Effort: ${esc(lv)}</option>`);
 
@@ -2014,11 +2096,15 @@ function renderModelControls(swarmId, m, live) {
   } else if (canSwap && (m.lastError || isPolicyBlocked(m))) {
     hint = `<div class="hint-inline warn">Swapping model/provider${caps().resetThread ? " or resetting thread" : ""} after an error will reschedule on next wake.</div>`;
   }
+  if (!isOpen && h === "codex" && curProvider) {
+    const info = providerNotice(curProvider);
+    if (info) hint += `<div class="hint-inline warn">${esc(info.note)}</div>`;
+  }
 
   return `<div class="stack-sm">
     <div class="row">
       ${modelPicker}
-      <select class="ctrl-select xs" data-effort-swap="${esc(m.name)}" data-swarm-id="${esc(swarmId)}" aria-label="Reasoning effort"${dis}${title}>${eOpts.join("")}</select>
+      ${eOpts.length ? `<select class="ctrl-select xs" data-effort-swap="${esc(m.name)}" data-swarm-id="${esc(swarmId)}" aria-label="Reasoning effort"${dis}${title}>${eOpts.join("")}</select>` : ""}
       ${badge(m.sandbox || "read-only")}
       ${m.pure ? badge("Pure", "b-pure") : ""}
       ${m.workspace?.mode === "worktree" ? badge(m.autoWorktree ? `auto-wt · ${m.workspace.branch || "worktree"}` : (m.workspace.branch || "worktree"), "b-info") : ""}
@@ -2093,9 +2179,9 @@ function renderAgentsView(swarm) {
   if (ins.worker !== m.name) ins.worker = m.name;
 
   const rail = swarm.workers.map((w) => {
-    const mdl = `${w.resolvedModel || w.model || "default"} · ${w.effort || defaultEffortFor(w.harness)}`;
+    const mdl = modelSummary(w);
     return `<button class="rail-item ${w.name === m.name ? "active" : ""} ${w.killed ? "is-killed" : ""}" type="button" data-inspect="${esc(w.name)}">
-      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(w.killed ? "killed" : w.state || "waiting")}"></span><span class="rail-name trunc" title="@${esc(w.name)}">@${esc(w.name)}</span></div><span class="row nowrap rail-badges">${harnessBadge(w.harness)}${providerBadge(w.modelProvider)}${policyBadge(w)}${w.pure ? badge("P", "b-pure") : ""}${w.state === "working" ? badge("run", "b-info") : w.lastError ? badge("err", "b-err") : ""}</span></div>
+      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(w.killed ? "killed" : w.state || "waiting")}"></span><span class="rail-name trunc" title="@${esc(w.name)}">@${esc(w.name)}</span></div><span class="row nowrap rail-badges">${harnessBadge(w.harness)}${providerBadge(w.modelProvider, w.harness)}${policyBadge(w)}${w.pure ? badge("P", "b-pure") : ""}${w.state === "working" ? badge("run", "b-info") : w.lastError ? badge("err", "b-err") : ""}</span></div>
       <div class="muted mono trunc">${esc(mdl)}</div>
       <div class="muted trunc">${esc(w.lastError?.message || w.lastActivity || w.state)}</div>
     </button>`;
@@ -2169,7 +2255,7 @@ function renderAgentsView(swarm) {
     <aside class="agent-rail" aria-label="Worker list">${rail}</aside>
     <section class="inspector-pane">
       <div class="insp-head">
-        <div class="row between"><div class="row"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong>@${esc(m.name)}</strong>${harnessBadge(m.harness)}${providerBadge(m.modelProvider)}${policyBadge(m)}${stateBadge(m)}<span class="muted">T${esc(m.turns || 0)} · ${esc(tokStr)}</span></div><div class="row">${actions}</div></div>
+        <div class="row between"><div class="row"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong>@${esc(m.name)}</strong>${harnessBadge(m.harness)}${providerBadge(m.modelProvider, m.harness)}${policyBadge(m)}${stateBadge(m)}<span class="muted">T${esc(m.turns || 0)} · ${esc(tokStr)}</span></div><div class="row">${actions}</div></div>
         ${renderModelControls(swarmId, m, live)}
       </div>
       ${notices.join("")}

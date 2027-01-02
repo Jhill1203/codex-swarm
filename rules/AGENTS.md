@@ -1,17 +1,19 @@
-# Codex Swarm v0.8.1 · Multi-Harness Zero-DAG Swarm
+# Codex Swarm v0.8.2 · Multi-Harness Zero-DAG Swarm
 
-Use `codex-swarm` MCP tools (`codex_swarm`, `codex_worker_add`, `codex_worker_control`, `codex_swarm_ops`, `codex_post_message`, `codex_read_board`, `codex_swarm_wait`, `codex_telemetry`, `codex_rules`, `codex_swarm_dashboard`) across **Codex**, **Claude**, **Pi**, **OMP**, and **DSH**. Load the `codex-swarm` skill for multi-worker runs.
+Load the `codex-swarm` skill for multi-worker runs. Use `codex_swarm`, `codex_worker_add`, `codex_worker_control`, `codex_swarm_ops`, `codex_post_message`, `codex_read_board`, `codex_swarm_wait`, `codex_telemetry`, `codex_rules` and `codex_swarm_dashboard`.
 
 ## Delegation, Routing & Providers
-- **Delegate, don't bypass**: keep edits/builds/tests/audits on workers; reuse one `contextId` per chat. `.budget.lock` caps slots `1–64` (`set_concurrency`; tiers `plus`:4, `pro100`:12, `pro200`:20, `pro500`/`unlimited`:24).
-- **Routing**: `invoke_subagent` (web/specs); `omp` (fast impl/audits, default `effort:"max"`); `claude` (verification, `claude-opus-5-6`/`opus`/`sonnet`); `codex` (shell debugging & HF/local providers); `pi` (lean RPC); `dsh` (DeepSeek). Non-`omp` harnesses default `effort:"medium"`.
-- **Codex providers**: `modelProvider` (`hf`/`ollama`/`lmstudio`/`local`) or prefixes (`hf/openai/gpt-oss-120b[:cerebras|:fireworks-ai]`, `ollama/<model>`); HF resolves `HF_TOKEN`/`HUGGINGFACE_HUB_TOKEN`/`~/.cache/huggingface/token`. Effort clamps `low`/`medium`/`high`; provider switches need `resetThread:true` or `reset_thread`.
+- Delegate edits, builds, tests and audits to workers. Reuse one `contextId` per chat. `.budget.lock` caps slots at 1–64 via `set_concurrency` (plus 4, pro100 12, pro200 20, pro500/unlimited 24).
+- Use `invoke_subagent` for web/specs, `omp` for implementation, `claude` for verification (`claude-opus-5-6`), `codex` for shell debugging, `pi` for lean RPC and `dsh` for DeepSeek. Effort defaults to `max` for OMP and `medium` elsewhere.
+- For Google Gemini CLI use `harness:"gemini"` with a raw model ID. Busy workers queue mentions. Override the executable via `CODEX_SWARM_GEMINI_BIN`.
+- For Codex use `harness:"codex"` with `modelProvider:"gemini"` (alias `google`) or `gemini/gemini-4-neon`. Supply `GEMINI_API_KEY` or `GOOGLE_API_KEY` via env only. Codex requires a Responses endpoint (`CODEX_SWARM_GEMINI_BASE_URL`).
+- Other Codex providers include `hf`, `ollama`, `lmstudio`, `local`. HF checks `HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, then `~/.cache/huggingface/token`. Custom providers clamp effort to `low`/`medium`/`high`. Switching needs `resetThread:true` or `reset_thread`.
 
 ## Safety, Recovery & Worktrees
-- **Worktrees**: concurrent Git writers auto-isolate; run `merge_check` -> `integrate{dryRun:true}` -> `integrate` before `kill`. `kill`/`delete` **retain** dirty/ahead worktrees unless `discard:true`; clean with `prune_worktrees`. `delete` requires explicit `swarmId`.
-- **Recovery & pure**: on `policy_blocked` (`cyberPolicy`), call `reset_thread` (keeps worktree/board/transcript). Hard quota fails fast (0 retries). `pure:true` is one-shot.
+- Concurrent Git writers auto-isolate. Run `merge_check` -> `integrate{dryRun:true}` -> `integrate` before `kill`. `kill`/`delete` retain dirty/ahead worktrees unless `discard:true`. Clean with `prune_worktrees`. `delete` requires explicit `swarmId`.
+- On `policy_blocked` (`cyberPolicy`), call `reset_thread` to keep the worktree, board and transcript. Hard quota gets zero retries. `pure:true` is one-shot.
 
 ## Board, Federation, Tokens & Rules
-- `@mentions` are wake doorbells (code spans ignored); cite `#seq`, park on `codex_swarm_wait{since}`, close with `[done] <summary>` (no `@`). Use opt-in `compact:true`, `maxTotalBytes`, or `wakeupContext:"triggers"` on large swarms.
-- **Antigravity federation**: read-only on `.system_generated/swarm/` (`link_native`/`sync_native` for `@codex:`; `pull_native_outbox` -> native `post_message` -> `ack_native_outbox` for `@agy:`).
-- **Custom rules**: persist user rules in `rules/AGENTS.local.md` via `codex_rules{action:"add"}` (`## Worker Rules` applies to non-pure workers only).
+- `@mentions` outside code wake peers. Cite `#seq`, park on `codex_swarm_wait{since}`, close with `[done] <summary>` (no `@`). Use `compact:true`, `maxTotalBytes` or `wakeupContext:"triggers"` on large swarms.
+- Keep Antigravity's `.system_generated/swarm/` read-only. Use `link_native`/`sync_native` for `@codex:` and `pull_native_outbox` -> native `post_message` -> `ack_native_outbox` for `@agy:`.
+- Save user rules in `rules/AGENTS.local.md` via `codex_rules{action:"add"}`. `## Worker Rules` applies to non-pure workers only.
