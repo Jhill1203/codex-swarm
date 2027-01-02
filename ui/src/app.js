@@ -1,6 +1,6 @@
 import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.8.0";
+const APP_VERSION = typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.8.1";
 
 let app = null;
 const seqs = { connect: 0, state: 0, detail: 0, rules: 0, telemetry: 0 };
@@ -1392,6 +1392,78 @@ function renderBarBreakdown(title, map, cls = "") {
   return `<div class="card"><div class="section-label">${esc(title)}</div><div class="bar-list">${rows}</div></div>`;
 }
 
+function renderTopTokenConsumers(consumers) {
+  if (!Array.isArray(consumers) || !consumers.length) return "";
+  const knownSwarms = new Set((state.data?.swarms || []).map((sw) => sw.swarmId));
+  const normalized = consumers.slice(0, 5).map((item) => {
+    const workerName = String(item?.workerName || item?.worker || item?.name || "unknown");
+    const swarmId = String(item?.swarmId || "");
+    const turns = Number(item?.turns || 0);
+    const input = Number(item?.inputTokens || 0);
+    const cached = Number(item?.cachedInputTokens ?? item?.cachedTokens ?? 0);
+    const cacheWrite = Number(item?.cacheCreationTokens || 0);
+    const uncached = Number(item?.uncachedInputTokens ?? Math.max(0, input - cached));
+    const output = Number(item?.outputTokens || 0);
+    const reasoning = Number(item?.reasoningTokens || 0);
+    const rawBurn = item?.billableTokens ?? item?.uncachedPlusOutput ?? item?.score;
+    const burn = Number.isFinite(Number(rawBurn)) ? Number(rawBurn) : (uncached + output);
+    const harness = item?.harness ? harnessBadge(item.harness) : "";
+    return { workerName, swarmId, turns, input, cached, cacheWrite, uncached, output, reasoning, burn, harness };
+  });
+  const maxBurn = Math.max(1, ...normalized.map((c) => c.burn));
+  const rows = normalized.map((c) => {
+    const pct = Math.max(2, Math.round((c.burn / maxBurn) * 100));
+    const nameHtml = c.swarmId && knownSwarms.has(c.swarmId)
+      ? `<button class="btn-link" type="button" data-jump-swarm="${esc(c.swarmId)}" data-jump-worker="${esc(c.workerName)}">@${esc(c.workerName)}</button>`
+      : `<strong>@${esc(c.workerName)}</strong>`;
+    const parts = [
+      `uncached ${fmtNum(c.uncached)}`,
+      `out ${fmtNum(c.output)}`,
+      `in ${fmtNum(c.input)}`,
+      c.cached > 0 ? `cached ${fmtNum(c.cached)}` : "",
+      c.cacheWrite > 0 ? `write ${fmtNum(c.cacheWrite)}` : "",
+      c.reasoning > 0 ? `reasoning ${fmtNum(c.reasoning)}` : "",
+      c.turns > 0 ? `${c.turns} turn${c.turns === 1 ? "" : "s"}` : "",
+    ].filter(Boolean);
+    return `<div class="consumer-row">
+      <div class="row between nowrap">
+        <div class="row nowrap grow">${nameHtml}${c.harness}${c.swarmId ? `<span class="muted mono trunc">${esc(c.swarmId)}</span>` : ""}</div>
+        <span class="mono"><strong>${esc(fmtNum(c.burn))}</strong> <span class="muted">uncached+out</span></span>
+      </div>
+      <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+      <div class="consumer-metrics mono">${parts.map((p) => `<span>${esc(p)}</span>`).join("")}</div>
+    </div>`;
+  }).join("");
+  return `<div class="card"><div class="row between"><span class="section-label">Top Token Consumers (Uncached + Output)</span><span class="muted">Top ${normalized.length}</span></div><div class="consumer-list">${rows}</div></div>`;
+}
+
+function renderFailedOrPausedBanner(fp) {
+  if (!fp || typeof fp !== "object") return "";
+  const turns = Number(fp.turns || 0);
+  if (turns <= 0) return "";
+  const input = Number(fp.inputTokens || 0);
+  const cached = Number(fp.cachedInputTokens ?? fp.cachedTokens ?? 0);
+  const cacheWrite = Number(fp.cacheCreationTokens || 0);
+  const uncached = Number(fp.uncachedInputTokens ?? Math.max(0, input - cached));
+  const output = Number(fp.outputTokens || 0);
+  const reasoning = Number(fp.reasoningTokens || 0);
+  const metrics = [
+    `in ${fmtNum(input)}`,
+    `cached ${fmtNum(cached)}`,
+    cacheWrite > 0 ? `cache write ${fmtNum(cacheWrite)}` : "",
+    `uncached ${fmtNum(uncached)}`,
+    `out ${fmtNum(output)}`,
+    reasoning > 0 ? `reasoning ${fmtNum(reasoning)}` : "",
+  ].filter(Boolean);
+  return `<div class="card">
+    <div class="row between">
+      <span class="section-label">Failed / Paused Turn Usage</span>
+      ${badge(`${fmtNum(turns)} turn${turns === 1 ? "" : "s"}`, "b-warn")}
+    </div>
+    <div class="consumer-metrics mono mt">${metrics.map((m) => `<span>${esc(m)}</span>`).join("")}</div>
+  </div>`;
+}
+
 function renderTelemetryView() {
   if (!caps().telemetry) {
     return `<div class="scroll-pane">${emptyBox("Telemetry Unavailable", "The connected MCP server (v0.7.1) does not expose app_get_telemetry. Upgrade to v0.8 to view telemetry here.")}</div>`;
@@ -1420,20 +1492,48 @@ function renderTelemetryView() {
 
   const c = s.counts || {};
   const tok = s.tokens || {};
+  const totals = s.totals || {};
   const lat = s.latencyMs || {};
   const disk = s.disk || {};
   const outcomes = s.outcomes || {};
   const succeeded = Number(outcomes.succeeded || 0);
   const turns = Number(c.turns || 0);
   const successRate = turns > 0 ? `${((succeeded / turns) * 100).toFixed(1)}%` : "—";
-  const cacheRate = tok.cacheHitRate != null ? `${(tok.cacheHitRate * 100).toFixed(1)}%` : "—";
+  const rawCacheRate = tok.cacheHitRate ?? totals.cacheHitRate ?? null;
+  const cacheRate = rawCacheRate != null && Number.isFinite(Number(rawCacheRate)) ? `${(Number(rawCacheRate) * 100).toFixed(1)}%` : "—";
+  const cachedTokens = Number(tok.cachedTokens ?? tok.cachedInputTokens ?? totals.cachedInputTokens ?? 0);
+  const uncachedTokens = Number(tok.uncachedInputTokens ?? totals.uncachedInputTokens ?? Math.max(0, Number(tok.inputTokens || 0) - cachedTokens));
+  const cacheCreationTokens = Number(tok.cacheCreationTokens ?? totals.cacheCreationTokens ?? 0);
+  const avgPromptBytes = totals.avgPromptBytes ?? s.prompts?.avgBytes ?? s.avgPromptBytes ?? null;
+  const maxPromptBytes = totals.maxPromptBytes ?? s.prompts?.maxBytes ?? s.maxPromptBytes ?? null;
+  const fp = s.failedOrPausedUsage && typeof s.failedOrPausedUsage === "object" ? s.failedOrPausedUsage : null;
   const policyCount = Number(s.policyBlocked ?? s.errorKinds?.policy_blocked ?? 0);
+
+  const cacheSub = [
+    `cached ${fmtNum(cachedTokens)}`,
+    `uncached ${fmtNum(uncachedTokens)}`,
+    cacheCreationTokens > 0 ? `write ${fmtNum(cacheCreationTokens)}` : "",
+  ].filter(Boolean).join(" · ");
+
+  const promptCard = (avgPromptBytes != null || maxPromptBytes != null)
+    ? `<div class="kpi-card"><span class="kpi-label">Prompt Size</span><span class="kpi-val">${esc(avgPromptBytes != null ? fmtBytes(avgPromptBytes) : fmtBytes(maxPromptBytes))}</span><span class="kpi-sub">${esc(avgPromptBytes != null ? `avg · max ${maxPromptBytes != null ? fmtBytes(maxPromptBytes) : "—"}` : "max prompt")}</span></div>`
+    : "";
+
+  const fpTurns = fp ? Number(fp.turns || 0) : 0;
+  const fpUncached = fp ? Number(fp.uncachedInputTokens || 0) : 0;
+  const fpOut = fp ? Number(fp.outputTokens || 0) : 0;
+  const fpWrite = fp ? Number(fp.cacheCreationTokens || 0) : 0;
+  const failedPausedCard = fp
+    ? `<div class="kpi-card" title="Failed or paused turn token burn: in ${esc(fmtNum(fp.inputTokens || 0))}, cached ${esc(fmtNum(fp.cachedInputTokens ?? fp.cachedTokens ?? 0))}, uncached ${esc(fmtNum(fpUncached))}, out ${esc(fmtNum(fpOut))}${fpWrite > 0 ? `, cache write ${esc(fmtNum(fpWrite))}` : ""}"><span class="kpi-label">Failed / Paused</span><span class="kpi-val ${fpTurns > 0 ? "warn" : "ok"}">${esc(fmtNum(fpTurns))} turn${fpTurns === 1 ? "" : "s"}</span><span class="kpi-sub">${fpTurns > 0 ? esc(`uncached ${fmtNum(fpUncached)} · out ${fmtNum(fpOut)}${fpWrite > 0 ? ` · write ${fmtNum(fpWrite)}` : ""}`) : "0 failed/paused burn"}</span></div>`
+    : "";
 
   const kpis = `<div class="kpi-grid">
     <div class="kpi-card"><span class="kpi-label">Turns</span><span class="kpi-val">${esc(fmtNum(turns))}</span><span class="kpi-sub">${esc(c.swarms || 0)} swarms · ${esc(c.workers || 0)} workers</span></div>
     <div class="kpi-card"><span class="kpi-label">Success Rate</span><span class="kpi-val">${esc(successRate)}</span><span class="kpi-sub">${esc(succeeded)} ok · ${esc(c.opErrors || 0)} op errs${policyCount ? ` · ${policyCount} policy` : ""}</span></div>
-    <div class="kpi-card"><span class="kpi-label">Cache Hit Rate</span><span class="kpi-val">${esc(cacheRate)}</span><span class="kpi-sub">cached ${esc(fmtNum(tok.cachedTokens || 0))} / uncached ${esc(fmtNum(tok.uncachedInputTokens || 0))}</span></div>
+    <div class="kpi-card"><span class="kpi-label">Cache Hit Rate</span><span class="kpi-val">${esc(cacheRate)}</span><span class="kpi-sub">${esc(cacheSub)}</span></div>
     <div class="kpi-card"><span class="kpi-label">Tokens (In / Out)</span><span class="kpi-val">${esc(fmtNum(tok.inputTokens || 0))} / ${esc(fmtNum(tok.outputTokens || 0))}</span><span class="kpi-sub">${tok.reasoningTokens ? `reasoning ${esc(fmtNum(tok.reasoningTokens))}` : `${esc(c.ops || 0)} MCP ops`}</span></div>
+    ${promptCard}
+    ${failedPausedCard}
     <div class="kpi-card"><span class="kpi-label">Latency (p50 / p90)</span><span class="kpi-val">${esc(fmtSec(lat.durationP50))} / ${esc(fmtSec(lat.durationP90))}</span><span class="kpi-sub">cold ${esc(fmtSec(lat.coldStartP50))} · queue ${esc(fmtSec(lat.queueDelayP50))}</span></div>
     <div class="kpi-card"><span class="kpi-label">Disk Footprint</span><span class="kpi-val">${esc(fmtBytes(disk.totalBytes))}</span><span class="kpi-sub">raw ${esc(fmtBytes(disk.rawEventsBytes))} (${esc(disk.rawEventsFiles || 0)}) · gz ${esc(fmtBytes(disk.gzEventsBytes))} (${esc(disk.gzEventsFiles || 0)})</span></div>
   </div>`;
@@ -1445,6 +1545,9 @@ function renderTelemetryView() {
   const anomaliesBanner = Array.isArray(s.anomalies) && s.anomalies.length
     ? `<div class="banner"><div class="banner-title">Anomalies (${s.anomalies.length})</div><div class="stack-sm">${s.anomalies.map((a) => `<div>• ${esc(a)}</div>`).join("")}</div></div>`
     : "";
+
+  const topConsumersCard = renderTopTokenConsumers(s.topTokenConsumers);
+  const failedPausedBanner = renderFailedOrPausedBanner(fp);
 
   const providerMap = s.providers || (s.providerTokens
     ? Object.fromEntries(Object.entries(s.providerTokens).map(([k, v]) => [k, v?.turns || 0]))
@@ -1461,7 +1564,7 @@ function renderTelemetryView() {
     ? renderBarBreakdown("Top MCP Error Messages", s.ops.errorMessages, "err")
     : "";
 
-  return `<div class="scroll-pane"><div class="stack">${head}${errHtml}${compactBanner}${anomaliesBanner}${kpis}${cols}${opErrs}</div></div>`;
+  return `<div class="scroll-pane"><div class="stack">${head}${errHtml}${compactBanner}${anomaliesBanner}${kpis}${topConsumersCard}${failedPausedBanner}${cols}${opErrs}</div></div>`;
 }
 
 // --- Readiness Strip (Harnesses & Providers) ---
