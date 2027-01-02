@@ -608,7 +608,7 @@ test("Atomic persistence leaves zero .tmp residue, recovers from corrupt primary
 
   bridge.link({ conversationId, fromSeq: 0 });
   // Trigger a second write so `.bak` is created with a valid snapshot
-  bridge.ackOutbox({ upToId: 0, ids: [99] });
+  bridge.ackOutbox({ upToId: 0 });
 
   // Zero leftover .tmp files in sessionDir
   const leftoverTmps = fs.readdirSync(sessionDir).filter((f) => f.endsWith(".tmp"));

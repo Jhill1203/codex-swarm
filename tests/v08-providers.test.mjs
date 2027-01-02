@@ -20,6 +20,7 @@ import {
 const ENV_KEYS = [
   "HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HF_HOME", "HF_BASE_URL",
   "GEMINI_API_KEY", "GOOGLE_API_KEY", "CODEX_SWARM_GEMINI_BASE_URL", "GEMINI_OPENAI_BASE_URL",
+  "XAI_API_KEY", "GROK_API_KEY", "CODEX_SWARM_XAI_BASE_URL", "XAI_BASE_URL",
   "OLLAMA_BASE_URL", "LMSTUDIO_BASE_URL", "LOCAL_LLM_BASE_URL", "LOCAL_LLM_API_KEY",
 ];
 let saved;
@@ -52,7 +53,7 @@ test("normalizeProviderId / isKnownProvider", () => {
   assert.equal(isKnownProvider("ollama"), true);
   assert.equal(isKnownProvider("mystery"), false);
   assert.equal(isKnownProvider(""), false);
-  assert.deepEqual(Object.keys(PROVIDERS).sort(), ["gemini", "hf", "lmstudio", "local", "ollama"]);
+  assert.deepEqual(Object.keys(PROVIDERS).sort(), ["gemini", "hf", "lmstudio", "local", "ollama", "xai"]);
 });
 
 test("getProvider reads env lazily", () => {
@@ -198,10 +199,11 @@ test("listProviderPresets", () => {
     "hf/openai/gpt-oss-120b", "hf/openai/gpt-oss-20b", "hf/openai/gpt-oss-120b:cerebras",
     "hf/openai/gpt-oss-120b:fireworks-ai", "hf/openai/gpt-oss-120b:together",
     "gemini/gemini-4-neon", "gemini/gemini-2.5-pro",
+    "xai/grok-4", "xai/grok-code-fast-1",
   ]) assert.ok(slugs.includes(s), s);
   for (const p of presets) {
     assert.equal(p.id, p.slug);
-    assert.ok(["hf", "gemini"].includes(p.modelProvider));
+    assert.ok(["hf", "gemini", "xai"].includes(p.modelProvider));
     assert.equal(p.slug, `${p.modelProvider}/${p.model}`);
     assert.equal(p.harness, "codex");
     assert.equal(p.isDefault, false);

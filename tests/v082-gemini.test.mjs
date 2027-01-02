@@ -841,7 +841,8 @@ for (const geminiReady of [false, true]) {
 
 test("MCP schemas distinguish Gemini harness and provider, stay compact and agree across worker adapters", () => {
   const visible = TOOLS.filter((tool) => !tool._meta?.ui?.visibility || tool._meta.ui.visibility.includes("model"));
-  assert.ok(bytes(visible) < 7200, `model-facing tools use ${bytes(visible)} bytes`);
+  // v0.8.4 adds storage, switching, wave barriers, integration previews and batch outbox tools.
+  assert.ok(bytes(visible) < 8600, `model-facing tools use ${bytes(visible)} bytes`);
   for (const tool of TOOLS) assert.ok(bytes(tool) < 4096, tool.name);
   const props = (name) => visible.find((tool) => tool.name === name).inputSchema.properties;
   const swarm = props("codex_swarm"), add = props("codex_worker_add"), control = props("codex_worker_control");

@@ -37,7 +37,10 @@ if (sessionDir && !argv.includes("--no-session")) {
 }
 
 if (process.env.MOCK_PI_RPC_LOG) {
-  fs.appendFileSync(process.env.MOCK_PI_RPC_LOG, JSON.stringify({ isOmp, argv, cwd: process.cwd(), sessionFile, resumeArg, modelArg, thinkingArg }) + "\n");
+  fs.appendFileSync(process.env.MOCK_PI_RPC_LOG, JSON.stringify({
+    isOmp, argv, cwd: process.cwd(), sessionFile, resumeArg, modelArg, thinkingArg,
+    internet: process.env.CODEX_SWARM_ALLOW_INTERNET ?? null, extraDirs: process.env.CODEX_SWARM_EXTRA_DIRS ?? null,
+  }) + "\n");
 }
 
 const registeredTools = new Map();

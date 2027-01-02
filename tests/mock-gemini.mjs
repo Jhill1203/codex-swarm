@@ -69,6 +69,7 @@ if (process.env.MOCK_GEMINI_LOG) {
     pid: process.pid, helperPid: helper?.pid ?? null,
     argv: argv.map((s) => containsKey(s) ? "[REDACTED]" : s), credentialInArgv: argv.some(containsKey),
     resume, session, model, approval: value("--approval-mode"), format: value("--output-format"),
+    internet: process.env.CODEX_SWARM_ALLOW_INTERNET ?? null,
     promptBytes: Buffer.byteLength(prompt), hasTail: prompt.includes("GEMINI_ASSIGNMENT_TAIL"),
     hasInstructions: /You are @[\w-]+, (?:a|an) /.test(prompt) || prompt.includes("QA_INSTRUCTIONS"),
     hasNestedRule: prompt.includes("GEMINI_FIXTURE_RULE"),

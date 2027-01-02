@@ -333,6 +333,7 @@ test("3. live-owner PID fencing (owner.json), fail-closed atomic JSON + .bak rec
   // Fail-closed atomic JSON: corrupt members.json with .bak recovers cleanly
   store3.updateMember(session.swarmId, "w1", { lastActivity: "snapshot-1" });
   store3.updateMember(session.swarmId, "w1", { lastActivity: "snapshot-2" });
+  store3.close();
   const membersFile = path.join(session.dir, "members.json");
   assert.ok(fs.existsSync(`${membersFile}.bak`), ".bak must be maintained on updates");
   fs.writeFileSync(membersFile, "{corrupt json!!!", "utf8");
@@ -341,6 +342,7 @@ test("3. live-owner PID fencing (owner.json), fail-closed atomic JSON + .bak rec
   onCleanup(t, () => store4.close());
   assert.ok(store4.sessions.get(session.swarmId).members.w1, "must recover members.json from .bak");
   assert.ok(fs.readdirSync(session.dir).some((f) => f.startsWith("members.json.corrupt-")), "forensic corrupt copy preserved");
+  store4.close();
 
   // Fail-closed when BOTH primary and .bak are missing/corrupt: refuses to overwrite corrupt file
   fs.writeFileSync(membersFile, "{completely broken", "utf8");

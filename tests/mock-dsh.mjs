@@ -40,7 +40,10 @@ const emit = (obj, noNewline = false) => process.stdout.write(JSON.stringify(obj
 if (process.env.MOCK_DSH_LOG) {
   fs.appendFileSync(
     process.env.MOCK_DSH_LOG,
-    JSON.stringify({ argv, cwd: process.cwd(), sessionId, resumeId, permissionMode, approvalPolicy, addDirs, patchEntries }) + "\n"
+    JSON.stringify({
+      argv, cwd: process.cwd(), sessionId, resumeId, permissionMode, approvalPolicy, addDirs, patchEntries,
+      internet: process.env.CODEX_SWARM_ALLOW_INTERNET ?? null, extraDirs: process.env.CODEX_SWARM_EXTRA_DIRS ?? null,
+    }) + "\n"
   );
 }
 
