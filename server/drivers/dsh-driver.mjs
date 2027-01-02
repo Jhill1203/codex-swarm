@@ -7,6 +7,7 @@ import {
   killProcessTree,
   normalizeEffortForHarness,
   resolveBinaryPlan,
+  accessEnv,
   scopedChildEnv,
   spawnResolved,
 } from "./index.mjs";
@@ -591,6 +592,8 @@ export class DshDriver {
     cwd,
     workspace,
     sandbox,
+    allowInternet,
+    extraDirs,
     model,
     modelProvider,
     effort,
@@ -626,7 +629,7 @@ export class DshDriver {
       bridgeSocketPath,
       bridgeToken,
     });
-    const additionalDirs = resolveWorktreeGitDirs(workspace, sandbox);
+    const additionalDirs = [...new Set([...resolveWorktreeGitDirs(workspace, sandbox), ...(extraDirs || [])])];
     const args = buildDshArgs({
       sandbox,
       resumeSessionId,
@@ -640,7 +643,7 @@ export class DshDriver {
         cwd,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
-        env: scopedChildEnv("dsh", extraEnv && typeof extraEnv === "object" ? extraEnv : null),
+        env: scopedChildEnv("dsh", { ...extraEnv, ...accessEnv({ allowInternet, extraDirs }) }),
       });
     } catch (err) {
       return {

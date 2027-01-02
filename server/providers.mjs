@@ -13,6 +13,15 @@ import { join } from "node:path";
 
 const WIRE_API = "responses";
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
+const XAI_BASE_URL = "https://api.x.ai/v1";
+export const GROK_MODELS = Object.freeze(["grok-4", "grok-4-fast", "grok-code-fast-1", "grok-3", "grok-3-mini"]);
+export const XAI_MODELS = GROK_MODELS;
+const API_KEYS = Object.freeze({
+  gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+  xai: ["XAI_API_KEY", "GROK_API_KEY"],
+});
+const STREAM_KEYS = [...API_KEYS.gemini, ...API_KEYS.xai];
+const PROVIDER_KEYS = [...STREAM_KEYS, "HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "LOCAL_LLM_API_KEY"];
 export const GEMINI_MODELS = Object.freeze([
   "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen",
   "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite",
@@ -51,12 +60,13 @@ function codedError(code, message) {
 // The endpoint is public configuration and appears in both RPC and argv.
 // Reject credential-bearing overrides before either path serializes them.
 export function validateProviderUrl(raw) {
-  if (typeof raw !== "string" || !/^https?:\/\/[^/\\?#\s]/i.test(raw) || /[\\#\s]/.test(raw)) return null;
+  // Reject the delimiters themselves, including an empty query or fragment.
+  // Gateways can use arbitrary parameter names for credentials.
+  if (typeof raw !== "string" || !/^https?:\/\/[^/\\?#\s]/i.test(raw) || /[\\?#\s]/.test(raw)) return null;
   let url;
   try { url = new URL(raw); } catch { return null; }
   if (!url.hostname || url.username || url.password) return null;
-  if ([...url.searchParams.keys()].some((key) => /^(?:(?:api[_-]?)?key|(?:access[_-]?)?token)$/i.test(key))) return null;
-  for (const name of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "LOCAL_LLM_API_KEY"]) {
+  for (const name of PROVIDER_KEYS) {
     const value = envValue(name);
     if (value?.length >= 8 && (raw.includes(value) || raw.includes(encodeURIComponent(value)))) return null;
   }
@@ -71,8 +81,8 @@ function isGeminiChatEndpoint(baseUrl) {
 }
 
 /** Redact the credentials of this specific child even after the parent rotates its keys. */
-export function geminiRedactor(env, bridgeToken = null) {
-  const secrets = [...new Set([env.GEMINI_API_KEY, env.GOOGLE_API_KEY, bridgeToken].filter(Boolean))];
+export function providerRedactor(env, bridgeToken = null) {
+  const secrets = [...new Set([...STREAM_KEYS.map((key) => env[key]), bridgeToken].filter(Boolean))];
   secrets.sort((a, b) => b.length - a.length);
   const scrub = (value) => {
     if (typeof value !== "string") return value;
@@ -105,6 +115,8 @@ export function geminiRedactor(env, bridgeToken = null) {
   return scrub;
 }
 
+export const geminiRedactor = providerRedactor;
+
 // Built-in providers. Dynamic fields are getters so env is read at call time.
 export const PROVIDERS = Object.freeze({
   hf: Object.freeze({
@@ -132,6 +144,20 @@ export const PROVIDERS = Object.freeze({
     wireApi: WIRE_API,
     kind: "remote",
     optIn: false,
+  }),
+  xai: Object.freeze({
+    id: "xai",
+    name: "xAI (Grok)",
+    aliases: Object.freeze(["grok"]),
+    baseUrlEnv: "CODEX_SWARM_XAI_BASE_URL",
+    defaultBaseUrl: XAI_BASE_URL,
+    get baseUrl() { return validateProviderUrl(envValue(this.baseUrlEnv) || envValue("XAI_BASE_URL") || XAI_BASE_URL); },
+    get envKey() { return "XAI_API_KEY"; },
+    tokenRequired: true,
+    wireApi: WIRE_API,
+    kind: "remote",
+    optIn: false,
+    requiresResponsesGateway: false,
   }),
   ollama: Object.freeze({
     id: "ollama",
@@ -217,7 +243,7 @@ export function getProvider(id) {
   if (!isKnownProvider(id)) return null;
   const p = PROVIDERS[normalizeProviderId(id)];
   const baseUrl = validateProviderUrl(p.baseUrl);
-  if (!baseUrl) throw codedError("INVALID_PROVIDER_URL", `${p.name} requires an HTTP(S) base URL without credentials. Supply the API key via the environment.`);
+  if (!baseUrl) throw codedError("INVALID_PROVIDER_URL", `${p.name} requires an HTTP(S) base URL without credentials, a query or a fragment. Supply the API key via the environment.`);
   return {
     id: p.id,
     name: p.name,
@@ -226,6 +252,7 @@ export function getProvider(id) {
     wireApi: p.wireApi,
     kind: p.kind,
     optIn: p.optIn,
+    ...(p.id === "xai" ? { requiresResponsesGateway: false } : {}),
   };
 }
 
@@ -245,8 +272,8 @@ function readHfTokenFile() {
 
 // Internal: { value, source } without exposing anything else.
 function lookupToken(id) {
-  if (id === "gemini") {
-    for (const key of ["GEMINI_API_KEY", "GOOGLE_API_KEY"]) {
+  if (Object.hasOwn(API_KEYS, id)) {
+    for (const key of API_KEYS[id]) {
       const value = envValue(key);
       if (value) return { value, source: `env:${key}` };
     }
@@ -288,7 +315,7 @@ export function requireProviderReady(id) {
   const provider = getProvider(n);
   if (!provider) throw codedError("UNKNOWN_PROVIDER", `Unknown model provider: ${n}`);
   if (PROVIDERS[n].tokenRequired && !lookupToken(n).value) {
-    const keys = n === "gemini" ? "GEMINI_API_KEY or GOOGLE_API_KEY" : "HF_TOKEN or HUGGINGFACE_HUB_TOKEN";
+    const keys = API_KEYS[n]?.join(" or ") || "HF_TOKEN or HUGGINGFACE_HUB_TOKEN";
     throw codedError("MISSING_PROVIDER_TOKEN", `${provider.name} requires credentials. Set ${keys} before using this provider.`);
   }
 }
@@ -302,6 +329,8 @@ const MODEL_PREFIXES = [
   ["google/", "gemini"],
   ["ollama/", "ollama"],
   ["local/", "local"],
+  ["grok/", "xai"],
+  ["xai/", "xai"],
   ["hf/", "hf"],
   ["hf:", "hf"],
 ];
@@ -376,7 +405,8 @@ export function getProviderStatus() {
   return Object.values(PROVIDERS).map((p) => {
     const { source } = lookupToken(p.id);
     const tokenPresent = !!source;
-    const baseUrlOverridden = !!envValue(p.baseUrlEnv) || (p.id === "gemini" && !!envValue("GEMINI_OPENAI_BASE_URL"));
+    const baseUrlOverridden = !!envValue(p.baseUrlEnv) || (p.id === "gemini" && !!envValue("GEMINI_OPENAI_BASE_URL"))
+      || (p.id === "xai" && !!envValue("XAI_BASE_URL"));
     const baseUrl = validateProviderUrl(p.baseUrl);
     return {
       id: p.id,
@@ -387,6 +417,7 @@ export function getProviderStatus() {
       baseUrlOverridden,
       // A custom URL is a user-supplied gateway, not a successful API probe.
       ...(p.id === "gemini" ? { requiresResponsesGateway: isGeminiChatEndpoint(baseUrl) } : {}),
+      ...(p.id === "xai" ? { requiresResponsesGateway: false } : {}),
       envKey: p.envKey,
       configured: Boolean(baseUrl) && (!p.tokenRequired || tokenPresent),
       status: !baseUrl ? "invalid-url" : p.tokenRequired ? (tokenPresent ? "ready" : "no-token") : "opt-in",
@@ -432,6 +463,7 @@ export function listProviderPresets() {
   return [
     ...HF_PRESET_MODELS.map((row) => preset("hf", ...row)),
     ...GEMINI_MODELS.map((model) => preset("gemini", model, `${model} (Google Gemini)`, "Google Gemini via the Codex provider.")),
+    ...GROK_MODELS.map((model) => preset("xai", model, `${model} (xAI)`, "Grok via the xAI Responses API.")),
   ];
 }
 
@@ -440,12 +472,13 @@ const HF_TOKEN_PATTERN = /hf_[A-Za-z0-9]{20,}/g;
 /** Replace recognizable tokens and currently resolved provider secrets with [REDACTED]. */
 export function redactSecrets(text) {
   if (typeof text !== "string" || !text) return text;
-  let out = text.replace(HF_TOKEN_PATTERN, "[REDACTED]").replace(/AIza[A-Za-z0-9_-]{35}/g, "[REDACTED]");
+  let out = text.replace(HF_TOKEN_PATTERN, "[REDACTED]").replace(/AIza[A-Za-z0-9_-]{35}/g, "[REDACTED]")
+    .replace(/\bxai-[A-Za-z0-9_-]{24,}/g, "[REDACTED]");
   const secretValues = new Set();
   for (const id of ["hf", "local"]) {
     try { const v = lookupToken(id).value; if (v && v.length >= 4) secretValues.add(v); } catch {}
   }
-  for (const envKey of ["HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "LOCAL_LLM_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]) {
+  for (const envKey of PROVIDER_KEYS) {
     const v = envValue(envKey);
     if (v && v.length >= 4) secretValues.add(v);
   }

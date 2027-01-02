@@ -4,12 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { providerRedactor, redactSecrets } from "../providers.mjs";
 import { ClaudeDriver } from "./claude-driver.mjs";
 import { DshDriver } from "./dsh-driver.mjs";
 import { GeminiDriver } from "./gemini-driver.mjs";
+import { GrokDriver } from "./grok-driver.mjs";
 import { PiRpcDriver } from "./pi-rpc-driver.mjs";
 
-export const HARNESS_IDS = Object.freeze(["codex", "claude", "pi", "omp", "dsh", "gemini"]);
+export const HARNESS_IDS = Object.freeze(["codex", "claude", "pi", "omp", "dsh", "gemini", "grok"]);
 export const HARNESSES = HARNESS_IDS;
 
 export const HARNESS_META = Object.freeze({
@@ -19,6 +21,7 @@ export const HARNESS_META = Object.freeze({
   omp: { id: "omp", label: "OMP", bin: "omp", envBin: "OMP_BIN", supportsSteer: true },
   dsh: { id: "dsh", label: "DSH", bin: "dsh", envBin: "DSH_BIN", supportsSteer: false },
   gemini: { id: "gemini", label: "Gemini", bin: "gemini", envBin: "CODEX_SWARM_GEMINI_BIN", supportsSteer: false },
+  grok: { id: "grok", label: "Grok", bin: "grok", envBin: "CODEX_SWARM_GROK_BIN", supportsSteer: false },
 });
 
 const HARNESS_ALIASES = Object.freeze({
@@ -39,6 +42,8 @@ const HARNESS_ALIASES = Object.freeze({
   "deepseek-harness": "dsh",
   gemini: "gemini",
   "gemini-cli": "gemini",
+  grok: "grok",
+  "grok-cli": "grok",
 });
 
 export function normalizeHarness(raw, fallback = "codex") {
@@ -56,6 +61,7 @@ export function createDriver(harness, opts = {}) {
   if (id === "claude") return new ClaudeDriver(opts);
   if (id === "dsh") return new DshDriver(opts);
   if (id === "gemini") return new GeminiDriver(opts);
+  if (id === "grok") return new GrokDriver(opts);
   if (id === "pi" || id === "omp") return new PiRpcDriver(id, opts);
   throw new Error("Codex is managed by the runtime, not an external driver.");
 }
@@ -394,8 +400,10 @@ export function spawnWillUseShell(planOrBin) {
  */
 export function spawnResolved(planOrBin, args = [], opts = {}) {
   const plan = toPlan(planOrBin);
-  const { windowsJob, ...options } = opts;
-  const launch = isWin() && windowsJob ? spawnWindowsJob : spawn;
+  const { windowsJob, watchSessions, ...options } = opts;
+  const launch = !isWin()
+    ? (cmd, argv, spawnOpts) => spawnPosixGroup(cmd, argv, spawnOpts, watchSessions)
+    : windowsJob ? spawnWindowsJob : spawn;
   const o = { windowsHide: true, ...options };
   const target = plan.path || plan.requested || plan.name;
   const argv = (args || []).map(String);
@@ -433,6 +441,99 @@ const WINDOWS_JOB_LAUNCHER = [
 
 const workerJobs = new WeakMap();
 let kernel32;
+
+// Natural exit, interruption and close can race. Keep a verified stop cached
+// so a later cleanup never signals a recycled PID. A failed stop is retryable.
+function trackWorkerJob(child, terminate) {
+  let pending;
+  const stop = (options = {}) => pending ??= terminate(options).catch(() => false).then((ok) => {
+    if (!ok) pending = null;
+    return ok;
+  });
+  workerJobs.set(child, stop);
+  // Descendants can keep the stdio pipes open after the leader exits. Start
+  // teardown on exit, before the ChildProcess can emit close.
+  child.once("exit", () => { void stop(); });
+  child.once("error", () => { void stop(); });
+  return () => Boolean(pending);
+}
+
+// Grok starts terminal and MCP tools in separate sessions. An inherited
+// pipe stays open if the CLI crashes and those tools outlive its group.
+// Grok uses fd 3 for shell control. Keep the extra descriptor clear of it.
+const SESSION_FD = 9;
+
+function watchChildSessions(child) {
+  const pipe = child.stdio[SESSION_FD];
+  pipe.on("error", () => {});
+  pipe.resume();
+  const descriptor = (pid) => {
+    try { return fs.statSync(`/proc/${pid}/fd/${SESSION_FD}`); } catch { return null; }
+  };
+  const marker = process.platform === "linux" ? descriptor(child.pid) : null;
+  const ownsPipe = (pid) => {
+    const stat = descriptor(pid);
+    return stat?.isSocket() && stat.ino === marker.ino && stat.dev === marker.dev;
+  };
+  return {
+    get open() { return !pipe.readableEnded && !pipe.destroyed; },
+    // Only scan on escalation. Match the child end of this private socket,
+    // even when a new session has already been reparented. If identification
+    // fails, the open pipe still prevents a successful stop.
+    collect(groups) {
+      if (!marker?.isSocket() || !this.open) return;
+      for (const pid of fs.readdirSync("/proc")) {
+        if (!/^[1-9]\d*$/.test(pid) || !ownsPipe(pid)) continue;
+        let stat;
+        try { stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8"); } catch { continue; }
+        // /proc/PID/stat begins with pid, (comm), state, ppid, pgrp.
+        const group = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]);
+        if (Number.isSafeInteger(group) && group > 1 && group !== process.pid && ownsPipe(pid)) groups.add(group);
+      }
+    },
+  };
+}
+
+function spawnPosixGroup(command, args, options, watchSessions) {
+  const opts = { ...options, detached: true };
+  if (watchSessions) {
+    opts.stdio = [...options.stdio, ...Array(SESSION_FD - options.stdio.length).fill("ignore"), "pipe"];
+  }
+  const child = spawn(command, args, opts);
+  const pid = child.pid;
+  // Only a successfully spawned session leader gives us an owned group.
+  // Never pass 0 or -1 to kill, even on a failed spawn.
+  if (Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid) {
+    const groups = new Set([pid]);
+    const sessions = watchSessions ? watchChildSessions(child) : null;
+    trackWorkerJob(child, async ({ signal = "SIGTERM", graceMs = 1500, hardMs = 5000 }) => {
+      const signalGroups = (sig) => {
+        for (const group of groups) {
+          try { process.kill(-group, sig); }
+          catch (error) {
+            if (error.code !== "ESRCH") throw error;
+            groups.delete(group);
+          }
+        }
+      };
+      const waitForGroups = async (ms) => {
+        const deadline = Date.now() + Math.max(0, ms);
+        for (;;) {
+          for (const group of groups) if (pidGone(-group)) groups.delete(group);
+          if (!groups.size && !sessions?.open) return true;
+          if (Date.now() >= deadline) return false;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      };
+      signalGroups(signal);
+      if (await waitForGroups(graceMs)) return true;
+      sessions?.collect(groups);
+      signalGroups("SIGKILL");
+      return waitForGroups(hardMs);
+    });
+  }
+  return child;
+}
 
 function createWindowsJob() {
   const ffi = process.getBuiltinModule?.("node:ffi");
@@ -538,7 +639,7 @@ while ($null -ne ($line = [Console]::ReadLine())) {
 `;
 
 function createPowerShellJob() {
-  let host, ready, lines;
+  let host, ready, lines, closed;
   const receive = async (request, timeout) => {
     if (!host?.stdin.writable) return null;
     host.stdin.write(String(request) + "\n");
@@ -560,6 +661,7 @@ function createPowerShellJob() {
         windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
         env: Object.fromEntries(systemKeys.map((key) => [key, process.env[key]])),
       });
+      closed = new Promise((resolve) => host.once("close", resolve));
       host.on("error", () => host.stdout.destroy());
       host.stdin.on("error", () => {});
       lines = createInterface({ input: host.stdout })[Symbol.asyncIterator]();
@@ -571,7 +673,10 @@ function createPowerShellJob() {
     async stop(timeoutMs) {
       if (!ready) return true;
       try { await ready; } catch { return true; } // launch gate never opened
-      return await receive(timeoutMs, timeoutMs + 1000) === "stopped";
+      if (await receive(timeoutMs, timeoutMs + 1000) !== "stopped") return false;
+      // PowerShell still owns Add-Type scratch files until it has exited.
+      await closed;
+      return true;
     },
   };
 }
@@ -587,20 +692,12 @@ function spawnWindowsJob(command, args, options) {
     void job.stop(1000);
     throw error;
   }
-  let pending;
-  const stop = (timeoutMs = 15_000) => pending ??= job.stop(timeoutMs).catch(() => false).then((ok) => {
-    if (!ok) pending = null; // keep the handle available for a cleanup retry
-    return ok;
-  });
-  workerJobs.set(launcher, stop);
-  // A normal root exit may also leave detached descendants holding pipes.
-  launcher.once("exit", () => { void stop(); });
-  launcher.once("error", () => { void stop(); });
+  const stopping = trackWorkerJob(launcher, ({ hardMs = 15_000 }) => job.stop(hardMs));
   if (launcher.pid) {
     const release = () => {
       // Cancellation can arrive while the PowerShell owner is assigning the
       // Job. Leave the gate closed when a stop has already been requested.
-      if (pending || !launcher.connected) return;
+      if (stopping() || !launcher.connected) return;
       launcher.send({ command, args, verbatim }, (error) => {
         if (error && launcher.connected) launcher.disconnect();
       });
@@ -620,7 +717,7 @@ function spawnWindowsJob(command, args, options) {
   return launcher;
 }
 
-/** Wait for the owned Job even if the CLI and its immediate parent exited. */
+/** Wait for the owned Job or process group even after its leader exited. */
 export function finishWorkerJob(child) {
   return workerJobs.get(child)?.() ?? Promise.resolve(true);
 }
@@ -703,7 +800,7 @@ async function stopWindowsTree(child, hardMs) {
 /** Resolve true only after termination has been verified. */
 export function killProcessTree(child, { graceMs = 1500, signal = "SIGINT", hardMs = isWin() ? 15_000 : 5000 } = {}) {
   const stopJob = workerJobs.get(child);
-  if (stopJob) return stopJob(hardMs);
+  if (stopJob) return stopJob({ graceMs, signal, hardMs });
   if (!child?.pid) return Promise.resolve(true);
   if (!Number.isSafeInteger(child.pid) || child.pid <= 0 || child.pid === process.pid) return Promise.resolve(false);
   if (isWin()) return stopWindowsTree(child, Math.max(0, graceMs) + hardMs).catch(() => false);
@@ -791,6 +888,334 @@ export function createJsonlParser(onMessage, { maxBuffer = 16 * 1024 * 1024, onE
   };
 }
 
+const isRecord = (value) => value != null && typeof value === "object" && !Array.isArray(value);
+
+export function normalizeCliUsage(stats) {
+  if (!isRecord(stats)) return null;
+  const count = (value) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0;
+  const inputTokens = count(stats.input_tokens ?? stats.inputTokens ?? stats.prompt_tokens ?? stats.promptTokens ?? stats.input);
+  const outputTokens = count(stats.output_tokens ?? stats.outputTokens ?? stats.completion_tokens ?? stats.completionTokens ?? stats.output);
+  return {
+    inputTokens, outputTokens,
+    cachedInputTokens: count(stats.cached ?? stats.cached_input_tokens ?? stats.cachedInputTokens ?? stats.cache_read_input_tokens ?? stats.input_tokens_details?.cached_tokens),
+    cacheCreationTokens: count(stats.cache_creation_input_tokens ?? stats.cache_write_input_tokens ?? stats.cacheCreationTokens ?? stats.cache_creation_tokens),
+    reasoningOutputTokens: count(stats.thoughts ?? stats.reasoning_tokens ?? stats.reasoningOutputTokens ?? stats.reasoningTokens ?? stats.output_tokens_details?.reasoning_tokens),
+    totalTokens: count(stats.total_tokens ?? stats.totalTokens) || inputTokens + outputTokens,
+  };
+}
+
+function cliError(value, label) {
+  const detail = value?.error ?? value;
+  const message = redactSecrets(String(detail?.message || value?.message || (typeof detail === "string" && detail) || label + " turn failed"));
+  const hint = [detail?.code, detail?.type, value?.code, value?.status, message].join(" ");
+  let info;
+  if (/safety|blocked by policy|policy[_ -]?(?:blocked|violation)|prohibited[_ ]content|cyber[_ ]?policy/i.test(hint)) info = "safetyPolicy";
+  else if (/auth[_ -]?(?:error|failed)|api[_ -]?key|unauthenticated|unauthorized|authentication|permission[_ ]denied|not logged in|\b40[13]\b/i.test(hint)) info = "authentication_error";
+  else if (/daily|per day|insufficient[_ ]quota|usage limit|out of credits/i.test(hint)) info = "usageLimitExceeded";
+  else if (/rate[_ -]?limit|too many requests|per minute|per second|retry (?:in|after)/i.test(hint)) info = "rateLimitExceeded";
+  else if (/quota|billing|usage cap|insufficient[_ -]?(?:balance|credits)/i.test(hint)) info = "usageLimitExceeded";
+  else if (/resource[_ ]exhausted|\b429\b/i.test(hint)) info = "rateLimitExceeded";
+  else if (/\b50[0234]\b|unavailable|overloaded/i.test(hint)) info = "serverOverloaded";
+  return { message, ...(info ? { code: info, codexErrorInfo: info } : {}) };
+}
+
+function toolItem(id, name, args) {
+  const kind = name.toLowerCase();
+  const ids = { id, itemId: id, toolCallId: id };
+  if (["run_shell_command", "run_terminal_cmd", "run_terminal_command", "shell_command", "shell", "bash", "exec_command", "terminal"].includes(kind)) {
+    return { ...ids, type: "commandExecution", command: String(args.command ?? args.cmd ?? "") };
+  }
+  if (["write_file", "replace", "edit_file", "edit", "write", "apply_patch"].includes(kind)) {
+    const file = args.file_path ?? args.path ?? args.filePath;
+    return { ...ids, type: "fileChange", changes: file ? [{ path: String(file), kind: "update" }] : [] };
+  }
+  return { ...ids, type: "dynamicToolCall", tool: name, arguments: args };
+}
+
+// Keep protocol parsing independent of process teardown. The CLI may send
+// multiple deltas, a full message snapshot, or a final line without a newline.
+function createTurnStream({ harness, label, createParser, onEvent, onAccepted, threadId, model, scrub }) {
+  const tools = new Map();
+  let nextId = 0;
+  let text = "";
+  let messageId = harness + "-0";
+  let messageCount = 0;
+  let pendingInit = null;
+  let deltas = scrub.stream();
+  const state = { threadId, resolvedModel: model, accepted: false, finalAnswer: "", usage: null, error: null, receivedResult: false };
+  const emit = (event) => onEvent?.(event);
+  // init only identifies a candidate session. A CLI can fail before it
+  // consumes the prompt, in which case the last confirmed session stays intact.
+  const confirmSession = () => {
+    if (!state.accepted || !pendingInit) return;
+    const { sessionId, model } = pendingInit;
+    pendingInit = null;
+    if (model) state.resolvedModel = model;
+    if (sessionId) {
+      state.threadId = sessionId;
+      emit({ type: "threadStarted", threadId: sessionId, model: state.resolvedModel });
+    } else if (model) emit({ type: "resolvedModel", model });
+  };
+  const accept = () => {
+    if (state.accepted) return;
+    state.accepted = true;
+    onAccepted?.();
+    confirmSession();
+  };
+  const emitDelta = (delta) => { if (delta) emit({ type: "delta", itemId: messageId, delta }); };
+  const flushMessage = (final) => {
+    emitDelta(deltas.flush());
+    if (text.trim()) {
+      const safe = scrub(text);
+      if (final) state.finalAnswer = safe;
+      emit({ type: "item", phase: "completed", item: {
+        id: messageId, type: "agentMessage", phase: final ? "final_answer" : "commentary", text: safe,
+      } });
+    }
+    text = "";
+    messageId = harness + "-" + (++messageCount);
+  };
+
+  const parser = createParser((msg) => {
+    if (!isRecord(msg) || state.receivedResult) return;
+    switch (msg.type) {
+      case "init": {
+        pendingInit = {
+          model: msg.model ? scrub(String(msg.model)) : null,
+          sessionId: msg.session_id ? scrub(String(msg.session_id)) : null,
+        };
+        confirmSession();
+        break;
+      }
+      case "message": {
+        if (msg.role === "user") { accept(); break; }
+        if (msg.role !== "assistant" || typeof msg.content !== "string" || !msg.content) break;
+        accept();
+        if (msg.delta === true) {
+          text += msg.content;
+          emitDelta(deltas.push(msg.content));
+        } else {
+          text = msg.content;
+          deltas = scrub.stream();
+        }
+        break;
+      }
+      case "tool_use": {
+        accept();
+        flushMessage(false);
+        const id = String(msg.tool_id ?? msg.id ?? ("tool-" + (++nextId)));
+        const params = msg.parameters ?? msg.args ?? msg.input ?? {};
+        const args = isRecord(params) ? JSON.parse(JSON.stringify(params, (_k, v) => typeof v === "string" ? scrub(v) : v)) : {};
+        const item = toolItem(scrub(id), scrub(String(msg.tool_name ?? msg.name ?? "tool")), args);
+        tools.set(id, item);
+        emit({ type: "item", phase: "started", item });
+        break;
+      }
+      case "tool_result": {
+        accept();
+        const id = String(msg.tool_id ?? msg.id ?? tools.keys().next().value ?? ("tool-" + (++nextId)));
+        const item = tools.get(id) || toolItem(scrub(id), String(msg.tool_name || "tool"), {});
+        tools.delete(id);
+        const success = !msg.error && !["error", "failed", "failure"].includes(msg.status);
+        const raw = msg.output ?? msg.error?.message ?? msg.error ?? "";
+        const output = scrub(typeof raw === "string" ? raw : JSON.stringify(raw));
+        const result = { ...item, success, status: success ? "completed" : "failed" };
+        if (item.type === "commandExecution") {
+          result.aggregatedOutput = output.slice(0, 4000);
+          result.exitCode = msg.exit_code ?? msg.exitCode ?? (success ? 0 : 1);
+        } else if (item.type === "dynamicToolCall") {
+          result.contentItems = [{ type: "text", text: output.slice(0, 400) }];
+        }
+        emit({ type: "item", phase: "completed", item: result });
+        break;
+      }
+      case "error":
+        if (!["warning", "warn", "info"].includes(msg.severity)) state.error = cliError(msg, label);
+        break;
+      case "result": {
+        state.receivedResult = true;
+        if (msg.error || ["failed", "error", "failure"].includes(msg.status)) {
+          if (msg.error || msg.message || !state.error) state.error = cliError(msg, label);
+        } else if (!state.error) accept();
+        state.usage = normalizeCliUsage(msg.stats);
+        if (state.usage) emit({ type: "usage", usage: state.usage, terminal: true });
+        if (!state.accepted) break;
+        if (typeof msg.response === "string" && msg.response.trim()) text = msg.response;
+        else if (typeof msg.result === "string" && msg.result.trim()) text = msg.result;
+        flushMessage(true);
+        break;
+      }
+    }
+  });
+  return { parser, state };
+}
+// A CLI protocol supplies its launch parameters and event decoder. The
+// launch gate, provisional session, redaction and verified stop are shared.
+export function createStreamingDriver({ harness, label, models, buildArgs, prepareSettings, prepareLaunch, parserFactory }) {
+  // Stdin-based CLIs use a single optional settings file. File-based CLIs
+  // can instead own all their temporary resources in one launch descriptor.
+  const prepare = prepareLaunch ?? ((options, env, input) => {
+    const args = buildArgs(options);
+    const settings = prepareSettings(options, env);
+    return { args, stdin: input, cleanup: () => cleanupTempFile(settings) };
+  });
+  function cleanupLaunch(entry) {
+    try {
+      entry.cleanup?.();
+      entry.cleanup = null;
+    } catch (error) {
+      // A surviving process can still hold a file open. Preserve the stop
+      // failure and its writer lease, then retry cleanup with the next stop.
+      if (!entry.killFailed) throw error;
+    }
+  }
+  return class StreamingCliDriver {
+    constructor(options = {}) {
+      this.harness = harness;
+      this.supportsSteer = false;
+      this.activeProcs = new Map();
+      this._binOpts = { explicit: options[harness + "Bin"], envVar: HARNESS_META[harness].envBin };
+      this._resolveBin();
+    }
+
+    _resolveBin() {
+      this.plan = resolveBinaryPlan(harness, this._binOpts);
+      this.bin = this.plan.path || this.plan.requested || harness;
+    }
+
+    listModels() {
+      return {
+        harness: this.harness, defaultModel: null, defaultLabel: "(CLI default)",
+        models: models.map((slug) => ({ slug, name: slug, isDefault: false, reasoningLevels: [] })),
+      };
+    }
+
+    steer() { return false; }
+
+    _stop(entry, { exited = false } = {}) {
+      if (entry.killPromise && !entry.killFailed) return entry.killPromise;
+      entry.killFailed = false;
+      const stop = exited ? finishWorkerJob(entry.child) : killProcessTree(entry.child);
+      entry.killPromise = stop.then((stopped) => {
+        if (stopped) return true;
+        entry.killFailed = true;
+        const error = new Error("Could not verify " + label + " process tree termination. Retry worker cleanup before reusing the workspace.");
+        error.code = "WORKER_TEARDOWN_FAILED";
+        entry.failTeardown(error);
+        throw error;
+      });
+      return entry.killPromise;
+    }
+
+    interrupt(workerKey) {
+      const entry = this.activeProcs.get(workerKey);
+      if (!entry) return Promise.resolve(false);
+      entry.interrupted = true;
+      // A pending launch sees interrupted before spawning. Let it finish
+      // preparing so close() cannot race creation of its temporary files.
+      if (!entry.child) return Promise.resolve(entry.preparing).then(() => true, () => true);
+      return this._stop(entry);
+    }
+
+    async cleanupWorker(workerKey) {
+      const entry = this.activeProcs.get(workerKey);
+      if (!entry) return;
+      try { await this.interrupt(workerKey); }
+      finally { cleanupLaunch(entry); }
+      if (entry.finished && this.activeProcs.get(workerKey) === entry) this.activeProcs.delete(workerKey);
+    }
+
+    async close() {
+      await Promise.all([...this.activeProcs.keys()].map((key) => this.cleanupWorker(key)));
+    }
+
+    async runTurn(options) {
+      const { workerKey, cwd, model = null, threadId = null, pure = false, modelReset = false,
+        prompt, instructions, bridgeToken, extraEnv, signal, onEvent, onAccepted } = options;
+      const resume = !pure && !modelReset && threadId ? threadId : null;
+      const fail = (error) => ({ status: "failed", error: cliError(error, label), threadId: resume, finalAnswer: "", usage: null });
+      const canceled = { status: "interrupted", error: null, threadId: resume, finalAnswer: "", usage: null };
+      if (signal?.aborted) return canceled;
+      if (this.activeProcs.has(workerKey)) return fail(label + " already has a live turn for this worker.");
+      this._resolveBin();
+      const plan = this.plan;
+      if (!plan.available) return fail(label + " CLI is not available: " + plan.reason);
+      const input = !resume && instructions ? instructions + "\n\n" + prompt : String(prompt ?? "");
+      const env = scopedChildEnv(harness, { ...extraEnv, ...accessEnv(options) });
+      const scrub = providerRedactor(env, bridgeToken);
+      const { parser, state } = createTurnStream({ harness, label, createParser: parserFactory || createJsonlParser, onEvent, onAccepted, threadId: resume, model, scrub });
+      const entry = { child: null, interrupted: false, killPromise: null, killFailed: false, finished: false };
+      this.activeProcs.set(workerKey, entry);
+      // runTurn awaits the same stop promise before it can release the worker.
+      const abort = () => { void this.interrupt(workerKey).catch(() => {}); };
+      try {
+        entry.preparing = Promise.resolve(prepare(options, env, input));
+        const launch = await entry.preparing;
+        entry.preparing = null;
+        entry.cleanup = launch.cleanup;
+        if (entry.interrupted || signal?.aborted) return canceled;
+        const child = spawnResolved(plan, launch.args, {
+          cwd, env, windowsJob: true, watchSessions: launch.watchSessions, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+        });
+        entry.child = child;
+        let stderr = "";
+        const diagnostics = scrub.stream();
+        let inputError = null;
+        const exited = new Promise((resolve) => {
+          entry.failTeardown = (error) => resolve({ error });
+          child.once("error", (error) => resolve({ error }));
+          // Surface an unverifiable stop even if a surviving process holds
+          // stdout open. Successful turns still drain through close.
+          child.once("exit", () => { void this._stop(entry, { exited: true }).catch(() => {}); });
+          child.once("close", (code, sig) => resolve({ code, sig }));
+        });
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+          if (entry.finished || (inputError && !state.accepted)) return;
+          try { parser.push(chunk); }
+          catch (error) {
+            state.error = cliError(error, label);
+            void this._stop(entry).catch(() => {});
+          }
+        });
+        child.stderr.on("data", (chunk) => { stderr = (stderr + diagnostics.push(chunk)).slice(-8000); });
+        child.stdin.on("error", (error) => { inputError = error; });
+        signal?.addEventListener("abort", abort, { once: true });
+        if (signal?.aborted) abort();
+        else child.stdin.end(launch.stdin);
+        const { code, sig, error } = await exited;
+        await (entry.killPromise || this._stop(entry, { exited: true }));
+        if (!inputError || state.accepted) parser.flush();
+        stderr += diagnostics.flush();
+        const interrupted = entry.interrupted || signal?.aborted;
+        if (!interrupted && !state.error && (error || code !== 0 || !state.receivedResult)) {
+          state.error = cliError(error || scrub(stderr.trim()) || inputError ||
+            (label + " exited without a successful result (exit " + (sig || code) + ")."), label);
+        }
+        if (state.error) state.error.message = scrub(state.error.message);
+        return {
+          status: interrupted ? "interrupted" : state.error ? "failed" : "completed",
+          error: interrupted ? null : state.error, threadId: state.threadId, resolvedModel: state.resolvedModel,
+          accepted: state.accepted, finalAnswer: state.finalAnswer, usage: state.usage,
+        };
+      } catch (error) {
+        if (error.code === "WORKER_TEARDOWN_FAILED") {
+          return { ...fail(error), error: { code: error.code, message: error.message } };
+        }
+        if (entry.child) await this.interrupt(workerKey);
+        return fail(scrub(error?.message || String(error)));
+      } finally {
+        signal?.removeEventListener("abort", abort);
+        entry.finished = true;
+        cleanupLaunch(entry);
+        // A failed tree stop keeps its handle for explicit cleanup/close retry.
+        if (!entry.killFailed && this.activeProcs.get(workerKey) === entry) this.activeProcs.delete(workerKey);
+      }
+    }
+  };
+}
+
 /** Prompt-size threshold above which instructions go through a temp file instead of argv. */
 export function promptFileThreshold() {
   return isWin() ? 4000 : 6000;
@@ -815,7 +1240,7 @@ const FOREIGN_PROVIDER_ENV = Object.freeze([
   "OPENAI_API_KEY", "OPENAI_ORG_ID", "OPENAI_ORGANIZATION", "OPENAI_PROJECT",
   "DEEPSEEK_API_KEY", "HF_TOKEN", "HUGGINGFACE_API_KEY", "HUGGINGFACE_HUB_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACEHUB_API_TOKEN",
   "LOCAL_LLM_API_KEY",
-  "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY",
+  "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY", "GROK_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY",
   "CEREBRAS_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY", "PERPLEXITY_API_KEY", "COHERE_API_KEY",
 ]);
 
@@ -828,6 +1253,14 @@ function canonicalEnvKey(key) {
   if (upper === "SYSTEMROOT") return "SystemRoot";
   if (upper === "COMSPEC") return "ComSpec";
   return upper;
+}
+
+/** JSON keeps paths with spaces, commas and platform delimiters intact. */
+export function accessEnv({ allowInternet, extraDirs } = {}) {
+  return {
+    CODEX_SWARM_ALLOW_INTERNET: allowInternet == null ? null : allowInternet ? "1" : "0",
+    CODEX_SWARM_EXTRA_DIRS: JSON.stringify(extraDirs ?? []),
+  };
 }
 
 /**
@@ -849,11 +1282,14 @@ export function scopedChildEnv(harness, extraEnv = null) {
       else env[key] = String(v);
     }
   }
-  if (harness === "gemini") {
+  if (harness === "gemini" || harness === "grok" || harness === "xai") {
     // Apply after the merge so a caller's extra provider env cannot reintroduce unrelated credentials.
+    const google = harness === "gemini";
+    const apiKey = google ? null : env.XAI_API_KEY?.trim() || env.GROK_API_KEY?.trim();
     for (const key of FOREIGN_PROVIDER_ENV) {
-      if (key !== "GEMINI_API_KEY" && key !== "GOOGLE_API_KEY") delete env[key];
+      if (!google || (key !== "GEMINI_API_KEY" && key !== "GOOGLE_API_KEY")) delete env[key];
     }
+    if (apiKey) env.XAI_API_KEY = apiKey;
     for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_SYSTEM_MD"]) delete env[key];
   }
   return env;

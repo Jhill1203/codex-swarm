@@ -11,6 +11,7 @@ import {
   normalizeEffortForHarness,
   promptFileThreshold,
   resolveBinaryPlan,
+  accessEnv,
   scopedChildEnv,
   spawnResolved,
   writeTempPromptFile,
@@ -752,6 +753,8 @@ export class PiRpcDriver {
     workerName,
     cwd,
     sandbox,
+    allowInternet,
+    extraDirs,
     model,
     modelProvider,
     effort,
@@ -849,7 +852,7 @@ export class PiRpcDriver {
           instructions,
           bridgeSocketPath,
           bridgeToken,
-          extraEnv,
+          extraEnv: { ...extraEnv, ...accessEnv({ allowInternet, extraDirs }) },
         }));
       } catch (err) {
         cleanup(null);

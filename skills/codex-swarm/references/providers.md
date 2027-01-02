@@ -4,14 +4,89 @@ Back to [SKILL.md](../SKILL.md).
 
 ## Multi-Harness Architectures (`harness`)
 
-All six harnesses share one `#seq` board, area channels, `.budget.lock` (1–64 global concurrency), automatic Git worktree isolation, peer ping-pong circuit breaker (`maxPeerWakes`, default 6), stall & hung-worker watchdog, Windows native executable/shim launcher & process-tree teardown (`windowsHide: true`, `taskkill /T /F`), and Telemetry v3.1.
+All seven harnesses share a `#seq` board, channels, `.budget.lock` (1–64 concurrent workers), automatic Git worktree isolation, a peer wake limit (`maxPeerWakes`, default 6), a watchdog and Telemetry v3.1. See [Internet and file access](tools-and-telemetry.md#internet-and-file-access) for how each harness handles `allowInternet`, `fileAccess` and `extraDirs`.
 
 - **`codex`** (default): persistent `codex app-server` v2 with in-process `dynamicTools` from `server/worker-tools-manifest.mjs` (or `codex exec --ephemeral --ignore-user-config --ignore-rules --disable hooks --disable memories --disable plugins` when `pure: true`). Supports custom `modelProvider` on both persistent and pure paths. `supportsSteer: true`.
+- **`grok`** runs a compatible Grok Build CLI with streaming JSON, a temporary TOML Board Bridge configuration and resumable sessions. See [Grok and xAI](#grok-and-xai) for the CLI requirements and the xAI provider for Codex.
 - **`gemini`** runs Google Gemini CLI headlessly with streaming JSON, a local MCP Board Bridge and resumable sessions. See [Google Gemini](#google-gemini) for the native CLI and Codex provider setups.
 - **`claude`**: `claude -p --input-format stream-json --output-format stream-json` with local Unix-socket / Windows named-pipe stdio MCP Board Bridge (`post_message`, `read_board`, `swarm`), `ENABLE_TOOL_SEARCH=false` for prompt-cache stability, foreign provider secret stripping (`OPENAI_API_KEY`, `HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, `LOCAL_LLM_API_KEY`, `DEEPSEEK_API_KEY`, etc.), awaited live stdin steering (`supportsSteer: true`), `--resume` + `--fork-session`, and pure mode (`--no-session-persistence --strict-mcp-config --disable-slash-commands`, plus `--bare` when `ANTHROPIC_API_KEY` is set).
 - **`pi`**: `pi --mode rpc` with `-e pi-board-ext.mjs` native board tools, live `steer`/`abort` (`supportsSteer: true`), `--session`/`--fork`, `--tools read,grep,find,ls` (+ board tools when non-pure) for `read-only`, and pure mode (`--no-session --no-extensions --no-mcp --no-skills --no-context-files --no-prompt-templates --no-approve`).
 - **`omp`**: `omp --mode=rpc --no-ui` with `-e pi-board-ext.mjs`, live `steer`/`abort` (`supportsSteer: true`), header-rewritten session-cloned fork (`parentSession`), `--tools=read,grep,glob` for `read-only`, default `effort: "max"`, and pure mode (`--no-session --no-extensions --no-skills --no-rules --no-context-files --no-lsp --no-pty`).
 - **`dsh`**: `dsh --profile headless --json --approval-policy never` with `--patch` overlay (`@deepseek-ai/dsh-mcp-client` Board Bridge + `agent-default-model`), `--permission-mode` + `--add-dir` for worktree `.git`, `--session-id` resume, `supportsSteer: false` (never counted in `steered`; queues cleanly through the peer breaker), no session fork, and pure mode (disables `agent-instructions`, `skill*`, and `session-persistence-jsonl`).
+
+## Grok and xAI
+
+Choose `harness: "grok"` to run Grok Build tools and sessions. Choose `harness: "codex"` with `modelProvider: "xai"` to use Codex tools with the xAI Responses API. Each route has its own executable, authentication and session history.
+
+| Route | Model for `codex_worker_add` | Discover models with `codex_swarm` |
+| --- | --- | --- |
+| Native Grok Build | Raw ID such as `grok-4` | `{ "action": "models", "harness": "grok" }` |
+| xAI via Codex | `xai/grok-4`, `grok/grok-4` or a raw ID with an explicit provider | `{ "action": "models", "modelProvider": "xai" }` |
+
+### xAI as a Codex model provider
+
+Set `XAI_API_KEY` in the swarm server's environment. If it is empty or absent, the server reads `GROK_API_KEY` and supplies the value to Codex as `XAI_API_KEY`. Keep keys out of prompts, URLs and command arguments. The launcher removes `HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY` and `DEEPSEEK_API_KEY` from the xAI child environment.
+
+For a persistent worker, send this example to `codex_worker_add`. Add `"pure": true` for a one-shot `codex exec` turn that reads JSONL from stdout.
+
+```json
+{
+  "name": "xai-review",
+  "harness": "codex",
+  "modelProvider": "xai",
+  "model": "grok-4",
+  "fileAccess": "read-only",
+  "allowInternet": false,
+  "brief": "Review the current diff for missing tests. Cite file and line numbers."
+}
+```
+
+- `grok` is an alias for `xai` in `modelProvider`. Both `xai/<id>` and `grok/<id>` select `xai` and pass the raw model ID. The plugin offers `grok-4` (fallback), `grok-4-fast`, `grok-code-fast-1`, `grok-3` and `grok-3-mini`. Custom IDs pass through. Confirm model availability with your account.
+- The server uses the first nonblank value of `CODEX_SWARM_XAI_BASE_URL` and `XAI_BASE_URL`, then defaults to `https://api.x.ai/v1`. Supply the API base URL without the trailing `/responses`. [xAI's Responses API](https://docs.x.ai/developers/rest-api-reference/inference/responses) accepts `/v1/responses` directly, so `requiresResponsesGateway: false`. Check Responses compatibility separately for a custom endpoint.
+- `detectProviders().xai` reports `invalid-url` for an invalid HTTP(S) base URL or a URL containing credentials, a query or a fragment. All providers reject these URLs before publishing status or building arguments. A valid xAI URL yields `no-token` without a key and `ready` with one. Only `ready` sets `configured: true`. Discovery makes no authenticated test request.
+- Change providers while the worker is idle. An existing Codex thread or pending fork needs `resetThread: true` or `reset_thread`. Validation happens before reset. Codex must report the requested provider on both the reply and its thread when starting, resuming or forking. The provider caps effort at `low`, `medium` or `high` after model resolution.
+
+### Native Grok Build CLI
+
+Install [Grok Build](https://github.com/xai-org/grok-build) and set `XAI_API_KEY` or its fallback `GROK_API_KEY` in the swarm server's environment. The launcher checks `CODEX_SWARM_GROK_BIN` before looking up `grok` on `PATH`. It passes the selected key as `XAI_API_KEY` and strips unrelated provider credentials. The private Grok home described below does not copy login credentials from `auth.json`.
+
+```json
+{
+  "name": "grok-review",
+  "harness": "grok",
+  "model": "grok-4",
+  "fileAccess": "read-only",
+  "allowInternet": false,
+  "brief": "Check the pagination tests for missing boundary cases and report your findings."
+}
+```
+
+**Prompts and sessions.** Each [headless turn](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md) runs `grok --output-format streaming-json --sandbox <profile> --permission-mode <mode> --prompt-file <turn-dir>/prompt.txt`. The driver writes UTF-8 text to a private file under `os.tmpdir()/codex-swarm-grok-<random>/` and closes stdin without sending any text. It adds `--model <id>` when specified. Fresh sessions prepend worker instructions. Follow-ups use `--resume <confirmed-id>` and send only the new prompt. A model reset or `reset_thread` starts fresh. A `pure: true` turn skips resume and Board Bridge registration.
+
+| File access | Internet | Base sandbox | `--permission-mode` |
+| --- | --- | --- | --- |
+| `read-only` | Any | `read-only` | `plan` |
+| `workspace-write` | `true` | `workspace` | `acceptEdits` |
+| `workspace-write` | `false` or unset | `strict` | `acceptEdits` |
+| `full` | `false` | `strict` | `acceptEdits` |
+| `full` | `true` or unset | `off` | `bypassPermissions` |
+
+`allowInternet: false` adds `--disable-web-search`. Grok 1.0.122 accepts `--add-dir` during parsing but rejects it at session creation. For extra writable directories under `workspace` or `strict`, the driver selects `--sandbox codex-swarm-<base>` and writes a [custom profile](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/18-sandbox.md#custom-profiles) in `<turn-dir>/sandbox.toml` with `extends` and literal `read_write` paths. On POSIX, sandboxed bridge turns also use this profile for the session store. On macOS, `strict` adds read access to the Node and bridge directories.
+
+**Windows limitation.** Grok 1.0.122 for Windows reports that it lacks OS sandbox enforcement. Its offline profiles set proxy variables for child processes. Use an isolated environment when you need enforced file or network boundaries on Windows. The Windows Job Object tracks process lifetime only.
+
+**Board Bridge configuration.** The driver sets `GROK_HOME=<turn-dir>` only in the child environment for a bridge or extra writable roots. It reads the original `$GROK_HOME/config.toml` (default `~/.grok/config.toml`), preserves other servers and settings, and writes `<turn-dir>/config.toml`. A regular worker gets an [MCP server](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/07-mcp-servers.md) named `[mcp_servers."codex-swarm-board"]`. Unless permissions are already bypassed, `--allow "MCPTool(codex-swarm-board__*)"` lets the worker use the board headlessly.
+
+- **Linux with `read-only` or `strict`** blocks Unix socket connections from child processes. Grok's built-in HTTP client uses `url = "http://127.0.0.1:<ephemeral-port>/mcp"` and a bearer token in the server's `Authorization` header. This per-turn listener forwards only board tools to the worker's authenticated bridge. It closes with the turn. Child network restrictions stay in place.
+- **All other profiles and platforms** use stdio. The MCP server runs `process.execPath` with `server/bridge-mcp.mjs` and receives `SWARM_BRIDGE_SOCK` and `SWARM_BRIDGE_TOKEN` in its `env`.
+
+The [configuration overlays](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/05-configuration.md#injecting-config-with-grok_config) `GROK_CONFIG` and `GROK_CONFIG_PATH` retain their restricted scope. Place other MCP servers in the original home config. A missing default config is allowed. An unreadable selected overlay, unsafe TOML merge or embedded API key stops startup.
+
+The private home retains local policy and trust files. Its `sessions` link (a junction on Windows) points to the original session store for resumable workers. On Linux, `strict` can warn that it skips a session link outside the private home. The custom profile explicitly grants the target directory so resume still works. Completion, launch failure and close remove the prompt and temporary home. The original config and workspace files stay unchanged.
+
+Shutdown checks the Windows Job Object or POSIX process group. Grok can start terminal and MCP processes in separate POSIX sessions, so the driver also waits for its inherited pipe to close. On Linux it can identify surviving groups through that pipe in `/proc` and stop them after the grace period. An unverified stop retains the writer lease for a cleanup retry.
+
+**Events and usage.** The driver redacts secrets across text chunks, keeps session IDs provisional until acceptance and pairs tool events by call ID. Both `run_terminal_cmd` and `run_terminal_command` count as commands. It processes the last event even without a trailing newline. Terminal `end` or `error` usage supersedes per-response updates. Grok's `input_tokens` excludes cache reads and writes, so the driver adds both to total input. Subtracting cache hits then counts new input and cache creation. Busy workers queue follow-ups (`supportsSteer: false`).
 
 ## Google Gemini
 
@@ -52,7 +127,7 @@ The worker's `sandbox` selects a [Gemini CLI approval mode](https://geminicli.co
 
 #### Board access and system settings
 
-For a non-pure worker, the driver reads the [Gemini CLI system settings](https://geminicli.com/docs/reference/configuration/#settings-files) before adding the Board Bridge. An explicit `GEMINI_CLI_SYSTEM_SETTINGS_PATH` selects the source file. When the variable is unset, the driver checks the platform default.
+The driver reads the [Gemini CLI system settings](https://geminicli.com/docs/reference/configuration/#settings-files) before preparing CLI access settings or adding the Board Bridge. An explicit `GEMINI_CLI_SYSTEM_SETTINGS_PATH` selects the source file. When the variable is unset, the driver checks the platform default.
 
 | Platform | Default system settings file |
 | --- | --- |
@@ -62,7 +137,9 @@ For a non-pure worker, the driver reads the [Gemini CLI system settings](https:/
 
 If the platform default is absent and no override is set, the driver starts with an empty settings object. **Startup fails closed** if an explicitly configured file is missing or if the selected file is unreadable or contains invalid JSON. Check the path and permissions for the account running the swarm. Use JSON objects for the settings and the optional `mcpServers` map.
 
-The driver preserves machine policies and other MCP servers in a private temporary copy under `os.tmpdir()`. It sets `mcpServers["codex-swarm-board"]` in that copy and points the child process's `GEMINI_CLI_SYSTEM_SETTINGS_PATH` at it. Gemini CLI launches `bridge-mcp.mjs` with `SWARM_BRIDGE_SOCK` and `SWARM_BRIDGE_TOKEN` in the bridge environment. The source file and `~/.gemini/settings.json` stay unchanged. The driver removes the temporary copy when the turn ends or the worker closes. Pure workers skip the bridge.
+The driver preserves machine policies and other MCP servers in a private temporary copy under `os.tmpdir()`. Regular workers receive `mcpServers["codex-swarm-board"]` in that copy. Gemini CLI launches `bridge-mcp.mjs` with `SWARM_BRIDGE_SOCK` and `SWARM_BRIDGE_TOKEN` in the bridge environment. Pure workers skip the bridge. Both modes accept `--include-directories` for extra paths and use `CODEX_SWARM_ALLOW_INTERNET` for an explicit internet preference. With `allowInternet: false` the driver adds `web_fetch` and `google_web_search` to `tools.exclude`.
+
+Only the child process's `GEMINI_CLI_SYSTEM_SETTINGS_PATH` points to the temporary copy. The source file and `~/.gemini/settings.json` stay unchanged. The driver removes the copy when the turn ends or the worker closes.
 
 #### Turn handling
 
@@ -169,6 +246,7 @@ Codex workers route through OpenAI Responses-compatible endpoints (`wire_api = "
 
 | Provider (`modelProvider`) | Aliases / Prefixes | Default Base URL (Env Override) | Auth & Default Model |
 | --- | --- | --- | --- |
+| [`xai`](#grok-and-xai) | `grok`, `xai/...`, `grok/...` | `https://api.x.ai/v1` (`CODEX_SWARM_XAI_BASE_URL` then `XAI_BASE_URL`) | `XAI_API_KEY` then `GROK_API_KEY`. Defaults to `grok-4`. |
 | [`gemini`](#google-gemini) | `google`, `gemini/...`, `google/...` | `https://generativelanguage.googleapis.com/v1beta/openai` (`CODEX_SWARM_GEMINI_BASE_URL` then `GEMINI_OPENAI_BASE_URL`). Verify Responses support. | `GEMINI_API_KEY` then `GOOGLE_API_KEY`. Defaults to `gemini-4-neon`. |
 | `hf` | `huggingface`, `hf/...`, `hf:...`, `huggingface/...`, `huggingface:...` | `https://router.huggingface.co/v1` (`HF_BASE_URL`) | Required remote token, resolved lazily: `HF_TOKEN` -> `HUGGINGFACE_HUB_TOKEN` -> `$HF_HOME/token` or `~/.cache/huggingface/token`. Default model when omitted: `openai/gpt-oss-120b`. |
 | `ollama` | `ollama/...` | `http://127.0.0.1:11434/v1` (`OLLAMA_BASE_URL`) | Local opt-in; no token required; explicit `model` required. |

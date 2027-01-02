@@ -97,6 +97,8 @@ function writeBridgeMcpConfig({ sessionDir, workerName, socketPath, token }) {
 
 function buildClaudeArgs({
   sandbox,
+  allowInternet,
+  extraDirs,
   model,
   effort,
   pure,
@@ -116,25 +118,26 @@ function buildClaudeArgs({
   ];
 
   // Sandbox / permission mapping
+  for (const dir of extraDirs || []) args.push("--add-dir", dir);
+  const denied = allowInternet === false ? ["WebFetch", "WebSearch"] : [];
   if (sandbox === "read-only") {
     // Use dontAsk + explicit read-only allowlist (plan mode blocks MCP board tools in Claude Code 2.1+).
     const allowed = ["Read", "Glob", "Grep", "LS"];
+    if (allowInternet === true) allowed.push("WebFetch", "WebSearch");
     if (!pure && mcpConfigPath) {
       allowed.push("mcp__swarm__post_message", "mcp__swarm__read_board", "mcp__swarm__swarm");
     }
     if (!pure) {
       allowed.push(...CLAUDE_MEM_READ_TOOLS);
     }
-    args.push(
-      "--permission-mode", "dontAsk",
-      "--disallowedTools", "Edit,Write,NotebookEdit,MultiEdit,Bash",
-      "--allowedTools", allowed.join(",")
-    );
+    denied.unshift("Edit", "Write", "NotebookEdit", "MultiEdit", "Bash");
+    args.push("--permission-mode", "dontAsk", "--allowedTools", allowed.join(","));
   } else if (sandbox === "danger-full-access") {
     args.push("--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions");
   } else {
     // workspace-write: allow edits + shell test/build execution without blocking headless -p runs.
     const allowed = ["Bash", "Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS"];
+    if (allowInternet === true) allowed.push("WebFetch", "WebSearch");
     if (!pure && mcpConfigPath) {
       allowed.push("mcp__swarm__post_message", "mcp__swarm__read_board", "mcp__swarm__swarm");
     }
@@ -143,6 +146,7 @@ function buildClaudeArgs({
     }
     args.push("--permission-mode", "acceptEdits", "--allowedTools", allowed.join(","));
   }
+  if (denied.length) args.push("--disallowedTools", denied.join(","));
 
   // Model & reasoning effort
   if (model) args.push("--model", String(model));
@@ -295,6 +299,8 @@ export class ClaudeDriver {
     workerName,
     cwd,
     sandbox,
+    allowInternet,
+    extraDirs,
     model,
     effort,
     pure,
@@ -350,6 +356,8 @@ export class ClaudeDriver {
 
       const args = buildClaudeArgs({
         sandbox,
+        allowInternet,
+        extraDirs,
         model,
         effort,
         pure,

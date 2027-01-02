@@ -1,6 +1,6 @@
 /**
  * Single canonical, deterministic manifest for worker board/swarm tool schemas.
- * Generates the Codex app-server dynamicTools adapter, the Claude/DSH/Gemini stdio MCP
+ * Generates the Codex app-server dynamicTools adapter, the Claude/DSH/Gemini/Grok stdio MCP
  * bridge adapter (bridge-mcp.mjs), and the Pi/OMP extension adapter (pi-board-ext.mjs)
  * from one source of truth with stable tool/key ordering to protect prompt-cache hit rates.
  */
@@ -31,6 +31,17 @@ export const HARNESS_SCHEMA = Object.freeze({ type: "string", enum: HARNESSES })
 export const MODEL_PROVIDER_SCHEMA = Object.freeze({
   type: "string",
   description: `Codex accepts ${Object.values(PROVIDERS).flatMap(({ id, aliases }) => [id, ...aliases]).join("|")}`,
+});
+
+// Use arrays throughout. Directory names can contain spaces and commas.
+export const FILE_ACCESS_SCHEMA = deepFreeze({ type: "string", enum: ["read-only", "workspace-write", "full"] });
+const DIRS = Object.freeze({ type: "array", items: S });
+export const WORKER_ACCESS_FIELDS = Object.freeze({
+  allowInternet: B, fileAccess: FILE_ACCESS_SCHEMA, allowFileAccess: B, extraDirs: DIRS, writableRoots: DIRS,
+});
+// Only the coordinator's title action sets defaults for future workers.
+export const SWARM_ACCESS_FIELDS = Object.freeze({
+  defaultAllowInternet: B, defaultFileAccess: FILE_ACCESS_SCHEMA, defaultExtraDirs: DIRS,
 });
 
 /**
@@ -77,7 +88,7 @@ export const WORKER_TOOL_SPECS = deepFreeze([
   {
     name: "swarm",
     label: "Swarm",
-    description: "Manage helpers, models and channels. Use harness=gemini for Gemini CLI or modelProvider=gemini for the Gemini API on Codex.",
+    description: "Manage helpers, models and channels. Native CLI harnesses include grok and gemini. Codex providers include xai and gemini. Set access on add.",
     inputSchema: {
       type: "object",
       properties: {
@@ -103,6 +114,7 @@ export const WORKER_TOOL_SPECS = deepFreeze([
         workspace: { type: "string", enum: [...WORKSPACE_ENUM] },
         effort: { type: "string", enum: [...EFFORT_ENUM] },
         sandbox: { type: "string", enum: [...SANDBOX_ENUM] },
+        ...WORKER_ACCESS_FIELDS,
         op: { type: "string", enum: [...CHANNEL_OP_ENUM] },
         fromSeq: I(1),
       },
