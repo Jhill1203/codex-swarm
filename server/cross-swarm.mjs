@@ -104,9 +104,13 @@ function capRelayPreviewChars(relayText, codexSeq, maxChars) {
   return { text: `${header}${clipped.text}${suffix}`, truncated: true };
 }
 
+function outboxRefetchStub({ id, relayText }) {
+  return { id, truncated: true, refetchId: id, totalBytes: utf8ByteLength(relayText) };
+}
+
 function buildTruncatedOutboxStub(entry, { maxPostChars, maxTotalBytes }) {
-  const { id, codexSeq, fromAgent, acked, relayText } = entry;
-  const bare = { id, truncated: true, refetchId: id, totalBytes: utf8ByteLength(relayText) };
+  const { codexSeq, fromAgent, acked, relayText } = entry;
+  const bare = outboxRefetchStub(entry);
   const metadata = { ...bare, codexSeq, fromAgent, acked };
   const preview = capRelayPreviewChars(relayText, codexSeq, Math.min(maxPostChars ?? 240, maxTotalBytes ?? Infinity)).text;
   const stub = { ...metadata, preview };
@@ -1695,8 +1699,17 @@ export class CrossSwarmBridge {
       throw makeError("Provide upToId and/or ids to acknowledge outbox entries.", "INVALID_ACK_ID");
     }
 
-    const { state: prev } = this.#readBridgeState(sessionDir);
     const outboxData = this.#readOutboxData(sessionDir);
+    if (validIds.length) {
+      // Check the whole batch against actual relay rows, including gaps below
+      // the head, before committing either the prefix or any sparse ACK.
+      const missing = new Set(validIds);
+      for (const { id } of outboxData.entries) missing.delete(id);
+      if (missing.size) {
+        throw makeError(`Unknown/nonexistent outbox id(s): ${[...missing].join(", ")}.`, "INVALID_ACK_ID");
+      }
+    }
+    const { state: prev } = this.#readBridgeState(sessionDir);
     const effectiveAck = this.#effectiveAckState(prev, outboxData);
     const nextUpTo = upToId !== undefined && upToId !== null
       ? Math.max(effectiveAck.ackedOutboxUpToId, upToId)
@@ -1737,4 +1750,71 @@ export class CrossSwarmBridge {
 
 export function buildNativeSwarmDashboardSummary(sessionDir, opts = {}) {
   return new CrossSwarmBridge(opts).getDashboardSummary(sessionDir);
+}
+
+/**
+ * Read one page without acknowledging anything. As in pullOutbox, the byte
+ * budget covers the JSON entries array. The sequential cursor stops at a
+ * stub, but complete relays after it can still be confirmed individually.
+ */
+export function batchPullAndFormatOutbox(sessionDir, {
+  afterId = 0, limit = 50, maxPostChars = 2000, maxTotalBytes = 8000,
+} = {}) {
+  const charCap = normalizePositiveInt(maxPostChars, "maxPostChars", "INVALID_MAX_POST_CHARS") ?? 2000;
+  const byteCap = normalizeJsonBudget(maxTotalBytes) ?? 8000;
+  // Select pending entries once. Budget the delivery format itself, so a
+  // large preview or repeated sender metadata cannot crowd out later relays.
+  const page = new CrossSwarmBridge().pullOutbox(sessionDir, { afterId, limit, compact: true, full: true });
+  const entries = [], refetchIds = [], confirmAckIds = [];
+  let nextAfterId = Number(afterId), renderedBytes = 2;
+  for (const { id, relayText } of page.entries) {
+    let row = { id, relayText };
+    let bytes = relayText.length > charCap ? Infinity : jsonBytes(row);
+    if (bytes + 2 > byteCap) {
+      row = outboxRefetchStub(row);
+      bytes = jsonBytes(row);
+    }
+    const cost = bytes + (entries.length ? 1 : 0);
+    if (renderedBytes + cost > byteCap) {
+      if (!entries.length) throw new RangeError("maxTotalBytes is too small for an outbox refetch stub. Increase maxTotalBytes.");
+      break; // Defer a row that fits on its own page intact.
+    }
+    entries.push(row);
+    renderedBytes += cost;
+    if (row.truncated) refetchIds.push(id);
+    else {
+      confirmAckIds.push(id);
+      if (!refetchIds.length) nextAfterId = id;
+    }
+  }
+  const droppedCount = page.entries.length - entries.length;
+  return {
+    ...page, entries, nextAfterId, renderedBytes, droppedCount, refetchIds, confirmAckIds,
+    truncatedCount: refetchIds.length,
+    hasMore: page.hasMore || droppedCount > 0 || refetchIds.length > 0,
+  };
+}
+
+/**
+ * Pass only IDs confirmed by the destination. An explicit upToId confirms
+ * the entire prefix, so never infer it from the last entry of a sparse page.
+ */
+export function ackOutboxSparse(sessionDir, { ids = [], upToId = null } = {}) {
+  return new CrossSwarmBridge().ackOutbox(sessionDir, { ids, upToId });
+}
+
+/** One line for getStatus, getDashboardSummary or syncInbound, without bodies. */
+export function formatFederationDigest(statusOrSync) {
+  const s = statusOrSync ?? {};
+  const fields = [s.linked ? "linked" : "unlinked"];
+  const add = (key, value) => {
+    if (Number.isSafeInteger(value) && value >= 0) fields.push(`${key}=${value}`);
+  };
+  add("cursor", s.inboundCursorSeq ?? s.link?.inboundCursorSeq);
+  add("head", s.nativeHead ?? s.nativeSnapshot?.head ?? s.head);
+  add("synced", s.syncedCount);
+  add("skipped", s.skippedCount);
+  add("pending", s.pendingOutboxCount ?? s.pendingOutbox);
+  if (s.hasMore) fields.push("hasMore=true");
+  return fields.join(" ");
 }

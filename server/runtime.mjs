@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   AppServerClient,
   assertThreadProvider,
   classifyTurnError,
+  codexAccessConfig,
   isRoutingGroupModel,
   listLocalModels,
   normalizeModelSelection,
@@ -25,7 +27,14 @@ import {
   validateChannel,
   validateName,
 } from "./board.mjs";
-import { CrossSwarmBridge, parseCrossSwarmMentions, readNativeSwarmSnapshot } from "./cross-swarm.mjs";
+import {
+  CrossSwarmBridge,
+  ackOutboxSparse,
+  batchPullAndFormatOutbox,
+  formatFederationDigest,
+  parseCrossSwarmMentions,
+  readNativeSwarmSnapshot,
+} from "./cross-swarm.mjs";
 import { createDriver, detectHarnesses, HARNESS_META, HARNESSES, normalizeEffortForHarness, normalizeHarness } from "./drivers/index.mjs";
 import {
   getMaxConcurrentConfig,
@@ -37,7 +46,7 @@ import {
 import {
   buildCodexProviderOptions,
   clampProviderEffort,
-  geminiRedactor,
+  providerRedactor,
   getProviderStatus,
   isKnownProvider,
   listProviderPresets,
@@ -49,9 +58,19 @@ import {
 } from "./providers.mjs";
 import { getCustomRules } from "./rules.mjs";
 import { CrossProcessSlotPool } from "./slot-lock.mjs";
+import {
+  checkDriveSelectionRequired,
+  defaultStorageConfigPath,
+  detectStorageDrives,
+  resolveEffectiveDataDir,
+  resolveEffectiveWorktreesDir,
+  writeStorageConfig,
+} from "./storage-config.mjs";
 import { compressEventsFile, recordRuntimeTurnTelemetry } from "./telemetry.mjs";
 import { getCodexDynamicTools } from "./worker-tools-manifest.mjs";
 import {
+  captureWorktreeStateFingerprint,
+  createMergePreflight,
   createWorktree,
   createWorktreeAsync,
   getGitCheckoutIdentity,
@@ -64,9 +83,19 @@ import {
   removeWorktree,
   removeWorktreeAsync,
   resolveCanonicalPath,
+  staleMergePreview,
 } from "./worktree.mjs";
 
+const PLUGIN_ROOT = fileURLToPath(new URL("../", import.meta.url));
+const MAX_MERGE_PREVIEWS = 50;
+const MAX_WAVE_BRIEF_BYTES = 64 * 1024;
+const WAVE_NOTICE = Symbol("waveNotice");
+const WAVE_PASSED = new Set(["passed", "done"]);
+const WAVE_FAILED = new Set(["failed", "blocked", "killed"]);
 const SANDBOX_RANK = { "read-only": 0, "workspace-write": 1, "danger-full-access": 2 };
+const FILE_SANDBOX = Object.freeze({ "read-only": "read-only", "workspace-write": "workspace-write", full: "danger-full-access" });
+const fileAccessOf = (sandbox) => sandbox === "danger-full-access" ? "full" : sandbox;
+const isStreamingCli = (harness) => harness === "gemini" || harness === "grok";
 const EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 const WAKEUP_CONTEXT_MODES = new Set(["full", "triggers"]);
 const RETRY_CAPS_MS = [3_000, 8_000, 18_000, 36_000, 72_000, 144_000];
@@ -78,7 +107,7 @@ const INTERACTIVE_CMD_RE = /\bpython3?\b[^\n]*\s-i\b|for\s+\w+\s+in\s+sys\.stdin
 const RESUME_RETRY_PROMPT =
   "[System Auto-Retry] Your previous Codex turn was interrupted by a transient upstream error. " +
   "Continue from current workspace state and finish your assignment without repeating completed work.";
-const PROVIDER_DEFAULT_MODEL = Object.freeze({ hf: "openai/gpt-oss-120b", gemini: "gemini-4-neon" });
+const PROVIDER_DEFAULT_MODEL = Object.freeze({ hf: "openai/gpt-oss-120b", gemini: "gemini-4-neon", xai: "grok-4" });
 const MAX_DELTA_ITEMS = 16;
 const MAX_DELTA_CHARS = 128 * 1024;
 const WT_OVERVIEW_TTL_MS = 15_000;
@@ -246,6 +275,56 @@ function validateWakeupContext(raw) {
   return raw;
 }
 
+function validateAccess({ allowInternet, fileAccess, allowFileAccess, sandbox, extraDirs, writableRoots }) {
+  assert(allowInternet == null || typeof allowInternet === "boolean", "allowInternet must be a boolean.");
+  assert(allowFileAccess == null || typeof allowFileAccess === "boolean", "allowFileAccess must be a boolean.");
+  assert(fileAccess == null || (typeof fileAccess === "string" && Object.hasOwn(FILE_SANDBOX, fileAccess)),
+    'fileAccess must be "read-only", "workspace-write" or "full".');
+  assert(sandbox == null || (typeof sandbox === "string" && Object.hasOwn(SANDBOX_RANK, sandbox)), `Invalid sandbox "${sandbox}".`);
+  for (const [field, dirs] of Object.entries({ extraDirs, writableRoots })) {
+    assert(dirs == null || (Array.isArray(dirs) && dirs.every((d) => typeof d === "string" && d.trim() && !/[\0\r\n]/.test(d))),
+      `${field} must be an array of non-empty directory paths.`);
+  }
+}
+
+function requestedFileAccess({ fileAccess, allowFileAccess, sandbox }) {
+  return fileAccess ?? (allowFileAccess == null ? fileAccessOf(sandbox) : allowFileAccess ? "workspace-write" : "read-only");
+}
+
+function absoluteDirs(dirs, cwd) {
+  const unique = new Map();
+  for (const dir of dirs ?? []) {
+    const absolute = path.resolve(cwd, dir);
+    const key = process.platform === "win32" ? absolute.toLowerCase() : absolute;
+    if (!unique.has(key)) unique.set(key, absolute);
+  }
+  return [...unique.values()];
+}
+
+// Store an effective policy with each worker. Editing defaults cannot change
+// the permissions of an already running session or a queued writer.
+function resolveAccess(args, defaults, cwd, mode, current = null) {
+  const keepFile = current && args.fileAccess === undefined && args.allowFileAccess === undefined && args.sandbox === undefined;
+  const keepDirs = current && args.extraDirs === undefined && args.writableRoots === undefined;
+  const fileAccess = keepFile ? fileAccessOf(current.sandbox) : requestedFileAccess(args)
+    ?? defaults.defaultFileAccess ?? (mode === "worktree" ? "workspace-write" : "read-only");
+  const allowInternet = current && args.allowInternet === undefined
+    ? current.allowInternet ?? null : args.allowInternet ?? defaults.defaultAllowInternet ?? null;
+  const dirs = keepDirs ? current.extraDirs : args.extraDirs ?? args.writableRoots ?? defaults.defaultExtraDirs;
+  return { fileAccess, sandbox: FILE_SANDBOX[fileAccess], allowInternet, extraDirs: absoluteDirs(dirs, cwd) };
+}
+
+function checkHelperAccess(parent, access) {
+  assert(parent && !parent.killed, "Permission denied: only live workers can add helpers.");
+  assert(SANDBOX_RANK[access.sandbox] <= SANDBOX_RANK[parent.sandbox],
+    `Permission denied: @${parent.name} (${parent.sandbox}) cannot spawn "${access.sandbox}" helper.`);
+  assert(access.allowInternet === false || parent.allowInternet === true || (parent.allowInternet == null && access.allowInternet == null),
+    "Permission denied: a helper cannot enable internet access its parent was not granted.");
+  const permitted = new Set((parent.extraDirs || []).map((d) => resolveCanonicalPath(d)));
+  assert(access.extraDirs.every((d) => permitted.has(resolveCanonicalPath(d))),
+    "Permission denied: a helper cannot add directories outside its parent's extraDirs.");
+}
+
 function validateGuardrailInt(val, name, min = 1_000) {
   if (val === undefined || val === null) return val;
   assert(Number.isInteger(val) && val >= min, `${name} must be an integer >= ${min} (or null to disable).`);
@@ -278,7 +357,7 @@ function backendFor(harness, pure) {
   if (harness === "pi") return pure ? "pi-pure" : "pi-rpc";
   if (harness === "omp") return pure ? "omp-pure" : "omp-rpc";
   if (harness === "dsh") return pure ? "dsh-pure" : "dsh-headless";
-  if (harness === "gemini") return pure ? "gemini-pure" : "gemini-stream";
+  if (isStreamingCli(harness)) return harness + (pure ? "-pure" : "-stream");
   return pure ? "exec" : "app-server";
 }
 
@@ -289,13 +368,14 @@ function buildWorkerInstructions(session, m, opts = {}) {
   const ws = m.workspace?.mode === "worktree"
     ? `Isolated Git worktree${m.autoWorktree ? " (auto-isolated)" : ""}: ${m.workspace.actualCwd} (branch: ${m.workspace.branch || "detached"}, base: ${m.workspace.baseCommit.slice(0, 8)}).`
     : `Shared workspace: ${m.workspace?.actualCwd || session.meta.cwd} (edit ONLY files assigned to you).`;
+  const offline = m.allowInternet === false ? "\n- Do not access the internet, including through shell commands or tools." : "";
   if (m.pure) {
     return `You are @${m.name}, a clean zero-memory ${hLabel} worker in swarm "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox}
-${ws}
+${ws}${offline}
 - Start immediately; skip redundant startup rituals. Never run interactive stdin loops, REPLs, python3 -i, for line in sys.stdin, stty, or pagers; use one-shot commands only.
 - Deliver a complete, evidence-backed final answer citing exact file paths, commands run, and results.`;
   }
-  const toolHint = harness === "gemini"
+  const toolHint = isStreamingCli(harness)
     ? "Use the codex-swarm-board MCP server for post_message, read_board and swarm."
     : (harness === "claude" || harness === "dsh")
       ? "MCP tools: `mcp__swarm__post_message` (`post_message`), `mcp__swarm__read_board` (`read_board`), `mcp__swarm__swarm` (`swarm`)."
@@ -304,7 +384,7 @@ ${ws}
     ? "\n- Read-only mode: Bash and file-editing tools are disabled; use your native file reading/search tools (Read/Glob/Grep) directly and do NOT call Bash."
     : "";
   const base = `You are @${m.name}, a ${hLabel} worker in Swarm "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox} | Channels: ${m.channels.map((c) => `#${c}`).join(", ")}
-${ws}
+${ws}${offline}
 ${toolHint}${roHint}
 - Start immediately; never post greetings and skip redundant startup rituals. Never run interactive stdin loops, REPLs, python3 -i, for line in sys.stdin, stty, or pagers; use one-shot commands only.
 - Tag ONLY the next peer (@peer) or @${adder} via \`post_message\`; prefix completion posts with \`[done]\`, then END your turn.
@@ -318,20 +398,213 @@ ${toolHint}${roHint}
   return workerRules ? `${base}\n\n## Custom Worker Rules (from AGENTS.local.md)\n${workerRules}` : base;
 }
 
+const waveWorkerName = (worker) => typeof worker === "string" ? worker : worker.workerName ?? worker.name;
+
+// The registry can contain an explicit in-progress receipt or just a roster
+// entry. Preserve the original task key and never replace a terminal receipt.
+function* openWaveAssignments(wave) {
+  const reported = new Set();
+  for (const receipt of wave.receipts) {
+    reported.add(receipt.workerName);
+    if (receipt.status === "pending" || receipt.status === "working") yield receipt;
+  }
+  for (const worker of wave.workers) {
+    const workerName = waveWorkerName(worker);
+    if (!reported.has(workerName)) yield { workerName, taskId: worker.taskId ?? null };
+  }
+}
+
+function wavePostSignal(post) {
+  if (!post || post.kind === "brief") return null;
+  let rest = maskMarkdownCodeSpans(post.text);
+  for (let m; (m = LEADING_MENTION_TOKEN_RE.exec(rest)); ) rest = rest.slice(m[0].length);
+  const tag = /^\s*\[([a-z_-]+)\](?=\s|$)/i.exec(rest)?.[1]?.toLowerCase() || post.kind;
+  if (["blocked", "blocker", "policy", "quota"].includes(tag)) return "blocked";
+  if (["failed", "failure", "error"].includes(tag)) return "failed";
+  if (["decision", "needs-decision", "decision-needed", "needs_decision"].includes(tag)) return "decision";
+  return null;
+}
+
+function waveFailure(member) {
+  if (member?.killed || member?.state === "killed") return "killed";
+  if (member?.policyBlocked || member?.state === "blocked") return "blocked";
+  if (!member || member.retrying || member.state === "working") return null;
+  if (["policy_blocked", "hard_quota", "rate_limit"].includes(member.lastError?.kind)) return "blocked";
+  return member.lastError || member.state === "failed" || member.state === "stopped" ? "failed" : null;
+}
+
+function resolveWaveBrief(session, cwd, ref) {
+  if (ref == null) return "";
+  assert(typeof ref === "string" && ref.trim(), "briefRef must be a relative file path or #seq.");
+  if (ref.startsWith("#")) {
+    const seq = Number(ref.slice(1));
+    assert(/^#\d+$/.test(ref) && Number.isSafeInteger(seq) && seq > 0, "Invalid briefRef. Expected #<seq>.");
+    const post = session?.posts.find((p) => p.seq === seq);
+    assert(post, `Board post ${ref} not found for briefRef.`);
+    return post.text;
+  }
+  assert(!ref.includes("\0") && !path.win32.parse(ref).root && !ref.split(/[\\/]/).some((p) => p.trimEnd() === ".."),
+    "briefRef must be a workspace-relative path inside cwd without traversal.");
+  const root = fs.realpathSync(cwd);
+  const file = fs.realpathSync(path.resolve(root, ref));
+  const rel = path.relative(root, file);
+  assert(rel && !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep), "briefRef must resolve strictly inside cwd.");
+  // Check before opening (in particular, never block on a FIFO), then check
+  // the descriptor and cap the actual read even if the file grows.
+  const before = fs.statSync(file);
+  assert(before.isFile(), "briefRef must be a regular file.");
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    assert(stat.dev === before.dev && stat.ino === before.ino, "briefRef changed while being opened.");
+    assert(stat.isFile() && stat.size <= MAX_WAVE_BRIEF_BYTES, "briefRef must be a regular file no larger than 64 KB.");
+    const buf = Buffer.alloc(MAX_WAVE_BRIEF_BYTES + 1);
+    let size = 0;
+    while (size < buf.length) {
+      const n = fs.readSync(fd, buf, size, buf.length - size, null);
+      if (!n) break;
+      size += n;
+    }
+    assert(size <= MAX_WAVE_BRIEF_BYTES, "briefRef must be no larger than 64 KB.");
+    return buf.toString("utf8", 0, size);
+  } finally { fs.closeSync(fd); }
+}
+
+// Resolve aliases within each layer before the worker overrides wave defaults.
+function normalizeWaveAccess({ fileAccess, allowFileAccess, sandbox, ...spec }) {
+  const access = { fileAccess, allowFileAccess, sandbox };
+  validateAccess(access);
+  if (fileAccess !== undefined || allowFileAccess !== undefined || sandbox !== undefined) {
+    spec.fileAccess = requestedFileAccess(access);
+  }
+  return spec;
+}
+
+function prepareWaveWorkers(workers, defaults, cwd) {
+  assert(Array.isArray(workers) && workers.length, "A wave requires at least one worker.");
+  assert(defaults && typeof defaults === "object" && !Array.isArray(defaults), "defaults must be an object.");
+  const waveDefaults = normalizeWaveAccess(defaults);
+  const names = new Set(), owners = new Map();
+  return workers.map((worker) => {
+    const spec = typeof worker === "string" ? { name: worker } : worker;
+    const name = validateName(spec?.name ?? spec?.workerName);
+    assert(!names.has(name), `Duplicate wave worker "@${name}".`);
+    names.add(name);
+    const args = { ...waveDefaults, ...normalizeWaveAccess(spec), name, cwd };
+    assert(args.n === undefined && args.tasks === undefined, "Each wave entry must describe exactly one worker.");
+    assert(args.role == null || (typeof args.role === "string" && args.role.trim()), `Invalid role for @${name}.`);
+    if (args.files != null) {
+      assert(Array.isArray(args.files), `files for @${name} must be an array.`);
+      for (const file of args.files) {
+        assert(typeof file === "string" && file.trim() && !file.includes("\0"), `Invalid file for @${name}.`);
+        const full = resolveCanonicalPath(path.resolve(cwd, file.replace(/\\/g, "/")));
+        const key = process.platform === "win32" || process.platform === "darwin" ? full.toLowerCase() : full;
+        const owner = owners.get(key);
+        assert(!owner || owner === name, `Overlapping file "${file}" declared by @${owner} and @${name}.`);
+        owners.set(key, name);
+      }
+    }
+    return args;
+  });
+}
+
+// worktree.mjs takes a dataDir and appends "worktrees". For an arbitrary
+// directory name, give Git a short-lived alias. Git registers the real path,
+// and only paths under the configured root are kept in member records.
+function managedWorktreeStorage(boardDir, root) {
+  if (path.basename(root) === "worktrees") return { dataDir: path.dirname(root) };
+  if (root !== path.parse(root).root) fs.mkdirSync(root, { recursive: true });
+  const dataDir = fs.mkdtempSync(path.join(boardDir, ".wt-"));
+  const alias = path.join(dataDir, "worktrees");
+  try {
+    fs.symlinkSync(root, alias, process.platform === "win32" ? "junction" : "dir");
+  } catch (error) {
+    fs.rmdirSync(dataDir);
+    throw error;
+  }
+  return {
+    dataDir,
+    resolve(workspace) {
+      for (const key of ["worktreeRoot", "actualCwd"]) {
+        workspace[key] = path.join(root, path.relative(alias, workspace[key]));
+      }
+    },
+    close() {
+      try { fs.unlinkSync(alias); fs.rmdirSync(dataDir); } catch { /* never recurse into a junction */ }
+    },
+  };
+}
+
+// Keep the creation guard common to title changes, implicit adds and launches.
+// BoardStore itself remains usable for offline readers and maintenance.
+class RuntimeBoard extends BoardStore {
+  constructor(dataDir, { normalizeOnLoad, storage }) {
+    super(dataDir, { normalizeOnLoad });
+    this.storage = storage;
+  }
+
+  createOrRenameSwarm(opts = {}) {
+    const creating = opts.newSwarm
+      ? !this.sessions.has(opts.swarmId)
+      : opts.swarmId == null && !this.getActiveSwarmId(opts.contextId);
+    if (creating) {
+      const gate = checkDriveSelectionRequired(this.storage);
+      if (gate.required) throw Object.assign(new Error(gate.message), {
+        code: "STORAGE_DRIVE_SELECTION_REQUIRED", storageGate: gate,
+      });
+    }
+    return super.createOrRenameSwarm(opts);
+  }
+
+  recordWaveReceipt(swarmId, opts) {
+    swarmId ??= this.getActiveSwarmId();
+    const receipt = super.recordWaveReceipt(swarmId, opts);
+    this.emit("wave", { swarmId, waveId: opts.waveId, receipt });
+    return receipt;
+  }
+
+  syncSwarmFromDisk(swarmId) {
+    const revision = this.getStateRev(swarmId);
+    const posts = super.syncSwarmFromDisk(swarmId);
+    // Store sync emits new posts itself, but a receipt-only or member-only
+    // disk update must also re-evaluate parked barriers.
+    if (this.getStateRev(swarmId) !== revision) this.emit("wave", { swarmId });
+    return posts;
+  }
+}
+
 export class SwarmRuntime {
   constructor(dataDir, opts = {}) {
-    this.dataDir = path.resolve(dataDir);
+    this.pluginRoot = path.resolve(opts.pluginRoot || PLUGIN_ROOT);
+    this.storageConfigPath = path.resolve(opts.storageConfigPath || defaultStorageConfigPath(this.pluginRoot));
+    const defaultDir = path.join(this.pluginRoot, ".data");
+    const explicit = opts.cliDataDir || opts.explicitDataDir;
+    const supplied = dataDir && path.resolve(dataDir);
+    const storage = { pluginRoot: this.pluginRoot, configPath: this.storageConfigPath };
+    const selected = resolveEffectiveDataDir(storage);
+    // Preserve positional overrides. A launcher can also pass its resolved
+    // env/config path and signal that it did not receive an explicit CLI flag.
+    const resolvedByLauncher = (opts.explicitDataDir === false || opts.cliDataDir === null)
+      && supplied && !path.relative(supplied, selected.dataDir);
+    this.cliDataDir = null;
+    if (typeof explicit === "string" && explicit) this.cliDataDir = path.resolve(explicit);
+    else if (explicit === true) this.cliDataDir = supplied || defaultDir;
+    else if (supplied && path.relative(defaultDir, supplied) && !resolvedByLauncher) this.cliDataDir = supplied;
+    this._storage = { ...storage, cliDataDir: this.cliDataDir };
+    this.dataDir = this.cliDataDir || selected.dataDir;
     this.cliMode = Boolean(opts.cliMode);
     this.rulesFile = opts.rulesFile ? path.resolve(opts.rulesFile) : null;
-    this.board = new BoardStore(this.dataDir, { normalizeOnLoad: !this.cliMode });
+    this.board = new RuntimeBoard(this.dataDir, { normalizeOnLoad: !this.cliMode, storage: this._storage });
     this.slots = new CrossProcessSlotPool(this.dataDir);
     this.crossSwarm = opts.crossSwarm || new CrossSwarmBridge({ appDataDir: opts.appDataDir });
     const clientOptions = { codexBin: opts.codexBin, codexHome: opts.codexHome, onToolCall: (p) => this._handleDynamicToolCall(p) };
     this.appServer = opts.appServer || new AppServerClient({ ...clientOptions, envProvider: () => this._providerSpawnEnv() });
-    // A warm process cannot shed inherited credentials. Keep Gemini on a
-    // separate lazy client so moving one worker never recycles a peer's turn.
+    // A warm process cannot shed inherited credentials. Dedicated lazy clients
+    // keep these routes isolated without recycling a peer's active turn.
     this.geminiAppServer = opts.geminiAppServer || opts.appServer || new AppServerClient({ ...clientOptions, modelProvider: "gemini" });
-    this._appServers = new Set([this.appServer, this.geminiAppServer]);
+    this.xaiAppServer = opts.xaiAppServer || opts.appServer || new AppServerClient({ ...clientOptions, modelProvider: "xai" });
+    this._appServers = new Set([this.appServer, this.geminiAppServer, this.xaiAppServer]);
+    this._authRefreshes = new Map();
     for (const client of this._appServers) client.onToolCall ??= clientOptions.onToolCall;
     this.bridge = new BoardBridge({
       onToolCall: (req) => this._handleWorkerToolCall(req.swarmId, req.workerName, req.tool, req.arguments),
@@ -344,21 +617,56 @@ export class SwarmRuntime {
     }
     Object.assign(this, {
       threadIndex: new Map(), workers: new Map(), coordWaiters: new Map(),
+      _mergePreviews: new Map(),
       stallState: new Map(), stallTimers: new Map(), closed: false, _cachedModels: null,
       _wtOverview: new Map(), _wtOverviewRev: new Map(), _nativeRev: new Map(), _harnessModels: new Map(), _modelsByHarnessCache: null,
       _modelsRev: 0, _doneCompressed: new Set(), _hungWarned: new Set(),
     });
     for (const s of this.board.sessions.values()) {
       for (const m of Object.values(s.members)) if (m.threadId) this.threadIndex.set(m.threadId, { swarmId: s.swarmId, name: m.name });
+      this._reconcileWaveAssignments(s);
     }
     this._bindEvents();
+  }
+
+  get worktreesDir() {
+    return resolveEffectiveWorktreesDir({ dataDir: this.dataDir, pluginRoot: this.pluginRoot, configPath: this.storageConfigPath });
+  }
+
+  getStorageStatus() {
+    const effective = resolveEffectiveDataDir(this._storage);
+    const drives = detectStorageDrives();
+    const gate = checkDriveSelectionRequired({ ...this._storage, drives });
+    return {
+      effective, worktreesDir: this.worktreesDir, drives, config: effective.config,
+      driveSelectionRequired: gate.required, gate,
+    };
+  }
+
+  setStorageConfig({ drive, dataDir, worktreesDir, allowSystemDrive } = {}) {
+    writeStorageConfig({ drive, dataDir, worktreesDir, allowSystemDrive }, this._storage);
+    // A live board, slot pool, transcripts and worker leases must move together.
+    const status = this.getStorageStatus();
+    const nextDataDir = status.effective.dataDir;
+    const restartRequired = Boolean(path.relative(this.dataDir, nextDataDir));
+    const location = `New worktrees use ${status.worktreesDir} immediately.`;
+    return {
+      ...status, activeDataDir: this.dataDir, nextDataDir, restartRequired,
+      message: restartRequired
+        ? `${location} Migrate existing data while idle before restarting to load the new dataDir.`
+        : `${location} The active dataDir is unchanged.`,
+    };
+  }
+
+  switchSwarm(swarmId) {
+    return this.board.setActiveSwarm(swarmId);
   }
 
   _ws(swarmId, name) {
     const key = workerKey(swarmId, name);
     let ws = this.workers.get(key);
     if (!ws) this.workers.set(key, (ws = {
-      active: null, starting: null, wakeups: new Set(), initialPrompt: null, initialBriefSeq: 0, undelivered: null, lockRetry: null, queuedAt: null,
+      active: null, starting: null, refreshingAuth: false, wakeups: new Set(), initialPrompt: null, initialBriefSeq: 0, undelivered: null, lockRetry: null, queuedAt: null,
       stopping: null, stopPure: null, killing: false, teardownError: null,
       loop: null, abort: null, modelReset: false, pureConsumed: false, breakerNotified: false, lastInterruptedSeq: 0,
     }));
@@ -366,10 +674,11 @@ export class SwarmRuntime {
   }
 
   _appServerFor(provider) {
+    if (provider === "xai") return this.xaiAppServer;
     return provider === "gemini" ? this.geminiAppServer : this.appServer;
   }
 
-  /** Non-Gemini providers sharing the default app-server. */
+  /** Credentials for providers sharing the default app-server. */
   _providerSpawnEnv() {
     const env = {};
     for (const id of ["hf", "local"]) {
@@ -391,7 +700,7 @@ export class SwarmRuntime {
     const parsed = hasModel ? parseProviderModel(rawModel, explicitProvider ?? undefined) : { provider: null, model: undefined };
     let provider = parsed.provider ?? (explicitProvider !== undefined ? normalizeProviderId(explicitProvider) : normalizeProviderId(inheritProvider));
     provider = provider || null;
-    assert(!provider || isKnownProvider(provider), `Unknown modelProvider "${provider}" (supported: hf, gemini, ollama, lmstudio, local).`);
+    assert(!provider || isKnownProvider(provider), `Unknown modelProvider "${provider}" (supported: hf, gemini, xai, ollama, lmstudio, local).`);
     let model = parsed.model;
     if (hasModel && model && !provider) model = this._normModel(model);
     if (hasModel && !model) model = null;
@@ -488,8 +797,8 @@ export class SwarmRuntime {
 
   _appendDelta(a, id, delta, now = nowIso()) {
     const m = this._memberOf(a);
-    if (!a.scrub && (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)) {
-      a.scrub = geminiRedactor(process.env);
+    if (!a.scrub && (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.XAI_API_KEY || process.env.GROK_API_KEY)) {
+      a.scrub = providerRedactor(process.env);
     }
     if (a.scrub) {
       a.deltaStreams ??= new Map();
@@ -599,10 +908,11 @@ export class SwarmRuntime {
     t.unref?.();
   }
 
-  setTitle({ swarmId, contextId = null, title, cwd, newSwarm = false, quotaTier, defaultHarness, defaultModel, defaultModelProvider, defaultEffort, defaultPure, planPath, maxPeerWakes, wakeupContext, maxTurnTokens, maxTurnDurationMs }) {
+  setTitle({ swarmId, contextId = null, title, cwd, newSwarm = false, preserveActive = false, quotaTier, defaultHarness, defaultModel, defaultModelProvider, defaultEffort, defaultPure, defaultAllowInternet, defaultFileAccess, defaultExtraDirs, planPath, maxPeerWakes, wakeupContext, maxTurnTokens, maxTurnDurationMs }) {
     assert(typeof title === "string" && title.trim(), "title is required.");
     assert(!defaultEffort || EFFORT_LEVELS.has(defaultEffort), `Invalid defaultEffort "${defaultEffort}".`);
     assert(defaultPure === undefined || typeof defaultPure === "boolean", "defaultPure must be a boolean.");
+    validateAccess({ allowInternet: defaultAllowInternet, fileAccess: defaultFileAccess, extraDirs: defaultExtraDirs });
     assert(maxPeerWakes === undefined || maxPeerWakes === null || (Number.isInteger(maxPeerWakes) && maxPeerWakes >= 1 && maxPeerWakes <= 50), "maxPeerWakes must be an integer 1..50 (or null to use the env default).");
     validateWakeupContext(wakeupContext);
     validateGuardrailInt(maxTurnTokens, "maxTurnTokens", 1_000);
@@ -633,6 +943,10 @@ export class SwarmRuntime {
     }
     const session = this.board.createOrRenameSwarm({
       swarmId, contextId, title, cwd, newSwarm: createNew, quotaTier,
+      ...(preserveActive === true && existing && !createNew ? { preserveActive: true } : {}),
+      ...(defaultAllowInternet !== undefined ? { defaultAllowInternet } : {}),
+      ...(defaultFileAccess !== undefined ? { defaultFileAccess } : {}),
+      ...(defaultExtraDirs !== undefined ? { defaultExtraDirs: absoluteDirs(defaultExtraDirs, cwd || existing?.meta.cwd || process.cwd()) } : {}),
       ...(normHarness !== undefined ? { defaultHarness: normHarness } : {}),
       defaultModel: nextModel,
       ...(nextProvider !== undefined ? { defaultModelProvider: nextProvider } : {}),
@@ -811,6 +1125,27 @@ export class SwarmRuntime {
     return { swarmId: session.swarmId, ...res };
   }
 
+  _outboxResult(session, result) {
+    const link = this.crossSwarm.getLink(session.dir);
+    const digest = formatFederationDigest({
+      linked: Boolean(link), link, hasMore: result.hasMore,
+      pendingOutboxCount: result.pendingOutboxCount ?? result.totalPending,
+    });
+    return { swarmId: session.swarmId, ...result, digest };
+  }
+
+  batchPullNativeOutbox(swarmId, { contextId = null, ...opts } = {}) {
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    return this._outboxResult(session, batchPullAndFormatOutbox(session.dir, opts));
+  }
+
+  ackNativeOutboxSparse(swarmId, { contextId = null, ...opts } = {}) {
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    const result = ackOutboxSparse(session.dir, opts);
+    this._bumpNativeRev(session.swarmId);
+    return this._outboxResult(session, result);
+  }
+
   /** Dashboard model catalog grouped by harness (cached; never spawns blocking probes on the poll path). */
   getModelsByHarness() {
     const now = Date.now();
@@ -839,7 +1174,7 @@ export class SwarmRuntime {
       });
     }
     const value = { codex };
-    for (const h of ["claude", "dsh", "gemini"]) {
+    for (const h of ["claude", "dsh", "gemini", "grok"]) {
       try { value[h] = norm(h, this._harnessModels.get(h)?.models || this.drivers[h]?.listModels?.({ all: false })?.models); } catch { value[h] = []; }
     }
     for (const h of ["pi", "omp"]) {
@@ -865,17 +1200,21 @@ export class SwarmRuntime {
 
   getProviders() { return getProviderStatus(); }
 
-  getGlobalFleet() {
-    const fleet = [];
+  getGlobalFleet({ includeKilled = false } = {}) {
+    const fleet = [], fleetKilled = [];
     const alerts = [];
     for (const s of this.board.sessions.values()) {
-      for (const m of this._live(s)) {
-        const queued = this.isWorkerQueued(s.swarmId, m.name);
-        if (m.state === "working" || m.retrying || queued) {
-          fleet.push({
+      for (const m of Object.values(s.members)) {
+        const killed = m.killed || m.state === "killed";
+        if (m.role === "coordinator" || (killed && !includeKilled)) continue;
+        const queued = !killed && this.isWorkerQueued(s.swarmId, m.name);
+        if (killed || m.state === "working" || m.retrying || queued) {
+          (killed ? fleetKilled : fleet).push({
             swarmId: s.swarmId, swarmTitle: s.meta.title, name: m.name, state: m.state,
+            ...(killed ? { killed: true, killedAt: m.killedAt ?? null } : {}),
             harness: m.harness || "codex", modelProvider: m.modelProvider || null, policyBlocked: Boolean(m.policyBlocked),
             model: m.model, resolvedModel: m.resolvedModel, effort: m.effort, sandbox: m.sandbox,
+            fileAccess: m.fileAccess ?? fileAccessOf(m.sandbox), allowInternet: m.allowInternet ?? null, extraDirs: [...(m.extraDirs || [])],
             pure: Boolean(m.pure), autoWorktree: Boolean(m.autoWorktree), workspace: m.workspace,
             turns: m.turns || 0, retrying: Boolean(m.retrying), retryCount: m.retryCount || 0,
             nextRetryAt: m.nextRetryAt || null, queued, queueReason: m.queueReason || this.slots.queueReasonFor(workerKey(s.swarmId, m.name)),
@@ -883,7 +1222,7 @@ export class SwarmRuntime {
             usage: m.usage, usageReported: Boolean(m.usageReported),
           });
         }
-        if (m.lastError) {
+        if (!killed && m.lastError) {
           alerts.push({
             swarmId: s.swarmId, swarmTitle: s.meta.title, name: m.name, kind: "error",
             message: m.lastError.message || m.lastError.code, timestamp: m.lastError.at || s.meta.updatedAt,
@@ -892,7 +1231,11 @@ export class SwarmRuntime {
       }
     }
     alerts.sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
-    return { fleet, alerts: alerts.slice(0, 30) };
+    return { fleet, alerts: alerts.slice(0, 30), ...(includeKilled ? { fleetKilled, fleetKilledCount: fleetKilled.length } : {}) };
+  }
+
+  getGlobalFleetKilled() {
+    return this.getGlobalFleet({ includeKilled: true }).fleetKilled;
   }
 
   getStatus(swarmId, { contextId = null, listAll = false } = {}) {
@@ -938,30 +1281,99 @@ export class SwarmRuntime {
     for (const s of this.board.sessions.values()) {
       for (const m of this._live(s)) {
         if (!isWriteSandbox(m.sandbox)) continue;
-        const active = m.state === "working" || m.retrying || this.isWorkerQueued(s.swarmId, m.name);
-        if (!active) continue;
-        if (m.workspace?.mode === "worktree") continue;
+        if (!this._workerBusy(s.swarmId, m)) continue;
+        if (m.workspace?.mode === "worktree" && m.workspace.worktreeRoot) {
+          if (!path.relative(resolveCanonicalPath(m.workspace.worktreeRoot), canonicalRoot)) return true;
+          continue;
+        }
         const mCwd = m.workspace?.actualCwd || s.meta.cwd;
         if (!mCwd) continue;
         const id = getGitCheckoutIdentity(mCwd);
         const mRoot = id.topLevel || id.canonicalPath;
-        if (mRoot === canonicalRoot) return true;
+        if (!path.relative(mRoot, canonicalRoot)) return true;
       }
     }
     return false;
   }
 
+  launchWave({
+    swarmId, contextId = null, requestId = null, title = "", cwd, briefRef = null, brief = "",
+    workers, requiredRoles = [], defaults = {},
+  } = {}) {
+    let session = swarmId == null
+      ? this.board.selectSwarm({ contextId }).session
+      : this.board.resolveSwarm(swarmId, { contextId });
+    const result = (wave, deduplicated) => ({
+      swarmId: session.swarmId, waveId: wave.waveId, deduplicated, cursor: wave.cursor,
+      workers: wave.workers, digest: this.board.buildWaveDigest(session.swarmId, wave.waveId),
+    });
+    if (requestId !== null) {
+      assert(typeof requestId === "string" && requestId.trim(), "requestId must be a non-empty string.");
+      // A retry must also work after the source file was removed or the
+      // original workers finished. registerWave checks the disk registry too.
+      const prior = session && this.board.listWaves(session.swarmId).find((w) => w.requestId === requestId);
+      if (prior) return result(prior, true);
+    }
+    assert(typeof title === "string" && typeof brief === "string", "Wave title and brief must be strings.");
+    const baseCwd = path.resolve(cwd || session?.meta.cwd || process.cwd());
+    assert(fs.statSync(baseCwd).isDirectory(), "Wave cwd must be a directory.");
+    const specs = prepareWaveWorkers(workers, defaults, baseCwd);
+    const roster = specs.map(({ name, role = null, taskId = null, files }) => ({
+      name, role, taskId, ...(files ? { files } : {}),
+    }));
+    assert(Array.isArray(requiredRoles) && requiredRoles.every((role) => typeof role === "string" && role.trim()
+      && roster.some((w) => (w.role || w.name) === role)), "Every required role must have a wave worker.");
+    const shared = resolveWaveBrief(session, baseCwd, briefRef);
+    for (const spec of specs) {
+      assert([spec.brief, spec.task].every((part) => part == null || typeof part === "string"), `Invalid brief for @${spec.name}.`);
+      const assignment = [shared, brief, spec.brief, spec.task].filter(Boolean).join("\n\n");
+      assert(assignment.trim(), `A brief or task is required for @${spec.name}.`);
+      spec.brief = [assignment, spec.files?.length && `Assigned files: ${spec.files.join(", ")}`].filter(Boolean).join("\n\n");
+    }
+    if (!session) {
+      const meta = this.setTitle({ title: title.trim() || "Swarm", contextId, cwd: baseCwd, newSwarm: true });
+      session = this.board.resolveSwarm(meta.swarmId);
+    }
+    const id = session.swarmId;
+    for (const spec of specs) this._planAddWorkers(id, "coordinator", spec, { validateOnly: true });
+    const { wave, deduplicated } = this.board.registerWave(id, {
+      waveId: `wave-${crypto.randomUUID()}`, requestId, title, briefRef, requiredRoles, workers: roster,
+      taskIds: roster.map((w) => w.taskId).filter((v) => v !== null), cursor: session.head,
+    });
+    if (deduplicated) return result(wave, true);
+    try {
+      for (const spec of specs) {
+        // Keep the resolved text in the worker prompt only. Neither the
+        // registry nor the board needs a copy per worker.
+        spec[WAVE_NOTICE] = `Wave ${wave.waveId}${briefRef ? ` (brief: ${briefRef})` : ""}`;
+        this.addWorkers(id, "coordinator", spec);
+      }
+    } catch (error) {
+      // If Git or another resource fails mid-launch, release the barrier for
+      // unstarted workers and keep the persisted request idempotent.
+      for (const { name, taskId } of roster) {
+        if (!session.members[name]) this.board.recordWaveReceipt(id, {
+          waveId: wave.waveId, workerName: name, taskId, status: "failed", errorCode: "WAVE_LAUNCH_FAILED",
+        });
+      }
+      throw Object.assign(error, { swarmId: id, waveId: wave.waveId });
+    }
+    return result(wave, false);
+  }
+
   addWorkers(swarmId, caller, args = {}) {
     const plan = this._planAddWorkers(swarmId, caller, args);
     const workspaces = [];
+    const storage = plan.wsMode === "worktree" ? managedWorktreeStorage(this.dataDir, this.worktreesDir) : null;
     try {
-      for (const s of plan.specs) workspaces.push(plan.wsMode === "worktree"
-        ? createWorktree({ dataDir: this.dataDir, swarmId: plan.session.swarmId, name: s.name, baseCwd: plan.baseCwd })
+      for (const s of plan.specs) workspaces.push(storage
+        ? createWorktree({ dataDir: storage.dataDir, swarmId: plan.session.swarmId, name: s.name, baseCwd: plan.baseCwd })
         : { mode: "inherit", actualCwd: plan.baseCwd, ...(plan.serializeDir ? { serializeDir: plan.serializeDir } : {}) });
+      if (storage?.resolve) workspaces.forEach(storage.resolve);
     } catch (err) {
       for (const ws of workspaces) if (ws.mode === "worktree") try { removeWorktree(ws, { discard: true }); } catch {}
       throw err;
-    }
+    } finally { storage?.close?.(); }
     return this._commitAddWorkers(plan, workspaces);
   }
 
@@ -969,21 +1381,23 @@ export class SwarmRuntime {
   async addWorkersAsync(swarmId, caller, args = {}) {
     const plan = this._planAddWorkers(swarmId, caller, args);
     const workspaces = [];
+    const storage = plan.wsMode === "worktree" ? managedWorktreeStorage(this.dataDir, this.worktreesDir) : null;
     const rollback = async () => {
       for (const ws of workspaces) if (ws.mode === "worktree") await removeWorktreeAsync(ws, { discard: true }).catch(() => {});
     };
     try {
-      for (const s of plan.specs) workspaces.push(plan.wsMode === "worktree"
-        ? await createWorktreeAsync({ dataDir: this.dataDir, swarmId: plan.session.swarmId, name: s.name, baseCwd: plan.baseCwd })
+      for (const s of plan.specs) workspaces.push(storage
+        ? await createWorktreeAsync({ dataDir: storage.dataDir, swarmId: plan.session.swarmId, name: s.name, baseCwd: plan.baseCwd })
         : { mode: "inherit", actualCwd: plan.baseCwd, ...(plan.serializeDir ? { serializeDir: plan.serializeDir } : {}) });
+      if (storage?.resolve) workspaces.forEach(storage.resolve);
       return this._commitAddWorkers(plan, workspaces);
     } catch (err) {
       await rollback();
       throw err;
-    }
+    } finally { storage?.close?.(); }
   }
 
-  _planAddWorkers(swarmId, caller, args = {}) {
+  _planAddWorkers(swarmId, caller, args = {}, { validateOnly = false } = {}) {
     const {
       name, brief, n, tasks, fork, channels, workspace = "inherit", cwd, harness, model, effort, sandbox, role,
       pure: explicitPure, allowSharedCheckout = false, contextId = null, profile = null, modelProvider: explicitProvider,
@@ -999,6 +1413,7 @@ export class SwarmRuntime {
     assert(!effort || EFFORT_LEVELS.has(effort), `Invalid effort "${effort}".`);
     assert(explicitPure === undefined || explicitPure === null || typeof explicitPure === "boolean", "pure must be a boolean.");
     assert(typeof allowSharedCheckout === "boolean", "allowSharedCheckout must be a boolean.");
+    validateAccess(args);
     validateWakeupContext(wakeupContext);
     validateGuardrailInt(maxTurnTokens, "maxTurnTokens", 1_000);
     validateGuardrailInt(maxTurnDurationMs, "maxTurnDurationMs", 1_000);
@@ -1039,15 +1454,25 @@ export class SwarmRuntime {
     let wsMode = workspace === "share" ? "worktree" : workspace;
     assert(caller === "coordinator" || cwd === undefined, "Permission denied: workers cannot override cwd.");
     assert(wsMode === "inherit" || wsMode === "worktree", `Invalid workspace "${workspace}".`);
-    const effectiveSandbox = sandbox || (wsMode === "worktree" ? "workspace-write" : "read-only");
-    assert(Object.hasOwn(SANDBOX_RANK, effectiveSandbox), `Invalid sandbox "${effectiveSandbox}".`);
-    assert(caller === "coordinator" || !callerMember || SANDBOX_RANK[effectiveSandbox] <= SANDBOX_RANK[callerMember.sandbox],
-      `Permission denied: @${caller} (${callerMember?.sandbox}) cannot spawn "${effectiveSandbox}" helper.`);
+    const baseCwd = path.resolve(cwd || (caller !== "coordinator" ? callerMember?.workspace?.actualCwd : null) || session.meta.cwd);
+    // A coordinator can set a broader default after restricting this worker.
+    // Keep implicit helper permissions within the parent grant. Explicit
+    // requests still go through checkHelperAccess before any workspace work.
+    const defaultFile = session.meta.defaultFileAccess;
+    const defaults = caller === "coordinator" ? session.meta : {
+      defaultFileAccess: defaultFile && SANDBOX_RANK[FILE_SANDBOX[defaultFile]] > SANDBOX_RANK[callerMember?.sandbox]
+        ? fileAccessOf(callerMember.sandbox) : defaultFile,
+      defaultAllowInternet: callerMember?.allowInternet,
+      defaultExtraDirs: callerMember?.extraDirs,
+    };
+    const access = resolveAccess(args, defaults, baseCwd, wsMode);
+    const effectiveSandbox = access.sandbox;
+    if (caller !== "coordinator") checkHelperAccess(callerMember, access);
 
     const forkSource = fork ? session.members[fork] : null;
     if (fork) {
       assert(fork !== "coordinator", "Cannot fork coordinator (only worker sessions can be forked). Reference #seq posts instead.");
-      assert(!["dsh", "gemini"].includes(effectiveHarness), `Harness "${effectiveHarness}" does not support session fork; add a fresh worker and reference #seq posts instead.`);
+      assert(effectiveHarness !== "dsh" && !isStreamingCli(effectiveHarness), `Harness "${effectiveHarness}" does not support session fork; add a fresh worker and reference #seq posts instead.`);
       assert(forkSource && !forkSource.killed && forkSource.threadId, `Fork source "@${fork}" must be a live worker with an active session.`);
       assert((forkSource.harness || "codex") === effectiveHarness, `Cannot fork ${forkSource.harness || "codex"} worker "@${fork}" into harness "${effectiveHarness}".`);
       assert(!forkSource.pure, `Cannot fork pure zero-memory worker "@${fork}" (--ephemeral has no persistent rollout).`);
@@ -1063,7 +1488,6 @@ export class SwarmRuntime {
       : n && n > 1 ? Array.from({ length: n }, (_, i) => ({ name: `${name}-${i + 1}`, group: name, brief })) : [{ name, group: null, brief }];
     for (const s of specs) { validateName(s.name); assert(!session.members[s.name], `Member "@${s.name}" already exists (killed names cannot be reused).`); }
 
-    const baseCwd = path.resolve(cwd || (caller !== "coordinator" ? callerMember?.workspace?.actualCwd : null) || session.meta.cwd);
     assert(fs.existsSync(baseCwd), `Working directory does not exist: ${baseCwd}`);
 
     // Model resolution (only apply Codex aliases/routing-group checks to Codex workers; avoid leaking Codex defaultModel onto other harnesses).
@@ -1100,6 +1524,7 @@ export class SwarmRuntime {
       }
     }
     const resolvedEffort = effort ?? (sameAsSwarmDefaultHarness ? session.meta.defaultEffort : null) ?? defaultEffortForHarness(effectiveHarness);
+    if (validateOnly) return;
 
     // Automatic write isolation (Git concurrent writers -> auto managed worktree; non-Git -> automatic serialization).
     let autoWorktree = false;
@@ -1123,8 +1548,9 @@ export class SwarmRuntime {
 
     return {
       session, caller, specs, wsMode, baseCwd, serializeDir, autoWorktree, checkoutRoot, postChannel, extraCh, role,
-      effectiveHarness, forkSource, resolvedModel, modelProvider, resolvedEffort, effectiveSandbox, pure, allowSharedCheckout,
+      effectiveHarness, forkSource, resolvedModel, modelProvider, resolvedEffort, access, pure, allowSharedCheckout,
       forkParentThreadId: forkSource?.threadId || null,
+      waveNotice: args[WAVE_NOTICE],
       wakeupContext, maxTurnTokens, maxTurnDurationMs,
     };
   }
@@ -1132,10 +1558,11 @@ export class SwarmRuntime {
   _commitAddWorkers(plan, workspaces) {
     const {
       session, caller, specs, autoWorktree, checkoutRoot, postChannel, extraCh, role,
-      effectiveHarness, forkSource, resolvedModel, modelProvider, resolvedEffort, effectiveSandbox, pure, allowSharedCheckout,
+      effectiveHarness, forkSource, resolvedModel, modelProvider, resolvedEffort, access, pure, allowSharedCheckout,
       wakeupContext, maxTurnTokens, maxTurnDurationMs,
     } = plan;
     assert(this.board.sessions.get(session.swarmId) === session, `Swarm "${session.swarmId}" was deleted while adding workers.`);
+    if (caller !== "coordinator") checkHelperAccess(session.members[caller], access);
     for (const s of specs) assert(!session.members[s.name], `Member "@${s.name}" already exists (killed names cannot be reused).`);
 
     if (autoWorktree) {
@@ -1146,14 +1573,14 @@ export class SwarmRuntime {
       });
     }
     const briefPosts = specs.map((s) => this.board.appendPost(session.swarmId, {
-      agent: caller, channel: postChannel, text: `@${s.name} ${s.brief}`, kind: "brief",
+      agent: caller, channel: postChannel, text: `@${s.name} ${plan.waveNotice || s.brief}`, kind: "brief",
       routing: { kind: "normal", wakeTargets: [s.name], all: false, suppressProseMentions: true },
     }));
     const batchHead = briefPosts.at(-1).seq;
     const created = specs.map((s, i) => {
       const rec = this.board.addMemberRecord(session.swarmId, {
         name: s.name, label: role || null, group: s.group, harness: effectiveHarness, addedBy: caller, forkParent: forkSource?.name || null,
-        model: resolvedModel, modelProvider: modelProvider || null, effort: resolvedEffort, sandbox: effectiveSandbox,
+        model: resolvedModel, modelProvider: modelProvider || null, effort: resolvedEffort, ...access, extraDirs: [...access.extraDirs],
         pure, backend: backendFor(effectiveHarness, pure), autoWorktree, allowSharedCheckout,
         channels: ["main", ...extraCh], workspace: workspaces[i], read_seq: batchHead,
         // Store overrides only. A missing override follows future swarm settings.
@@ -1181,9 +1608,52 @@ export class SwarmRuntime {
   _assertModelIdle(session, m, action) {
     const ws = this.workers.get(workerKey(session.swarmId, m.name));
     if (ws?.teardownError) throw ws.teardownError;
-    const busy = m.retrying ? "retrying" : ws?.starting && !ws.active ? "starting"
+    const busy = m.retrying ? "retrying" : (ws?.refreshingAuth || ws?.starting) && !ws.active ? "starting"
       : ws?.active || m.state === "working" ? "working" : null;
     assert(!busy, `Cannot ${action} @${m.name} while it is ${busy}. Interrupt it first.`);
+  }
+
+  setWorkerAccess(swarmId, caller, args = {}) {
+    assert(caller === "coordinator", "Permission denied: only the coordinator can change worker access.");
+    const session = this.board.resolveSwarm(swarmId, { contextId: args.contextId ?? null });
+    validateAccess(args);
+    assert(args.name && args.name !== "coordinator", "A worker name is required to change access.");
+    const targets = this._resolveTargets(session, caller, args.name);
+    const updated = [], skippedNoop = [];
+    // Validate the entire selection before dropping any resumable sessions.
+    const changes = [];
+    for (const m of targets) {
+      this._assertModelIdle(session, m, "change access for");
+      const key = workerKey(session.swarmId, m.name), ws = this.workers.get(key);
+      assert(!ws?.killing && !ws?.stopping && !ws?.loop && !this.isWorkerQueued(session.swarmId, m.name)
+        && !this.slots.localActive.has(key), `Cannot change access for @${m.name} while queued or active.`);
+      const cwd = m.workspace?.actualCwd || session.meta.cwd;
+      const access = resolveAccess(args, session.meta, cwd, m.workspace?.mode, m);
+      if (access.sandbox === m.sandbox && access.allowInternet === (m.allowInternet ?? null)
+          && JSON.stringify(access.extraDirs) === JSON.stringify(m.extraDirs || [])) {
+        skippedNoop.push(m.name);
+        continue;
+      }
+      let workspace = m.workspace;
+      if (!isWriteSandbox(m.sandbox) && isWriteSandbox(access.sandbox) && !m.allowSharedCheckout && workspace?.mode !== "worktree") {
+        const checkout = getGitCheckoutIdentity(cwd);
+        assert(!this._hasActiveWriterConflict(checkout.topLevel || checkout.canonicalPath),
+          `Cannot grant write access to @${m.name} while another writer owns this checkout.`);
+        if (!checkout.isGit || !checkout.hasHead) workspace = { ...workspace, serializeDir: resolveCanonicalPath(cwd) };
+      } else if (!isWriteSandbox(access.sandbox) && workspace?.serializeDir) {
+        workspace = { ...workspace, serializeDir: null };
+      }
+      changes.push({ m, ws, access, workspace });
+    }
+    for (const { m, ws, access, workspace } of changes) {
+      this.bridge.revokeWorker(session.swarmId, m.name);
+      this._dropThread(session, m, { reason: "Worker access changed" });
+      if (ws) ws.modelReset = false;
+      this.board.updateMember(session.swarmId, m.name, { ...access, workspace, resolvedModel: null });
+      updated.push(m.name);
+    }
+    if (updated.length) this._invalidateWorktreeOverview(session.swarmId);
+    return { swarmId: session.swarmId, updated, skippedNoop };
   }
 
   switchModel(swarmId, caller, { name, model, modelProvider, effort, reason, resetThread = false, contextId = null }) {
@@ -1256,10 +1726,10 @@ export class SwarmRuntime {
       const needsModelReset = !dropThread && !(providerChanged && h === "codex") && (!sameModelAndProvider || (h !== "codex" && !sameEffort) || hadError || resetThread);
       if (needsModelReset) {
         ws.modelReset = true;
-        // A native Gemini model change starts a new session. Forget the old
+        // A streaming CLI model change starts a new session. Forget the old
         // id now, including across restarts or an unsuccessful first launch.
-        if (h === "gemini" && m.threadId && m.state !== "working") {
-          this._dropThread(session, m, { reason: reason || "Gemini model change" });
+        if (isStreamingCli(h) && m.threadId && m.state !== "working") {
+          this._dropThread(session, m, { reason: reason || HARNESS_META[h].label + " model change" });
         }
       }
       if (m.name !== caller && !m.policyBlocked && (hadError || ws.wakeups.size > 0)) {
@@ -1399,6 +1869,7 @@ export class SwarmRuntime {
   async _interruptActive(swarmId, m, { dropQueued = false } = {}) {
     const key = workerKey(swarmId, m.name);
     const ws = this.workers.get(key);
+    const wasQueued = dropQueued && Boolean(ws?.initialPrompt || ws?.wakeups.size || ws?.starting || ws?.abort);
     // An explicit interrupt also cancels pending admission and any unaccepted
     // input from before the interrupt. A later post can start fresh work.
     if (ws && dropQueued) {
@@ -1415,7 +1886,14 @@ export class SwarmRuntime {
       return false;
     }
     ws?.abort?.abort();
-    if (!active) return false;
+    if (!active) {
+      // Admission or lock backoff may have no running dispatch to finalize.
+      // Kill remains provisional until killWorkers confirms teardown.
+      if (wasQueued && !ws.killing && !m.killed) {
+        this._recordWaveTerminal(swarmId, m.name, { outcome: "paused", terminalReason: "interrupted" });
+      }
+      return false;
+    }
     const h = m.harness || "codex";
     if (h === "codex" && m.pure && ws.stopPure) {
       await ws.stopPure();
@@ -1437,7 +1915,7 @@ export class SwarmRuntime {
     } else if (this.drivers[h]) {
       if (!ws.stopping) {
         ws.stopping = Promise.resolve().then(() => this.drivers[h].interrupt(key)).then((stopped) => {
-          if (h === "gemini" && stopped === false) throw new Error("Gemini process tree termination could not be verified.");
+          if (isStreamingCli(h) && stopped === false) throw new Error(HARNESS_META[h].label + " process tree termination could not be verified.");
         }).catch((error) => {
           ws.teardownError = error;
           throw error;
@@ -1460,9 +1938,23 @@ export class SwarmRuntime {
     return { swarmId: session.swarmId, interrupted };
   }
 
-  /** Whether a member's managed worktree was integrated with no turn since (safe to discard). */
+  /** Whether a member's managed worktree still matches its last integrated snapshot (fail-closed). */
+  _worktreeMatchesIntegratedSnapshot(m) {
+    if (!m?.worktreeIntegratedAt || !m?.worktreeIntegratedFingerprint || m.workspace?.mode !== "worktree") return false;
+    try {
+      const current = captureWorktreeStateFingerprint(m, {
+        strategy: m.worktreeIntegratedStrategy || "patch",
+        includeUntracked: true,
+      });
+      return Boolean(current?.fingerprint && current.fingerprint === m.worktreeIntegratedFingerprint);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether a member's managed worktree was integrated with no edits or turns since (safe to discard). */
   _worktreeSafeToDiscard(m) {
-    return Boolean(m?.worktreeIntegratedAt && m.state !== "working" && !m.retrying);
+    return Boolean(m?.worktreeIntegratedAt && m.state !== "working" && !m.retrying) && this._worktreeMatchesIntegratedSnapshot(m);
   }
 
   async killWorkers(swarmId, caller, { name, contextId = null, discard = false, skipCompress = false } = {}) {
@@ -1470,42 +1962,46 @@ export class SwarmRuntime {
     assert(name, "name is required for action='kill'.");
     const targets = this._resolveTargets(session, caller, name, { allowSelf: false }), killed = [], orphans = new Set(), retainedWorktrees = [];
     for (const m of targets) {
-      const key = workerKey(session.swarmId, m.name), ws = this.workers.get(key);
-      const safeDiscard = this._worktreeSafeToDiscard(m);
-      const loopPromise = ws?.loop || null;
+      // Restored members may have no in-memory worker yet. Their provisional
+      // killed state must also be hidden from barriers until teardown returns.
+      const key = workerKey(session.swarmId, m.name), ws = this._ws(session.swarmId, m.name);
+      const idleIntegratedBeforeKill = Boolean(m?.worktreeIntegratedAt && m?.worktreeIntegratedFingerprint && m.state !== "working" && !m.retrying);
+      const loopPromise = ws.loop;
       const h = m.harness || "codex";
       this.board.updateMember(session.swarmId, m.name, { killed: true, state: "killed", killedAt: nowIso(), retrying: false, nextRetryAt: null, queueReason: null });
-      if (ws) { ws.killing = true; ws.modelReset = false; }
+      ws.killing = true;
+      ws.modelReset = false;
       this.bridge.revokeWorker(session.swarmId, m.name);
       try {
         await this._interruptActive(session.swarmId, m, { dropQueued: true });
-        if (ws?.active && ws.active.kind !== "appserver") ws.active.finish({ status: "interrupted", error: null });
+        if (ws.active && ws.active.kind !== "appserver") ws.active.finish({ status: "interrupted", error: null });
         if (h !== "codex" && this.drivers[h]) {
           const stopped = await this.drivers[h].cleanupWorker?.(key, { sessionDir: session.dir, workerName: m.name });
           if (stopped === false) throw new Error(`Unable to verify process tree termination for @${m.name}.`);
         }
-        if (ws?.stopPure) await ws.stopPure();
-        if (h === "codex" || h === "gemini" || m.pure) await loopPromise;
-        if (h === "codex" && !m.pure && ws?.teardownError) {
+        if (ws.stopPure) await ws.stopPure();
+        if (h === "codex" || isStreamingCli(h) || m.pure) await loopPromise;
+        if (h === "codex" && !m.pure && ws.teardownError) {
           const stopped = await this._appServerFor(m.modelProvider).finishTeardown?.();
           if (stopped === false) throw new Error("Codex client teardown could not be verified.");
         }
         await this._tryDeleteThreadTree(session.swarmId, m);
-        if (ws) ws.stopPure = null;
-        if (ws) ws.teardownError = null;
+        ws.stopPure = null;
+        ws.teardownError = null;
       } catch (error) {
         // Keep the slot and make the worker addressable for a cleanup retry.
-        if (ws) ws.teardownError = error;
+        ws.teardownError = error;
         this.board.updateMember(session.swarmId, m.name, {
-          killed: false, killedAt: null, state: ws?.active ? "working" : "waiting",
+          killed: false, killedAt: null, state: ws.active ? "working" : "waiting",
           lastError: { code: "WORKER_TEARDOWN_FAILED", message: redactSecrets(error.message), retryable: false, at: nowIso() },
           lastActivity: "Worker cleanup failed. Writer lease retained. Retry kill.",
         });
         throw error;
       } finally {
-        if (ws) ws.killing = false;
+        ws.killing = false;
       }
       this.slots.release(key);
+      this._recordWaveTerminal(session.swarmId, m.name, { outcome: "killed" });
       if (m.workspace?.mode === "worktree") {
         // Wait briefly for child processes / turn loop to release CWD handles before removing worktrees on Windows.
         if (loopPromise) {
@@ -1515,6 +2011,7 @@ export class SwarmRuntime {
           ]);
         }
         try {
+          const safeDiscard = !discard && idleIntegratedBeforeKill && this._worktreeMatchesIntegratedSnapshot(m);
           const res = await removeWorktreeAsync(m.workspace, { discard: Boolean(discard) || safeDiscard });
           if (res?.retained) {
             retainedWorktrees.push({
@@ -1557,19 +2054,20 @@ export class SwarmRuntime {
     for (const key of [...this.workers.keys()]) if (key.startsWith(`${id}:`)) this.workers.delete(key);
     for (const [tid, ref] of [...this.threadIndex.entries()]) if (ref.swarmId === id) this.threadIndex.delete(tid);
     this.bridge.revokeSwarm(id);
-    this._wtOverview.delete(id);
-    this._wtOverviewRev.delete(id);
+    for (const [key, value] of this._mergePreviews) if (value.swarmId === id) this._mergePreviews.delete(key);
     this._nativeRev.delete(id);
     this._doneCompressed.delete(id);
     for (const wk of [...this._hungWarned]) if (wk.startsWith(`${id}:`)) this._hungWarned.delete(wk);
     // Only wipe the swarm's worktree root when explicitly discarding; otherwise retained (unintegrated) work survives.
     const swarmWtDir = path.join(this.dataDir, "worktrees", id);
     if (discard) {
-      await pruneWorktrees({ dataDir: this.dataDir, swarmId: id, baseCwd: session.meta.cwd, force: true }).catch(() => {});
+      await this.pruneWorktrees(id, { force: true }).catch(() => {});
       await fs.promises.rm(swarmWtDir, { recursive: true, force: true }).catch(() => {});
     } else if (!retainedWorktrees.length) {
       await fs.promises.rmdir(swarmWtDir).catch(() => {});
     }
+    this._wtOverview.delete(id);
+    this._wtOverviewRev.delete(id);
     const res = this.board.deleteSwarm(id, { contextId });
     return { ...res, retainedWorktrees };
   }
@@ -1622,11 +2120,139 @@ export class SwarmRuntime {
     return opts.status ? this.board.getStatusTable(id) : this.board.readPosts(id, opts);
   }
 
-  waitForBoard(swarmId, { since, mentions_only = true, timeoutSec = 120, maxTimeoutSec = 145, contextId = null, updateCursor = true } = {}) {
+  _waitForWave(session, { waveId, until = "settled", requiredRoles, quorumCount, since, mentions_only = true, updateCursor = true }, waitMs) {
+    const { swarmId } = session;
+    const start = this.board.getWave(swarmId, waveId);
+    if (!start) throw Object.assign(new Error(`Wave "${waveId}" not found.`), { code: "WAVE_NOT_FOUND" });
+    since ??= start.cursor;
+    requiredRoles ??= start.requiredRoles;
+    assert(Number.isInteger(since) && since >= 0, "since must be a non-negative integer.");
+    assert(["settled", "quorum", "decision"].includes(until), "until must be settled, quorum or decision.");
+    assert(Array.isArray(requiredRoles) && requiredRoles.every((v) => typeof v === "string" && v.trim()), "Invalid requiredRoles.");
+    const roles = new Map(start.workers.map((w) => {
+      const name = waveWorkerName(w);
+      return [name, w.role || session.members[name]?.label || name];
+    }));
+    const assignedRoles = new Set(roles.values());
+    quorumCount ??= Math.floor(roles.size / 2) + 1;
+    if (until === "quorum") assert(Number.isInteger(quorumCount) && quorumCount > 0 && quorumCount <= roles.size,
+      "quorumCount must be between 1 and the wave worker count.");
+
+    // Read each new post at most once. Ordinary mentions contribute evidence
+    // to the result, but only an actionable signal can release a pending wait.
+    let index = 0, blocker = null, decision = false;
+    const messages = [];
+    const evaluate = () => {
+      const wave = this.board.getWave(swarmId, waveId);
+      while (index < session.posts.length) {
+        const post = session.posts[index++];
+        if (post.seq <= Math.max(since, start.cursor) || post.kind === "brief") continue;
+        const monitor = post.agent === "monitor" && (post.text.includes(waveId)
+          || [...roles.keys()].some((name) => post.text.includes(`worker "${name}"`)));
+        if (!monitor && !roles.has(post.agent)) continue;
+        const signal = wavePostSignal(post);
+        if (signal || this.board.doesPostWakeMember(session, "coordinator", post, { mentionsOnly: mentions_only })
+            || this._doesPostNeedNativeRelay(session, post)) messages.push(post);
+        if (WAVE_FAILED.has(signal)) blocker ??= signal;
+        if (signal === "decision") decision = true;
+      }
+
+      // The digest deliberately truncates receipts. Always use the complete
+      // registry to decide quorum, failures and coverage of required roles.
+      const passed = new Set(), covered = new Set();
+      const failure = (name, status) => requiredRoles.includes(roles.get(name)) ? "required_role_failed" : status;
+      for (const r of wave.receipts) {
+        if (WAVE_FAILED.has(r.status)) return failure(r.workerName, r.status);
+        if (WAVE_PASSED.has(r.status)) {
+          passed.add(r.workerName);
+          covered.add(roles.get(r.workerName));
+        }
+        if (r.verdict) decision = true;
+      }
+      for (const name of roles.keys()) {
+        if (passed.has(name) || this.workers.get(workerKey(swarmId, name))?.killing) continue;
+        const status = waveFailure(session.members[name]);
+        if (status) return failure(name, status);
+      }
+      if (blocker) return blocker;
+      if (requiredRoles.some((role) => !assignedRoles.has(role))) return "required_role_failed";
+      const rolesMet = requiredRoles.every((role) => covered.has(role));
+      if (until === "quorum") return rolesMet && passed.size >= quorumCount ? "quorum" : null;
+      if (until === "decision" && (decision || (requiredRoles.length && rolesMet))) return "decision";
+      if (rolesMet && passed.size === roles.size && this.board.buildWaveDigest(swarmId, waveId).pending === 0) return until;
+      return null;
+    };
+    const reply = (reason) => {
+      const last = messages.at(-1)?.seq;
+      if (updateCursor && !this.cliMode && last > (session.members.coordinator.read_seq || 0)) {
+        this.board.updateMember(swarmId, "coordinator", { read_seq: last });
+      }
+      return {
+        swarmId, waveId, barrierMet: reason === until, reason, timedOut: reason === "timeout",
+        digest: this.board.buildWaveDigest(swarmId, waveId), messages, head: session.head,
+      };
+    };
+    const ready = evaluate();
+    if (ready) return Promise.resolve(reply(ready));
+    if (!this.cliMode) {
+      this.board.updateMember(swarmId, "coordinator", { state: "waiting", parked_on: { mode: "wave", waveId, until, since } });
+      this._ensureStallTimer(swarmId);
+    }
+    return new Promise((resolve, reject) => {
+      const waiters = this.coordWaiters.get(swarmId) || new Set();
+      this.coordWaiters.set(swarmId, waiters);
+      let settled = false, queued = false, watcher;
+      const finish = (reason, error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        for (const event of ["post", "member", "wave"]) this.board.off(event, onChange);
+        waiters.delete(cancel);
+        if (!waiters.size) this.coordWaiters.delete(swarmId);
+        try { watcher?.close(); } catch {}
+        if (error) return reject(error);
+        try { resolve(reply(reason)); } catch (err) { reject(err); }
+      };
+      const cancel = () => finish("timeout");
+      const onChange = (event) => {
+        if (settled || queued || event.swarmId !== swarmId || (event.waveId && event.waveId !== waveId)) return;
+        if (event.member && (!roles.has(event.member.name) || (event.member.state === "working" && !event.member.policyBlocked))) return;
+        if (event.post && !roles.has(event.post.agent) && event.post.agent !== "monitor") return;
+        // Coalesce member/auto-post/receipt writes from one terminal turn.
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          if (settled) return;
+          try {
+            const reason = evaluate();
+            if (reason) finish(reason);
+          } catch (err) { finish(null, err); }
+        });
+      };
+      const timer = setTimeout(cancel, waitMs);
+      waiters.add(cancel);
+      for (const event of ["post", "member", "wave"]) this.board.on(event, onChange);
+      if (this.cliMode) {
+        const sync = () => {
+          if (settled) return;
+          try { this.board.syncSwarmFromDisk(swarmId); } catch {}
+        };
+        try {
+          watcher = fs.watch(session.dir, sync);
+          watcher.on("error", () => {});
+        } catch {}
+        sync();
+      }
+    });
+  }
+
+  waitForBoard(swarmId, opts = {}) {
+    const { since, mentions_only = true, timeoutSec = 120, maxTimeoutSec = 145, contextId = null, updateCursor = true } = opts;
     const session = this.board.resolveSwarm(swarmId, { contextId });
     if (this.cliMode) this.board.syncSwarmFromDisk?.(session.swarmId);
-    assert(Number.isInteger(since) && since >= 0, "since must be a non-negative integer.");
     const waitMs = Math.max(1, Math.min(Number(timeoutSec) || 120, Math.max(1, Number(maxTimeoutSec) || 145))) * 1000;
+    if (opts.waveId != null) return this._waitForWave(session, opts, waitMs);
+    assert(Number.isInteger(since) && since >= 0, "since must be a non-negative integer.");
     const wakesCoord = (p) => this.board.doesPostWakeMember(session, "coordinator", p, { mentionsOnly: mentions_only })
       || this._doesPostNeedNativeRelay(session, p);
     const reply = (timedOut, messages) => {
@@ -1790,7 +2416,11 @@ export class SwarmRuntime {
         if (!m || m.killed || ws.teardownError || ws.killing || (!ws.initialPrompt && !ws.wakeups.size)) return;
         const outcome = await this._executeTurnWithRetry(swarmId, name, ws);
         if (outcome === "lock_backoff") {
-          await abortableSleep(2_000, null);
+          // A queued kill waits for this loop before it can finalize a receipt.
+          if (this.closed || !this.isWorkerQueued(swarmId, name)) return;
+          ws.abort = new AbortController();
+          try { await abortableSleep(2_000, ws.abort.signal); }
+          finally { ws.abort = null; }
           continue;
         }
         if (outcome === "aborted") return;
@@ -1805,6 +2435,18 @@ export class SwarmRuntime {
       if (ws.starting?.client === client || (ws.active?.kind === "appserver" && ws.active.client === client)) return true;
     }
     return false;
+  }
+
+  _idleAuthRefresh(swarmId, member, client) {
+    // All starts sharing this client must wait for an in-flight recycle.
+    // Fresh thread/start calls already check auth in AppServerClient.
+    const pending = this._authRefreshes.get(client);
+    if (pending) return pending;
+    if (member.modelProvider || !(member.threadId || member.forkParent) || !client.refreshIfAuthChanged
+        || this._hasOtherActiveCodexTurn(swarmId, member.name, client)) return null;
+    const refresh = Promise.resolve().then(() => client.refreshIfAuthChanged());
+    this._authRefreshes.set(client, refresh);
+    return refresh;
   }
 
   async _acquireWorkerSlot(session, member, signal) {
@@ -1874,6 +2516,65 @@ export class SwarmRuntime {
     // A failed notification must not undo delivery or prevent finalization.
     try { return this.postMessage(swarmId, { ...post, agent: "monitor" }); }
     catch { return null; }
+  }
+
+  _reconcileWaveAssignments(session) {
+    // Only the recovering runtime may settle lost work. CLI readers and
+    // swarms owned by a live process have not lost their in-memory queues.
+    if (!session.loadNormalized || session.ownerState === "self" || session.ownerState === "other" || session.corruptFiles.has("members.json")) return;
+    for (const wave of Object.values(session.waves)) {
+      for (const assignment of openWaveAssignments(wave)) {
+        const name = assignment.workerName, member = session.members[name];
+        const status = waveFailure(member) || "failed";
+        if (member && status !== "killed" && this._workerBusy(session.swarmId, member)) continue;
+        const errorCode = status === "killed" ? "killed" : member?.lastError?.code || "interrupted";
+        this._saveWaveTerminal(session, wave, assignment, status, errorCode);
+      }
+    }
+  }
+
+  _saveWaveTerminal(session, wave, assignment, status, errorCode, seq = session.head) {
+    const { swarmId } = session, { workerName, taskId } = assignment;
+    try {
+      this.board.recordWaveReceipt(swarmId, {
+        waveId: wave.waveId, workerName, taskId, status, seq: Math.max(seq, assignment.seq ?? 0), errorCode,
+      });
+    } catch (error) {
+      this._postMonitor(swarmId, {
+        kind: "system", text: `@coordinator [error] Failed to save ${wave.waveId} receipt for @${workerName}: ${redactSecrets(error.message)}`,
+        routing: { kind: "monitor", wakeTargets: ["coordinator"], all: false, suppressProseMentions: true },
+      });
+    }
+  }
+
+  _recordWaveTerminal(swarmId, name, terminal) {
+    const session = this.board.sessions.get(swarmId);
+    const member = session?.members[name];
+    if (!member) return;
+    for (const wave of Object.values(session.waves)) {
+      if (!wave.workers.some((w) => waveWorkerName(w) === name)) continue;
+      const post = member.last_post_seq > wave.cursor ? session.posts.findLast((p) => p.seq === member.last_post_seq) : null;
+      let status, errorCode = null;
+      if (terminal.outcome === "killed") {
+        status = "killed";
+        errorCode = "killed";
+      } else if (terminal.terminalReason === "interrupted") {
+        status = "failed";
+        errorCode = "interrupted";
+      } else if (terminal.outcome === "succeeded") {
+        const signal = wavePostSignal(post);
+        status = WAVE_FAILED.has(signal) ? signal : post && isCompletionNotice(post) ? "done" : "passed";
+      } else if (terminal.outcome === "failed") {
+        status = waveFailure(member) || "failed";
+        errorCode = member.lastError?.code || terminal.errorKind;
+      } else if (terminal.errorKind?.startsWith("max_turn_")) {
+        status = "blocked";
+        errorCode = terminal.errorKind;
+      } else continue;
+      for (const assignment of openWaveAssignments(wave)) {
+        if (assignment.workerName === name) this._saveWaveTerminal(session, wave, assignment, status, errorCode, post?.seq);
+      }
+    }
   }
 
   async _executeTurnWithRetry(swarmId, name, ws) {
@@ -1997,8 +2698,8 @@ export class SwarmRuntime {
             };
             ws.initialPrompt = [held ? held.intro : dispatch.prompt, ws.initialPrompt].filter(Boolean).join("\n\n") || null;
             ws.queuedAt ||= nowIso();
-            terminal = { outcome: "paused", errorKind: "lock_timeout", terminalReason: "lock_timeout" };
           }
+          terminal = { outcome: "paused", errorKind: "lock_timeout", terminalReason: "lock_timeout" };
           return "lock_backoff";
         }
 
@@ -2010,16 +2711,16 @@ export class SwarmRuntime {
         try {
           if (canceled()) return "aborted";
           const m = current();
-          // Admission may be queued. From here through completion the selected
-          // provider and its process must stay reserved, including thread/start.
           const h = m.harness || "codex";
           const provider = m.modelProvider || null;
-          ws.starting = { provider, client: h === "codex" && !m.pure ? this._appServerFor(provider) : null };
+          const client = h === "codex" && !m.pure ? this._appServerFor(provider) : null;
           memberSnapshot = m;
           if (!dispatch) {
             dispatch = this._takeWorkerPrompt(session, m, ws);
             if (!dispatch.prompt) return "done";
-            if (m.worktreeIntegratedAt) this.board.updateMember(swarmId, name, { worktreeIntegratedAt: null }, { immediate: false });
+            if (m.worktreeIntegratedAt || m.worktreeIntegratedFingerprint) {
+              this.board.updateMember(swarmId, name, { worktreeIntegratedAt: null, worktreeIntegratedFingerprint: null, worktreeIntegratedStrategy: null }, { immediate: false });
+            }
             for (const wk of this._hungWarned) if (wk.startsWith(`${key}:`)) this._hungWarned.delete(wk);
           }
           prompt = attempt === 0 ? dispatch.prompt : retryPrompt(m);
@@ -2063,6 +2764,19 @@ export class SwarmRuntime {
 
           requestedEffort = m.effort || defaultEffortForHarness(h);
           const opts = { onAccepted, maxTurnTokens: m.maxTurnTokens ?? session.meta.maxTurnTokens ?? null };
+          const refresh = client && this._idleAuthRefresh(swarmId, m, client);
+          if (refresh) {
+            ws.refreshingAuth = true;
+            try { await refresh; }
+            finally {
+              ws.refreshingAuth = false;
+              if (this._authRefreshes.get(client) === refresh) this._authRefreshes.delete(client);
+            }
+            signal.throwIfAborted();
+          }
+          // Reserve the client synchronously as we leave the idle gate, before
+          // ensureEnv or any thread RPC can yield to another dispatch.
+          ws.starting = { provider, client };
           if (h !== "codex") out = await this._runExternalHarnessTurn(session, m, ws, prompt, opts);
           else if (m.pure) out = await this._runPureTurn(session, m, ws, prompt, opts);
           else out = await this._runSingleTurn(session, m, ws, prompt, opts);
@@ -2212,6 +2926,8 @@ export class SwarmRuntime {
       if (m && !m.killed && (m.retrying || m.state === "working" || m.queueReason || m.nextRetryAt)) {
         try { this.board.updateMember(swarmId, name, idlePatch); } catch {}
       }
+      // Kill is tentative until teardown succeeds and the lease is released.
+      if (terminal.outcome !== "killed") this._recordWaveTerminal(swarmId, name, terminal);
       if (firstSlotGrantedAt) recordDispatch();
     }
   }
@@ -2255,7 +2971,7 @@ export class SwarmRuntime {
     const active = {
       kind: "external",
       swarmId, name, harness, threadId: member.threadId || null, turnId: `${harness}-${Date.now()}`,
-      scrub: harness === "gemini" ? geminiRedactor(process.env, bridgeToken) : null,
+      scrub: isStreamingCli(harness) ? providerRedactor(process.env, bridgeToken) : null,
       maxTurnTokens: opts.maxTurnTokens ?? null, tokenWarned: false, guardrailTriggered: null,
       postedDuringTurn: false, progressItems: 0, commandCount: 0, startupRitualCount: 0,
       interactiveHangSuspected: false, activeCommands: new Map(), startedAt, lastProgressAt: startedAt,
@@ -2272,7 +2988,7 @@ export class SwarmRuntime {
       active.threadId = threadId;
       this.board.updateMember(swarmId, name, { threadId, ...(model ? { resolvedModel: model } : {}) });
     };
-    let sessionConfirmed = harness !== "gemini";
+    let sessionConfirmed = !isStreamingCli(harness);
     let pendingSession = null;
     const accept = () => {
       if (ws.active !== active || isCanceled()) return;
@@ -2296,6 +3012,9 @@ export class SwarmRuntime {
       cwd,
       workspace: member.workspace,
       sandbox: member.sandbox,
+      fileAccess: member.fileAccess ?? fileAccessOf(member.sandbox),
+      allowInternet: member.allowInternet ?? null,
+      extraDirs: member.extraDirs || [],
       model: member.model || null,
       modelProvider: member.modelProvider || null,
       effort: reqEffort,
@@ -2315,7 +3034,7 @@ export class SwarmRuntime {
         // Pi/OMP can announce the session during get_state, before sending the
         // prompt. Only a turn acknowledgement or actual output proves delivery.
         if (ev.type === "turnStarted" || ev.type === "turnAccepted" || ev.type === "item"
-          || (ev.type === "delta" && ev.delta) || (ev.type === "usage" && (harness !== "gemini" || !ev.terminal) && !usageIsZero(normUsage(ev.usage)))) {
+          || (ev.type === "delta" && ev.delta) || (ev.type === "usage" && (!isStreamingCli(harness) || !ev.terminal) && !usageIsZero(normUsage(ev.usage)))) {
           accept();
         }
         if (ev.type === "threadStarted" && ev.threadId) {
@@ -2401,6 +3120,8 @@ export class SwarmRuntime {
       codexHome: this.appServer.codexHome || null,
       cwd,
       sandbox: member.sandbox,
+      allowInternet: member.allowInternet,
+      extraDirs: member.extraDirs,
       model: member.model || null,
       modelProvider: provider,
       providerEnv,
@@ -2469,6 +3190,7 @@ export class SwarmRuntime {
     };
     requireProviderReady(provider);
     const provOpts = provider ? buildCodexProviderOptions(provider) : null;
+    const config = codexAccessConfig(member, provOpts?.config);
     if (typeof client.ensureEnv === "function") {
       await client.ensureEnv(provOpts?.childEnv || {}, { modelProvider: provider, canRestart: !this._hasOtherActiveCodexTurn(swarmId, name, client) });
       if (isCanceled()) return abortEarly();
@@ -2485,12 +3207,12 @@ export class SwarmRuntime {
       const opened = fork
         ? await client.forkThread({
             threadId: fork.threadId, cwd, sandbox: member.sandbox,
-            model: member.model, modelProvider: provOpts?.modelProvider || null, config: provOpts?.config || null,
+            model: member.model, modelProvider: provOpts?.modelProvider || null, config,
             developerInstructions: instructions,
           })
         : await client.startThread({
             cwd, sandbox: member.sandbox, model: member.model,
-            modelProvider: provOpts?.modelProvider || null, config: provOpts?.config || null,
+            modelProvider: provOpts?.modelProvider || null, config,
             developerInstructions: instructions, dynamicTools: WORKER_DYNAMIC_TOOLS,
           });
       assertTarget(null, opened);
@@ -2511,7 +3233,7 @@ export class SwarmRuntime {
         : member.model;
       const resumed = await client.resumeThread({
         threadId, cwd, sandbox: member.sandbox, model: swapModel,
-        modelProvider: provOpts?.modelProvider || null, config: provOpts?.config || null,
+        modelProvider: provOpts?.modelProvider || null, config,
         forceModelSwap: ws.modelReset,
       });
       assertTarget(threadId, resumed);
@@ -2539,7 +3261,7 @@ export class SwarmRuntime {
     const startedAt = nowIso();
     const active = {
       kind: "appserver", modelProvider: provider, client, startSettled, done: donePromise,
-      scrub: provider === "gemini" ? geminiRedactor(process.env) : null,
+      scrub: provider === "gemini" || provider === "xai" ? providerRedactor(process.env) : null,
       procGeneration: procGeneration ?? client.procGeneration ?? null,
       swarmId, name, threadId, turnId: null, earlyCompletions: new Map(),
       baselineBefore, maxTurnTokens: opts.maxTurnTokens ?? null, tokenWarned: false, guardrailTriggered: null,
@@ -2568,7 +3290,7 @@ export class SwarmRuntime {
       assertTarget(threadId);
       started = await client.startTurn({
         threadId, text, model: cur.model || null, modelProvider: provider, effort,
-        sandboxPolicy: toSandboxPolicy(cur.sandbox, cwd),
+        sandboxPolicy: toSandboxPolicy(cur.sandbox, cwd, cur),
       });
     } catch (err) {
       if (!isCanceled()) throw err;
@@ -2821,11 +3543,23 @@ export class SwarmRuntime {
   _markIntegratedMembers(session, members, report, dryRun, includeUntracked = true) {
     if (dryRun || !report?.ok || includeUntracked === false) return;
     const integratedNames = new Set(Array.isArray(report.integrated) && report.integrated.length ? report.integrated : members.map((m) => m.name));
+    const fingerprints = report.integratedFingerprints && typeof report.integratedFingerprints === "object" ? report.integratedFingerprints : null;
     const ts = nowIso();
     for (const m of members) {
-      if (integratedNames.has(m.name) && session.members[m.name] && !session.members[m.name].killed) {
-        this.board.updateMember(session.swarmId, m.name, { worktreeIntegratedAt: ts });
+      if (!integratedNames.has(m.name) || !session.members[m.name] || session.members[m.name].killed) continue;
+      const fp = fingerprints ? fingerprints[m.name] : null;
+      if (fingerprints && !fp?.fingerprint) {
+        // Newer worktree edits exist beyond the integrated snapshot; never bypass kill retention.
+        if (session.members[m.name].worktreeIntegratedAt || session.members[m.name].worktreeIntegratedFingerprint) {
+          this.board.updateMember(session.swarmId, m.name, { worktreeIntegratedAt: null, worktreeIntegratedFingerprint: null, worktreeIntegratedStrategy: null });
+        }
+        continue;
       }
+      this.board.updateMember(session.swarmId, m.name, {
+        worktreeIntegratedAt: ts,
+        worktreeIntegratedFingerprint: fp?.fingerprint || null,
+        worktreeIntegratedStrategy: fp?.strategy || report.strategy || "patch",
+      });
     }
     this._invalidateWorktreeOverview(session.swarmId);
   }
@@ -2833,14 +3567,77 @@ export class SwarmRuntime {
   async runMergeCheckAsync(swarmId, { workers, contextId = null } = {}) {
     return mergeCheckAsync(this._worktreeMembers(this.board.resolveSwarm(swarmId, { contextId }), workers));
   }
-  runIntegrate(swarmId, { workers, dryRun = false, includeUntracked = true, strategy = "patch", contextId = null } = {}) {
+  _workerBusy(swarmId, member) {
+    const ws = this.workers.get(workerKey(swarmId, member.name));
+    return member.state === "working" || member.retrying || ws?.active || ws?.refreshingAuth || ws?.starting || ws?.stopping || ws?.killing
+      || ws?.teardownError || this.isWorkerQueued(swarmId, member.name);
+  }
+
+  _busyAuthor(swarmId, member) {
+    return this._workerBusy(swarmId, member)
+      || (member.workspace?.worktreeRoot && this.slots.findActiveWriterConflict(resolveCanonicalPath(member.workspace.worktreeRoot)));
+  }
+
+  preflightIntegrate(swarmId, { workers, strategy = "patch", includeUntracked = true, contextId = null } = {}) {
     const session = this.board.resolveSwarm(swarmId, { contextId });
     const members = this._worktreeMembers(session, workers);
-    const report = integrateWorktrees({ baseCwd: session.meta.cwd, members, dryRun, includeUntracked, strategy });
-    this._markIntegratedMembers(session, members, report, dryRun, includeUntracked);
+    const authors = members.map((m) => this._busyAuthor(session.swarmId, m) ? { ...m, active: true } : m);
+    const preview = createMergePreflight(session.meta.cwd, authors, { strategy, includeUntracked });
+    if (preview.ok && preview.previewId) {
+      this._mergePreviews.delete(preview.previewId);
+      this._mergePreviews.set(preview.previewId, { swarmId: session.swarmId, names: members.map((m) => m.name), preview });
+      if (this._mergePreviews.size > MAX_MERGE_PREVIEWS) this._mergePreviews.delete(this._mergePreviews.keys().next().value);
+    }
+    // Keep full fingerprints private and out of the coordinator's context.
+    const { workerFingerprints, fingerprint, ...summary } = preview;
+    return summary;
+  }
+
+  _verifiedIntegration(session, { previewId, workers, strategy, includeUntracked }) {
+    const cached = this._mergePreviews.get(previewId);
+    if (!cached || cached.swarmId !== session.swarmId) throw staleMergePreview("Unknown or expired previewId for this swarm.");
+    const { preview, names } = cached;
+    if (strategy !== undefined && strategy !== preview.strategy) throw staleMergePreview("Integration strategy changed.");
+    if (includeUntracked !== undefined && includeUntracked !== preview.includeUntracked) throw staleMergePreview("includeUntracked changed.");
+    if (workers != null && (!Array.isArray(workers) || workers.length !== names.length
+        || workers.some((name, i) => name !== names[i]))) throw staleMergePreview("Worker selection or order changed.");
+    const members = names.map((name) => {
+      const member = session.members[name];
+      if (!member || member.killed) throw staleMergePreview(`Worker @${name} is no longer live.`);
+      if (this._busyAuthor(session.swarmId, member)) throw staleMergePreview(`Worker @${name} is working or queued.`);
+      return member;
+    });
+    // Recheck runtime leases after Git inspection, immediately before applying
+    // the verified plan. Worktree code owns both verification and the bytes.
+    const assertIdle = (targetRoot) => {
+      if (this._hasActiveWriterConflict(targetRoot)) throw staleMergePreview("The target checkout has a live writer.");
+      for (const member of members) {
+        if (member !== session.members[member.name] || member.killed || this._busyAuthor(session.swarmId, member)) {
+          throw staleMergePreview(`Worker @${member.name} is no longer idle.`);
+        }
+      }
+    };
+    return { members, strategy: preview.strategy, includeUntracked: preview.includeUntracked, previewId, previewMeta: preview, assertIdle };
+  }
+
+  integrateWorktrees(swarmId, opts = {}) {
+    const { workers, dryRun = false, contextId = null } = opts;
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    const selection = opts.previewId != null
+      ? this._verifiedIntegration(session, opts)
+      : { members: this._worktreeMembers(session, workers), strategy: opts.strategy, includeUntracked: opts.includeUntracked };
+    const report = integrateWorktrees({ baseCwd: session.meta.cwd, dryRun, ...selection });
+    this._markIntegratedMembers(session, selection.members, report, dryRun, selection.includeUntracked);
     return report;
   }
-  async runIntegrateAsync(swarmId, { workers, dryRun = false, includeUntracked = true, strategy = "patch", contextId = null } = {}) {
+  runIntegrate(swarmId, opts = {}) {
+    return this.integrateWorktrees(swarmId, opts);
+  }
+  async runIntegrateAsync(swarmId, opts = {}) {
+    // Do not yield to worker scheduling between verifying the preview and
+    // applying its inputs. Ordinary integrations retain their async Git path.
+    if (opts.previewId != null) return this.integrateWorktrees(swarmId, opts);
+    const { workers, dryRun = false, includeUntracked = true, strategy = "patch", contextId = null } = opts;
     const session = this.board.resolveSwarm(swarmId, { contextId });
     const members = this._worktreeMembers(session, workers);
     const report = await integrateWorktreesAsync({ baseCwd: session.meta.cwd, members, dryRun, includeUntracked, strategy });
@@ -2862,6 +3659,40 @@ export class SwarmRuntime {
       force: Boolean(force),
       activeWorktreeRoots,
     });
+    // A swarm can span several previous storage selections. Outside the
+    // board's private worktrees directory, visit only recorded, retired
+    // workers. A custom root may contain unrelated projects or other swarms.
+    const defaultRoot = path.join(this.dataDir, "worktrees");
+    for (const s of session ? [session] : this.board.sessions.values()) {
+      for (const m of Object.values(s.members)) {
+        const ws = m.workspace, root = ws?.worktreeRoot;
+        if (!m.killed || ws?.mode !== "worktree" || !root
+            || !path.relative(path.join(defaultRoot, s.swarmId, m.name), root)) continue;
+        const dir = path.dirname(root);
+        if (path.basename(dir) !== s.swarmId || path.basename(root) !== m.name) continue;
+        const entry = { swarmId: s.swarmId, name: m.name, worktreeRoot: root, branch: ws.branch || null };
+        try {
+          const info = await fs.promises.lstat(root).catch((err) => {
+            if (err.code !== "ENOENT") throw err;
+          });
+          if (!info?.isDirectory()) continue;
+          const real = resolveCanonicalPath(root);
+          if (activeWorktreeRoots.some((p) => !path.relative(resolveCanonicalPath(p), real))
+              || this.slots.findActiveWriterConflict(real)) continue;
+          const result = await removeWorktreeAsync(ws, { discard: Boolean(force) });
+          if (result.removed) {
+            report.removed.push({ ...entry, discarded: Boolean(force) });
+            await fs.promises.rmdir(path.join(dir, ".trash")).catch(() => {});
+            await fs.promises.rmdir(dir).catch(() => {});
+          } else if (result.retained) {
+            report.retained.push({ ...entry, reason: result.reason, dirty: result.dirty, commitsAhead: result.commitsAhead });
+          }
+        } catch (error) {
+          report.ok = false;
+          report.errors.push({ ...entry, error: error.message });
+        }
+      }
+    }
     if (session) this._invalidateWorktreeOverview(session.swarmId);
     return report;
   }
@@ -3082,6 +3913,7 @@ export class SwarmRuntime {
   }
   async close() {
     this.closed = true;
+    this._mergePreviews.clear();
     for (const t of this.stallTimers.values()) clearInterval(t);
     this.stallTimers.clear();
     for (const ws of this.workers.values()) {

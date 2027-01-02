@@ -1,7 +1,7 @@
 {
   "name": "codex-swarm",
   "displayName": "Codex Swarm",
-  "version": "0.8.2",
+  "version": "0.8.4",
   "author": {
     "name": "LI-VIOLIENT",
     "url": "https://github.com/LI-VIOLIENT"
@@ -11,7 +11,7 @@
     "type": "git",
     "url": "https://github.com/LI-VIOLIENT/codex-swarm"
   },
-  "description": "Coordinate Codex, Google Gemini CLI, Claude Code, Pi, Oh My Pi (OMP), and DeepSeek Harness (DSH) workers on a shared #seq board. Codex model providers include Gemini, Hugging Face, Ollama, LM Studio, and local OpenAI-compatible servers. Includes Board Bridge tools, channels, session forking, thread reset, model and effort changes, pure one-shot workers, automatic Git worktree isolation and retention, cross-process concurrency control for 1-64 workers, telemetry, and a live dashboard.",
+  "description": "Coordinate Codex, Grok Build, Google Gemini CLI, Claude Code, Pi, Oh My Pi (OMP), and DeepSeek Harness (DSH) workers on a shared #seq board. Codex model providers include xAI, Gemini, Hugging Face, Ollama, LM Studio, and local OpenAI-compatible servers. Includes internet and file access settings, Board Bridge tools, channels, session forking, thread reset, model and effort changes, pure one-shot workers, automatic Git worktree isolation and retention, cross-process concurrency control for 1-64 workers, telemetry, and a live dashboard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Run a Codex swarm with parallel investigators and a verifier on the board to audit this repository",

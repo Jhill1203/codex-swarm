@@ -23,9 +23,13 @@ Coordinate a native Antigravity `/swarm` and a Codex Swarm together safely with 
 
 ## Coordinator Federation Workflow
 
-1. **Link the Codex swarm** to the active Antigravity conversation's native `/swarm` (`inboundCursorSeq` initializes to current native `head` unless `fromSeq` is passed, avoiding replay of old posts):
+Use `codex_swarm_ops` for the following requests. Specify the Codex `swarmId` on each call when handling several swarms. Outbox IDs belong to one Codex swarm and differ from board sequence numbers. [Switching the dashboard view](tools-and-telemetry.md#switch-swarms) leaves the link and cursors intact.
+
+### Link and sync
+
+Link the active Antigravity conversation. The default cursor starts at the current native head. Set `fromSeq: 0` to include earlier posts or pass `nativeSwarmDir` in place of `conversationId` for a custom location.
+
 ```json
-// codex_swarm_ops
 {
   "action": "link_native",
   "swarmId": "<codex-swarm-id>",
@@ -34,11 +38,10 @@ Coordinate a native Antigravity `/swarm` and a Codex Swarm together safely with 
   "mirrorAll": false
 }
 ```
-   *(Pass `nativeSwarmDir` instead of `conversationId` for a custom path, or `fromSeq: 0` to sync from post `#1`.)*
 
-2. **Sync inbound messages** from Antigravity to Codex:
+Sync new mentions. Optional fields include `limit`, `mirrorAll`, `channel`, `useCoordinatorAgent`, `compact`, `maxMirrorChars`, `maxPostChars` and `maxTotalBytes`.
+
 ```json
-// codex_swarm_ops
 {
   "action": "sync_native",
   "swarmId": "<codex-swarm-id>",
@@ -46,53 +49,61 @@ Coordinate a native Antigravity `/swarm` and a Codex Swarm together safely with 
   "maxMirrorChars": 2000
 }
 ```
-   *(Optional params: `limit`, `mirrorAll`, `channel`, `useCoordinatorAgent`, `compact`, `maxMirrorChars`.)*
 
-3. **Wait & monitor**:
-   - Park on `codex_swarm_wait{since}` — it wakes on `@coordinator` posts **and** whenever any Codex worker posts `@agy:<target>` or `@native:<target>`.
-   - Inspect live native roster, head, cursor, and pending outbox count via `codex_swarm_ops{action:"native_status", swarmId:"<codex-swarm-id>", compact:true}` (pass `includePosts: true` to include recent native posts).
+- Park on `codex_swarm_wait{since}` for `@coordinator` posts and outbound `@agy:` or `@native:` mentions. Use an ordinary board wait for relays. [Wave barriers](tools-and-telemetry.md#wait-for-a-wave) track worker outcomes.
+- Inspect the native roster, head, cursor and pending count with `native_status` and `compact: true`. Add `includePosts: true` for recent native posts.
 
-4. **Relay outbound messages** from Codex to Antigravity using Antigravity's sanctioned `post_message` tool:
+### Batch outbound relays
+
+In v0.8.4, `batch_pull_outbox` fetches one page of pending relays without sending or acknowledging them. The example shows the defaults.
+
 ```json
-// codex_swarm_ops — pull pending entries
 {
-  "action": "pull_native_outbox",
+  "action": "batch_pull_outbox",
   "swarmId": "<codex-swarm-id>",
-  "compact": true,
-  "maxTotalBytes": 12000,
-  "limit": 50
+  "afterId": 0,
+  "limit": 50,
+  "maxPostChars": 2000,
+  "maxTotalBytes": 8000
 }
 ```
-   - For each complete entry (has `relayText` and `!entry.truncated`), call Antigravity's native `post_message` tool with `text: entry.relayText`.
-   - For an oversized entry, `pullOutbox` returns a refetch stub with `truncated: true` and no `relayText`. Its ID appears in `refetchIds`, and `nextAfterId` stays before the stub. Fetch the complete entry before relaying or acknowledging it. This example recovers ID 4.
-```json
-// codex_swarm_ops — recover full oversized outbox entry before relaying
-{
-  "action": "pull_native_outbox",
-  "swarmId": "<codex-swarm-id>",
-  "ids": [4],
-  "full": true
-}
-```
-   - Acknowledge confirmed relayed entries so they are never duplicated:
-```json
-// codex_swarm_ops — ack relayed entries
-{
-  "action": "ack_native_outbox",
-  "swarmId": "<codex-swarm-id>",
-  "upToId": 3
-}
-```
-   *(Pass `ids: [1, 2]` to acknowledge non-contiguous entries.)*
 
-5. **Direct federated injection** (optional): `codex_post_message` accepts optional `fromAgent` and `originSystem` (e.g. `fromAgent: "auditor-neon"`, `originSystem: "antigravity"`) to attribute an explicit federated post on the Codex board.
+| Option | How it limits the page |
+| --- | --- |
+| `afterId` | Nonnegative integer. Selects pending IDs strictly greater than this cursor. |
+| `limit` | 1–500 entries before applying the byte budget. |
+| `maxPostChars` | Positive integer. Caps each formatted `relayText`, including the routing prefix. |
+| `maxTotalBytes` | UTF-8 byte budget for the JSON `entries` array, including escaping, brackets and separators. The response metadata is separate. Increase the budget if even a stub cannot fit. |
 
-6. **Unlink when done**: `codex_swarm_ops{action:"unlink_native", swarmId:"<codex-swarm-id>"}` removes `native-bridge.json` while preserving `native-outbox.jsonl` (including durable ack history).
+The result includes `swarmId`, a one-line `digest`, `totalPending`, `headId`, `ackedOutboxUpToId`, `entries`, `confirmAckIds`, `refetchIds`, `nextAfterId` and `hasMore`. `renderedBytes` measures the returned array, `truncatedCount` counts stubs and `droppedCount` counts rows deferred from this page.
+
+A complete entry is `{ id, relayText }`. The original `text` is omitted. An entry too large for its own page or over the character cap becomes `{ id, truncated: true, refetchId, totalBytes }`. Entries that fit on a fresh page but exceed the remaining budget wait for that page.
+
+1. For each complete entry, send `entry.relayText` unchanged using Antigravity's native `post_message`. `confirmAckIds` lists the complete entries. Keep only the IDs the destination confirms.
+2. For each ID in `refetchIds`, use `pull_native_outbox` with `ids` and `full: true`. Skip already acknowledged entries. Relay only the complete text. Never send or acknowledge a stub or preview.
+3. Use `ack_native_outbox` with the confirmed `ids`. Use `upToId` only when **every** entry through that ID has been delivered. Acknowledgements persist across unlinking and relinking.
+4. While `hasMore` is true, resume with `afterId: nextAfterId` after confirming deliveries. This cursor stops before the first stub. If a delivery failed, retry from the previous cursor or `0` so the failed ID remains visible. Previously acknowledged IDs are skipped.
+
+**Example with a gap.** A page has IDs 7, 8 and 9, with `confirmAckIds: [7,9]`, `refetchIds: [8]` and `nextAfterId: 7`. If the destination confirmed both complete posts, acknowledge just those two.
+
+```json
+{ "action": "ack_native_outbox", "swarmId": "<codex-swarm-id>", "ids": [7, 9] }
+```
+
+Refetch ID 8 separately. After successful native delivery, acknowledge `ids: [8]`. Using `upToId: 9` before this step would silently skip 8.
+
+```json
+{ "action": "pull_native_outbox", "swarmId": "<codex-swarm-id>", "ids": [8], "full": true, "compact": true }
+```
+
+### Attribution and unlinking
+
+For direct attribution on the Codex board, `codex_post_message` accepts `fromAgent` and `originSystem`, for example `fromAgent: "auditor-neon"` and `originSystem: "antigravity"`. To disconnect, call `codex_swarm_ops{action:"unlink_native", swarmId:"<codex-swarm-id>"}`. This removes `native-bridge.json` and keeps the outbox and its acknowledgement history.
 
 ## Phase A Compact Federation Options (v0.8.1)
 
 To prevent dual-swarm payload amplification without breaking legacy callers:
-- `native_status`: supports opt-in `compact: true`, `includePosts` (omit/false for metadata-only snapshots), `maxPostChars`, and `maxTotalBytes`.
+- `native_status` supports `compact`, `includePosts`, `maxPostChars` and `maxTotalBytes`. Omitting `includePosts` includes recent posts in full mode and omits them in compact mode.
 - `sync_native`: in `compact: true` mode returns concise `{ nativeSeq, codexSeq, agent, channel }` mappings instead of duplicating full translated bodies; `maxMirrorChars` caps oversized inbound mirrored post previews (pointing to native `#seq`).
 - In compact mode, `pull_native_outbox` emits `relayText` once. Page with `afterId`, `includeAcked`, and `limit`. When an entry exceeds `maxPostChars` or the escaped JSON byte budget `maxTotalBytes`, the refetch stub contains at least `{ id, truncated: true, refetchId: id, totalBytes }`. It may include `codexSeq`, `fromAgent`, `acked`, and a `preview` if they fit. Never relay a preview. Use `ids: [id], full: true` for each ID in `refetchIds`. If the stub itself cannot fit, increase `maxTotalBytes` and retry from the same cursor.
 - Markdown code-span safety: `parseCrossSwarmMentions`, `translateInboundToCodex`, and `formatRelayText` mask CRLF/LF backtick (```` ``` ````) and tilde (`~~~`) fenced blocks plus inline backtick spans, and `enqueueOutbound` respects `routing.suppressProseMentions` / `kind: "brief"` so quoted handles never leak into outbox relays.

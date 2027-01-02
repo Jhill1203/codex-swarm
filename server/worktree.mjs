@@ -1398,6 +1398,8 @@ export function mergeCheck(members) {
   return buildMergeCheckResult(inspectMembers(members, 2, "merge_check"));
 }
 
+export { mergeCheck as checkMergeOverlaps };
+
 export async function mergeCheckAsync(members) {
   return buildMergeCheckResult(await inspectMembersAsync(members, 2, "merge_check"));
 }
@@ -1405,6 +1407,18 @@ export async function mergeCheckAsync(members) {
 // ---------- integrateWorktrees (sync & async, pinned SHAs, HEAD stability, clean rollback) ----------
 
 function validateUntrackedFile(realRepoRoot, worktreeRoot, relPath) {
+  const src = path.join(worktreeRoot, relPath);
+  try {
+    const srcSt = fs.statSync(src);
+    if (!isInsideRealDir(worktreeRoot, src)) return "Untracked symlink escapes worktree root.";
+    if (!srcSt.isFile()) return "Untracked entry is not a regular file and cannot be copied.";
+  } catch {
+    return "Untracked file is unreadable or dangling symlink.";
+  }
+  return validateUntrackedTarget(realRepoRoot, relPath, src);
+}
+
+function validateUntrackedTarget(realRepoRoot, relPath, src) {
   const parts = relPath.split("/");
   if (!relPath || parts.some((p) => !p || p === "." || p === "..")) return "Invalid relative path.";
   for (let i = 0, cur = realRepoRoot; i < parts.length - 1; i++) {
@@ -1415,16 +1429,8 @@ function validateUntrackedFile(realRepoRoot, worktreeRoot, relPath) {
       return "Path collides with existing file/symlink or escapes target repository.";
     }
   }
-  const src = path.join(worktreeRoot, relPath);
   const dst = path.join(realRepoRoot, relPath);
-  let srcSt, dstSt = null;
-  try {
-    srcSt = fs.statSync(src);
-    if (!isInsideRealDir(worktreeRoot, src)) return "Untracked symlink escapes worktree root.";
-  } catch {
-    return "Untracked file is unreadable or dangling symlink.";
-  }
-  if (!srcSt.isFile()) return "Untracked entry is not a regular file and cannot be copied.";
+  let dstSt = null;
   try { dstSt = fs.lstatSync(dst); } catch (err) { if (err?.code !== "ENOENT") return "Cannot inspect destination path in target repository."; }
   if (dstSt && (!dstSt.isFile() || !fs.readFileSync(dst).equals(fs.readFileSync(src)))) {
     return "Untracked file collides with existing file in target repository.";
@@ -1449,48 +1455,41 @@ function mergeCheckConflicts(check) {
   return conflicts.length ? conflicts : [{ worker: "all", reason: `merge_check status is "${check.status}".` }];
 }
 
-export function integrateWorktrees({ baseCwd, members, dryRun = false, includeUntracked = true, strategy = "patch" }) {
+function integrationTarget(baseCwd, strategy) {
   if (strategy !== "patch" && strategy !== "merge") throw new Error(`Unsupported integrate strategy "${strategy}".`);
   const repoRoot = getGitRepoRoot(baseCwd);
   if (!repoRoot) throw new Error(`Target "${baseCwd}" is not inside a Git repository.`);
   const realRepoRoot = fs.realpathSync(repoRoot);
   const targetCommon = commonDir(repoRoot);
-  if (gitListZ(repoRoot, ["ls-files", "--unmerged", "-z"]).length) {
-    throw new Error("Target repository has unresolved merge conflicts.");
-  }
+  const unmerged = gitListZ(repoRoot, ["ls-files", "--unmerged", "-z"]).length > 0;
   const targetHead = gitOpt(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+  return { repoRoot, realRepoRoot, targetCommon, unmerged, targetHead };
+}
 
-  const check = Array.isArray(members) && members.length >= 2 ? mergeCheck(members) : null;
-  if (check && check.status !== "clean") {
-    const conflicts = mergeCheckConflicts(check);
-    return {
-      ok: false, dryRun, strategy, targetHead,
-      integrated: [], retained: makeRetainedList(members), conflicts, mergeCheck: check,
-      recoveryHint: `Pre-flight merge_check returned "${check.status}". All worker worktrees were retained intact; resolve overlapping files or integrate workers individually.`,
-    };
-  }
-  const workers = check ? check.workers : inspectMembers(members, 1, "integrate").entries;
-  if (!check && (workers[0].error || workers[0].unmergedPaths.length)) {
-    throw new Error(workers[0].error || `Worker @${workers[0].name} has unresolved merge conflicts.`);
-  }
-  const plans = workers.map((w, i) => {
+function integrationPlans(members, workers, targetCommon) {
+  return workers.map((w, i) => {
     if (!sameRealPath(w.common, targetCommon)) throw new Error(`Worker @${w.name} belongs to a different Git repository.`);
     return { member: members[i], name: w.name, root: w.worktreeRoot, headCommit: w.headCommit, baseCommit: w.baseCommit, collected: w };
   });
-  const pinnedCommits = Object.fromEntries(plans.map((p) => [p.name, p.headCommit]));
-  const allRetained = makeRetainedList(plans);
+}
 
+function hasUncommittedChanges(w) {
+  return Boolean(w.stagedPaths.length || w.unstagedPaths.length || w.untrackedPaths.length);
+}
+
+// Populate each plan with the exact bytes checked by Git. Both preflight
+// and synchronous integration consume these plans without a second diff.
+// Existing overlaps still allow individual checks, but block a combined apply.
+function checkPlanConflicts({ repoRoot, realRepoRoot, targetHead }, plans, strategy, includeUntracked, conflicts = []) {
   const norm = isIgnoreCase(repoRoot) ? (p) => p.toLowerCase() : (p) => p;
   const baseDirty = new Set([
     ...gitListZ(repoRoot, [...PATH_DIFF, "--cached", "HEAD", "--"]),
     ...gitListZ(repoRoot, [...PATH_DIFF, "--"]),
   ].map(norm));
 
-  const conflicts = [];
-  const integrated = plans.map((p) => p.name);
   if (strategy === "merge") {
     if (!targetHead) throw new Error("Target repository has no HEAD commit for merge strategy.");
-    const dirty = plans.find((p) => p.collected.stagedPaths.length || p.collected.unstagedPaths.length || p.collected.untrackedPaths.length);
+    const dirty = plans.find((p) => hasUncommittedChanges(p.collected));
     if (dirty) throw new Error(`Worker @${dirty.name} has uncommitted or untracked changes; commit them first or use strategy: "patch".`);
   }
 
@@ -1526,6 +1525,319 @@ export function integrateWorktrees({ baseCwd, members, dryRun = false, includeUn
       }
     }
   }
+  return conflicts;
+}
+
+// ---------- Compact integration preview and stateless revalidation ----------
+
+function authorIsBusy(member) {
+  return (member.state != null && !["waiting", "stopped", "idle", "done", "killed"].includes(member.state))
+    || member.live || member.active || member.working || member.writing || member.retrying || member.loop || member.wakeups?.size;
+}
+
+// At apply time spool exactly the chunks we hash. Large assets stay out of
+// memory and the preview cache, and apply never reopens a worker's file.
+function untrackedFingerprint(root, rel, snapshotPath) {
+  const source = path.join(root, rel);
+  const src = fs.realpathSync(source);
+  if (!isInsideRealDir(root, src) || !fs.statSync(src).isFile()) {
+    throw new Error("Untracked file is not a regular file inside the worktree.");
+  }
+  const fd = fs.openSync(src, "r");
+  let snapshotFd;
+  try {
+    const before = fs.fstatSync(fd);
+    if (snapshotPath) snapshotFd = fs.openSync(snapshotPath, "wx", 0o600);
+    const digest = crypto.createHash("sha256");
+    const buf = Buffer.allocUnsafe(Math.min(before.size, 64 * 1024));
+    let bytes = 0;
+    while (bytes < before.size) {
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, before.size - bytes));
+      if (!n) break;
+      const chunk = buf.subarray(0, n);
+      digest.update(chunk);
+      if (snapshotFd !== undefined) fs.writeFileSync(snapshotFd, chunk);
+      bytes += n;
+    }
+    // Re-stat the pathname as well, so a rename over the open file is stale.
+    const after = fs.statSync(source);
+    if (bytes !== before.size || before.size !== after.size || before.dev !== after.dev || before.ino !== after.ino
+      || before.ctimeMs !== after.ctimeMs || before.mtimeMs !== after.mtimeMs || before.mode !== after.mode) {
+      throw new Error("Untracked file changed while computing its fingerprint.");
+    }
+    return [rel, before.mode & 0o777, digest.digest("hex")];
+  } finally {
+    try { fs.closeSync(fd); }
+    finally { if (snapshotFd !== undefined) fs.closeSync(snapshotFd); }
+  }
+}
+
+const contentHash = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+const previewHash = (value) => contentHash(JSON.stringify(value));
+const previewIdFor = (hash) => Buffer.from(hash, "hex").subarray(0, 16).toString("base64url");
+
+function workerFingerprint(plan, includeUntracked, snapshotFile) {
+  const { root, name, baseCommit, headCommit, collected, patch } = plan;
+  // A partially staged file can change in the index while the final diff
+  // stays identical. Bind the staged blob IDs and modes in that case.
+  const index = collected.stagedPaths.length && collected.unstagedPaths.length
+    ? contentHash(gitMust(root, [...DIFF_BASE, "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "HEAD", "--"]))
+    : null;
+  const untracked = includeUntracked ? collected.untrackedPaths.map((rel) => {
+    const file = snapshotFile?.();
+    const fingerprint = untrackedFingerprint(root, rel, file);
+    if (file) {
+      plan.snapshots ??= new Map();
+      plan.snapshots.set(rel, { file, mode: fingerprint[1] });
+    }
+    return fingerprint;
+  }) : [];
+  return previewHash([
+    name, canonicalKey(root), baseCommit, headCommit,
+    collected.stagedPaths, collected.unstagedPaths, index, patch && contentHash(patch), untracked,
+  ]);
+}
+
+/**
+ * Computes a fail-closed content fingerprint for one worker worktree matching
+ * the exact tracked/index/HEAD/untracked inputs validated during integration.
+ */
+export function captureWorktreeStateFingerprint(member, { strategy = "patch", includeUntracked = true } = {}) {
+  if (!member || member.workspace?.mode !== "worktree") return null;
+  try {
+    const inspected = inspectMembers([member], 1, "worktree_fingerprint");
+    const entry = inspected.entries?.[0];
+    if (!entry || entry.error || entry.unmergedPaths?.length || !entry.complete || !entry.worktreeRoot) return null;
+    const plan = {
+      member,
+      name: entry.name,
+      root: entry.worktreeRoot,
+      headCommit: entry.headCommit,
+      baseCommit: entry.baseCommit,
+      collected: entry,
+    };
+    if (strategy === "patch") {
+      const trackedFiles = gitListZ(entry.worktreeRoot, [...PATH_DIFF, entry.baseCommit, "--"]);
+      plan.patch = trackedFiles.length ? gitMust(entry.worktreeRoot, [...DIFF_BASE, "--binary", "--full-index", entry.baseCommit, "--"]) : Buffer.alloc(0);
+    }
+    return {
+      fingerprint: workerFingerprint(plan, includeUntracked),
+      strategy,
+      includeUntracked: Boolean(includeUntracked),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function verifyPostApplyFingerprints(plans, appliedFingerprints, strategy) {
+  const integratedFingerprints = {};
+  const staleAfterApply = [];
+  for (const p of plans) {
+    const applied = appliedFingerprints?.[p.name] || null;
+    const live = applied
+      ? captureWorktreeStateFingerprint(p.member, { strategy, includeUntracked: true })?.fingerprint ?? null
+      : null;
+    if (applied && live && live === applied) {
+      integratedFingerprints[p.name] = { fingerprint: applied, strategy };
+    } else {
+      staleAfterApply.push(p.name);
+    }
+  }
+  return { integratedFingerprints, staleAfterApply };
+}
+
+/**
+ * One inspection per worker, followed by the same dry-run checks as integrate.
+ * Overlaps count worker pairs. Dirty and manual-review counts refer to workers.
+ * Only successful previews issue a token. Pass the returned object to verify.
+ */
+export function createMergePreflight(repoRoot, workers, options = {}) {
+  return prepareMergePreflight(repoRoot, workers, options).preview;
+}
+
+function prepareMergePreflight(repoRoot, workers, {
+  strategy = "patch", includeUntracked = true, baseHead = null,
+} = {}, snapshotFile) {
+  if (!Array.isArray(workers) || !workers.length) throw new Error("Merge preflight requires at least one worker.");
+  if (typeof includeUntracked !== "boolean") throw new TypeError("includeUntracked must be a boolean.");
+  const target = integrationTarget(repoRoot, strategy);
+  const { targetHead, realRepoRoot, targetCommon } = target;
+  let conflicts = workers.filter(authorIsBusy).map(({ name }) => ({ worker: name, reason: "Worker is still active or writing." }));
+  if (!targetHead || (baseHead !== null && baseHead !== targetHead)) {
+    conflicts.push({ worker: "target", reason: "Target HEAD is missing or changed from the expected baseHead." });
+  }
+  if (target.unmerged) conflicts.push({ worker: "target", reason: "Target repository has unresolved merge conflicts." });
+
+  const check = conflicts.length ? null : buildMergeCheckResult(inspectMembers(workers, 1, "merge_preflight"));
+  const dirty = check?.workers.filter((w) => w.complete && hasUncommittedChanges(w)) ?? [];
+  if (check && check.status !== "clean") conflicts = mergeCheckConflicts(check);
+  if (strategy === "merge") {
+    for (const w of dirty) conflicts.push({ worker: w.name, reason: "Commit changes first or use the patch strategy." });
+  }
+
+  const hashes = [];
+  let plans = [];
+  if (check?.status === "clean" || check?.status === "overlap") {
+    const invalid = check.workers.filter((w) => !sameRealPath(w.common, targetCommon) || sameRealPath(w.worktreeRoot, realRepoRoot));
+    for (const w of invalid) conflicts.push({ worker: w.name, reason: "Expected a separate worktree of the target repository." });
+    if (!invalid.length) plans = integrationPlans(workers, check.workers, targetCommon);
+    if (plans.length && (strategy === "patch" || !dirty.length)) {
+      checkPlanConflicts(target, plans, strategy, includeUntracked, conflicts);
+    }
+    for (const plan of plans) {
+      try {
+        hashes.push([plan.name, workerFingerprint(plan, includeUntracked, snapshotFile)]);
+      } catch (err) {
+        conflicts.push({ worker: plan.name, reason: err.message });
+      }
+    }
+    // The initial inspection pinned these SHAs before the expensive checks.
+    for (const plan of plans) {
+      if (authorIsBusy(plan.member) || gitOpt(plan.root, ["rev-parse", "--verify", "HEAD"]) !== plan.headCommit) {
+        conflicts.push({ worker: plan.name, reason: "Worker became active or HEAD moved during preflight." });
+      }
+    }
+    if (gitOpt(realRepoRoot, ["rev-parse", "--verify", "HEAD"]) !== targetHead) {
+      conflicts.push({ worker: "target", reason: "Target HEAD moved during preflight." });
+    }
+  }
+
+  const manual = new Set(check?.manualReviewRequired);
+  const names = new Set(workers.map((w) => w.name));
+  for (const { worker } of conflicts) {
+    if (names.has(worker)) manual.add(worker);
+    else if (worker === "all" || worker === "target") {
+      for (const name of names) manual.add(name);
+    }
+  }
+  const ok = conflicts.length === 0;
+  const fingerprint = ok ? previewHash([
+    "merge-preflight-v1", canonicalKey(realRepoRoot), canonicalKey(targetCommon), targetHead, strategy, includeUntracked, hashes,
+  ]) : null;
+  const preview = {
+    ok, dryRun: true, strategy, includeUntracked, targetHead,
+    status: check && check.status !== "clean" ? check.status : ok ? "clean" : "conflict",
+    workerCount: workers.length, overlapCount: check?.overlaps.length ?? 0, conflictCount: conflicts.length,
+    dirtyCount: dirty.length, retainedCount: ok ? 0 : workers.length, manualReviewCount: manual.size,
+    exceptions: conflicts.slice(0, 8).map(({ worker, path: file, reason }) => ({
+      worker, ...(file ? { path: file.slice(0, 200) } : {}), reason: reason.replace(/\s+/g, " ").slice(0, 200),
+    })),
+    workerFingerprints: Object.fromEntries(hashes),
+    previewId: ok ? previewIdFor(fingerprint) : null,
+    fingerprint,
+  };
+  return { preview, target, plans };
+}
+
+/**
+ * Pass fresh member records in the original order and the full preview.
+ * Keep the workers idle between a successful verification and the separate
+ * apply. The token identifies the checked inputs and holds no checkout lock.
+ */
+export function verifyMergePreflight(repoRoot, workers, previewMeta, { includeUntracked = true } = {}) {
+  const { target, plans, ...result } = verifyMergePlan(repoRoot, workers, {
+    previewMeta, previewId: previewMeta?.previewId, strategy: previewMeta?.strategy, includeUntracked,
+  });
+  return result;
+}
+
+function verifyMergePlan(repoRoot, workers, { previewMeta, previewId, strategy, includeUntracked, snapshotFile }) {
+  const stale = (reason) => ({ ok: false, valid: false, reason });
+  if (typeof previewId !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(previewId)) return stale("A successful merge preflight is required.");
+  if (previewMeta != null) {
+    if (previewMeta.ok !== true || !COMMIT_RE.test(previewMeta.targetHead) || !previewMeta.workerFingerprints
+      || !["patch", "merge"].includes(previewMeta.strategy) || !/^[0-9a-f]{64}$/.test(previewMeta.fingerprint)
+      || previewIdFor(previewMeta.fingerprint) !== previewId || previewMeta.previewId !== previewId) {
+      return stale("A successful merge preflight is required.");
+    }
+    if (previewMeta.strategy !== strategy) return stale("Integration strategy changed.");
+    if (previewMeta.includeUntracked !== includeUntracked) return stale("includeUntracked changed since preflight.");
+    if (!Array.isArray(workers) || workers.length !== previewMeta.workerCount
+      || Object.keys(previewMeta.workerFingerprints).length !== workers.length
+      || workers.some((w) => !Object.hasOwn(previewMeta.workerFingerprints, w?.name))) {
+      return stale("Worker selection changed since preflight.");
+    }
+  }
+  try {
+    const { preview: current, target, plans } = prepareMergePreflight(repoRoot, workers, {
+      strategy, includeUntracked, baseHead: previewMeta?.targetHead,
+    }, snapshotFile);
+    if (!current.ok) return stale(current.exceptions[0].reason);
+    const { fingerprint, targetHead, workerFingerprints } = current;
+    if (previewMeta) {
+      for (const { name } of workers) {
+        if (workerFingerprints[name] !== previewMeta.workerFingerprints[name]) return stale(`Worker @${name} fingerprint changed.`);
+      }
+    }
+    if (current.previewId !== previewId || (previewMeta && fingerprint !== previewMeta.fingerprint)) return stale("Merge preflight fingerprint changed.");
+    return { ok: true, valid: true, previewId, fingerprint, targetHead, workerFingerprints, target, plans };
+  } catch (err) {
+    return stale(err.message);
+  }
+}
+
+export function staleMergePreview(reason) {
+  return Object.assign(new Error(`Stale merge preview: ${reason} Run preflight_integrate again.`), { code: "STALE_MERGE_PREVIEW" });
+}
+
+function integratePreview({ baseCwd, members, dryRun, strategy, includeUntracked, previewId, previewMeta, assertIdle }) {
+  let dir, next = 0;
+  const snapshotFile = () => {
+    dir ??= fs.mkdtempSync(path.join(os.tmpdir(), "codex-swarm-merge-"));
+    return path.join(dir, String(next++));
+  };
+  try {
+    const verified = verifyMergePlan(baseCwd, members, {
+      previewId, previewMeta, strategy, includeUntracked, snapshotFile: dryRun || strategy !== "patch" ? null : snapshotFile,
+    });
+    if (!verified.ok) throw staleMergePreview(verified.reason);
+    const { target, plans } = verified;
+    assertIdle?.(target.realRepoRoot);
+    const result = applyIntegrationPlans(target, plans, { dryRun, strategy, includeUntracked, verified: true });
+    if (result.ok && !dryRun && includeUntracked) {
+      const { integratedFingerprints, staleAfterApply } = verifyPostApplyFingerprints(plans, verified.workerFingerprints, strategy);
+      return {
+        ...result,
+        integratedFingerprints,
+        ...(staleAfterApply.length ? { staleAfterApply } : {}),
+      };
+    }
+    return result;
+  } finally {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
+
+export function integrateWorktrees(options) {
+  const { baseCwd, members, dryRun = false, includeUntracked = true, strategy = "patch", previewId } = options;
+  if (previewId != null) return integratePreview({ ...options, dryRun, includeUntracked, strategy });
+  const target = integrationTarget(baseCwd, strategy);
+  const { targetCommon, targetHead } = target;
+  if (target.unmerged) throw new Error("Target repository has unresolved merge conflicts.");
+  const check = Array.isArray(members) && members.length >= 2 ? mergeCheck(members) : null;
+  if (check && check.status !== "clean") {
+    const conflicts = mergeCheckConflicts(check);
+    return {
+      ok: false, dryRun, strategy, targetHead,
+      integrated: [], retained: makeRetainedList(members), conflicts, mergeCheck: check,
+      recoveryHint: `Pre-flight merge_check returned "${check.status}". All worker worktrees were retained intact; resolve overlapping files or integrate workers individually.`,
+    };
+  }
+  const workers = check ? check.workers : inspectMembers(members, 1, "integrate").entries;
+  if (!check && (workers[0].error || workers[0].unmergedPaths.length)) {
+    throw new Error(workers[0].error || `Worker @${workers[0].name} has unresolved merge conflicts.`);
+  }
+  const plans = integrationPlans(members, workers, targetCommon);
+  const conflicts = checkPlanConflicts(target, plans, strategy, includeUntracked);
+  return applyIntegrationPlans(target, plans, { dryRun, strategy, includeUntracked, conflicts });
+}
+
+function applyIntegrationPlans(target, plans, { dryRun, strategy, includeUntracked = true, conflicts = [], verified = false }) {
+  const { repoRoot, realRepoRoot, targetHead } = target;
+  const pinnedCommits = Object.fromEntries(plans.map((p) => [p.name, p.headCommit]));
+  const allRetained = makeRetainedList(plans);
+  const integrated = plans.map((p) => p.name);
   if (conflicts.length) {
     return {
       ok: false, dryRun, strategy, targetHead, pinnedCommits,
@@ -1546,6 +1858,7 @@ export function integrateWorktrees({ baseCwd, members, dryRun = false, includeUn
   // Re-validate target HEAD and pinned source SHAs immediately before mutating the target repo.
   const currentTargetHead = gitOpt(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   if (currentTargetHead !== targetHead) {
+    if (verified) throw staleMergePreview("Target HEAD moved before apply.");
     return {
       ok: false, dryRun: false, strategy, targetHead, pinnedCommits,
       integrated: [], retained: allRetained,
@@ -1555,6 +1868,9 @@ export function integrateWorktrees({ baseCwd, members, dryRun = false, includeUn
   }
   for (const p of plans) {
     const liveHead = gitOpt(p.root, ["rev-parse", "--verify", "HEAD"]);
+    if (verified && (authorIsBusy(p.member) || liveHead !== p.headCommit)) {
+      throw staleMergePreview(`Worker @${p.name} became active or HEAD moved before apply.`);
+    }
     if (liveHead !== p.headCommit) {
       return {
         ok: false, dryRun: false, strategy, targetHead, pinnedCommits,
@@ -1565,8 +1881,16 @@ export function integrateWorktrees({ baseCwd, members, dryRun = false, includeUn
     }
   }
 
+  const appliedFingerprints = {};
+  if (!verified && includeUntracked) {
+    for (const p of plans) {
+      try { appliedFingerprints[p.name] = workerFingerprint(p, true); } catch {}
+    }
+  }
+
   const untrackedCopied = [];
   const createdUntracked = [];
+  const changedModes = [];
   const appliedPatches = [];
   const done = [];
 
@@ -1597,27 +1921,43 @@ export function integrateWorktrees({ baseCwd, members, dryRun = false, includeUn
       done.push(p.name);
     }
     const newHead = gitOpt(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+    const postFp = !verified && includeUntracked ? verifyPostApplyFingerprints(plans, appliedFingerprints, strategy) : null;
     return {
       ok: true, dryRun: false, strategy, targetHead, newHead, pinnedCommits,
       integrated: done, retained: [], trackedFiles, untrackedCopied: [], conflicts: [], recoveryHint: null,
       diffStat: gitOpt(repoRoot, ["diff", "--stat", targetHead, "HEAD"]) || "",
+      ...(postFp ? { integratedFingerprints: postFp.integratedFingerprints, ...(postFp.staleAfterApply.length ? { staleAfterApply: postFp.staleAfterApply } : {}) } : {}),
     };
   }
 
   for (const p of plans) {
     try {
       if (p.patch.length) {
-        gitMust(repoRoot, APPLY_ARGS, { input: p.patch });
+        try { gitMust(repoRoot, APPLY_ARGS, { input: p.patch }); }
+        catch (error) {
+          if (verified) throw staleMergePreview(error.message);
+          throw error;
+        }
         appliedPatches.push(p.patch);
       }
       for (const rel of p.untrackedFiles) {
-        const src = path.join(p.root, rel);
+        const snapshot = verified ? p.snapshots.get(rel) : null;
+        const src = verified ? snapshot.file : path.join(p.root, rel);
         const dst = path.join(realRepoRoot, rel);
         const existed = fs.existsSync(dst);
+        if (verified) {
+          const reason = validateUntrackedTarget(realRepoRoot, rel, src);
+          if (reason) throw staleMergePreview(reason);
+        }
         fs.mkdirSync(path.dirname(dst), { recursive: true });
-        fs.copyFileSync(src, dst);
-        fs.chmodSync(dst, fs.statSync(src).mode & 0o777);
-        if (!existed) createdUntracked.push(dst);
+        if (verified && existed) {
+          // Identical content is already present. Preserve its mode on rollback.
+          changedModes.push([dst, fs.statSync(dst).mode & 0o777]);
+        } else {
+          fs.copyFileSync(src, dst, verified ? fs.constants.COPYFILE_EXCL : 0);
+          if (!existed) createdUntracked.push(dst);
+        }
+        fs.chmodSync(dst, verified ? snapshot.mode : fs.statSync(src).mode & 0o777);
         untrackedCopied.push(rel);
       }
       done.push(p.name);
@@ -1626,9 +1966,17 @@ export function integrateWorktrees({ baseCwd, members, dryRun = false, includeUn
       for (const file of createdUntracked) {
         try { fs.rmSync(file, { force: true }); } catch { rolledBack = false; }
       }
+      for (const [file, mode] of changedModes) {
+        try { fs.chmodSync(file, mode); } catch { rolledBack = false; }
+      }
       for (let i = appliedPatches.length - 1; i >= 0; i--) {
         const rev = gitExec(repoRoot, ["apply", "--reverse", ...APPLY_ARGS.slice(1)], { input: appliedPatches[i] });
         if (!rev.ok) rolledBack = false;
+      }
+      if (verified && (err.code === "STALE_MERGE_PREVIEW" || err.code === "EEXIST")) {
+        const stale = err.code === "EEXIST" ? staleMergePreview("An untracked destination appeared during apply.") : err;
+        if (!rolledBack) stale.message += " Rollback was incomplete. Inspect the target checkout before retrying.";
+        throw Object.assign(stale, { rolledBack });
       }
       const doneSet = new Set(done);
       return {
@@ -1642,14 +1990,18 @@ export function integrateWorktrees({ baseCwd, members, dryRun = false, includeUn
       };
     }
   }
+  const postFp = !verified && includeUntracked ? verifyPostApplyFingerprints(plans, appliedFingerprints, strategy) : null;
   return {
     ok: true, dryRun: false, strategy, targetHead, pinnedCommits,
     integrated: done, retained: [], trackedFiles, untrackedCopied, conflicts: [], recoveryHint: null,
     diffStat: gitOpt(repoRoot, ["diff", "--stat"]) || "",
+    ...(postFp ? { integratedFingerprints: postFp.integratedFingerprints, ...(postFp.staleAfterApply.length ? { staleAfterApply: postFp.staleAfterApply } : {}) } : {}),
   };
 }
 
-export async function integrateWorktreesAsync({ baseCwd, members, dryRun = false, includeUntracked = true, strategy = "patch" }) {
+export async function integrateWorktreesAsync(options) {
+  if (options.previewId != null) return integrateWorktrees(options);
+  const { baseCwd, members, dryRun = false, includeUntracked = true, strategy = "patch" } = options;
   if (strategy !== "patch" && strategy !== "merge") throw new Error(`Unsupported integrate strategy "${strategy}".`);
   const repoRoot = await getGitRepoRootAsync(baseCwd);
   if (!repoRoot) throw new Error(`Target "${baseCwd}" is not inside a Git repository.`);
@@ -1767,6 +2119,13 @@ export async function integrateWorktreesAsync({ baseCwd, members, dryRun = false
     }
   }
 
+  const appliedFingerprints = {};
+  if (includeUntracked) {
+    for (const p of plans) {
+      try { appliedFingerprints[p.name] = workerFingerprint(p, true); } catch {}
+    }
+  }
+
   const untrackedCopied = [];
   const createdUntracked = [];
   const appliedPatches = [];
@@ -1801,10 +2160,12 @@ export async function integrateWorktreesAsync({ baseCwd, members, dryRun = false
       gitOptAsync(repoRoot, ["rev-parse", "--verify", "HEAD"]),
       gitOptAsync(repoRoot, ["diff", "--stat", targetHead, "HEAD"]),
     ]);
+    const postFp = includeUntracked ? verifyPostApplyFingerprints(plans, appliedFingerprints, strategy) : null;
     return {
       ok: true, dryRun: false, strategy, targetHead, newHead, pinnedCommits,
       integrated: done, retained: [], trackedFiles, untrackedCopied: [], conflicts: [], recoveryHint: null,
       diffStat: diffStat || "",
+      ...(postFp ? { integratedFingerprints: postFp.integratedFingerprints, ...(postFp.staleAfterApply.length ? { staleAfterApply: postFp.staleAfterApply } : {}) } : {}),
     };
   }
 
@@ -1847,9 +2208,11 @@ export async function integrateWorktreesAsync({ baseCwd, members, dryRun = false
       };
     }
   }
+  const postFp = includeUntracked ? verifyPostApplyFingerprints(plans, appliedFingerprints, strategy) : null;
   return {
     ok: true, dryRun: false, strategy, targetHead, pinnedCommits,
     integrated: done, retained: [], trackedFiles, untrackedCopied, conflicts: [], recoveryHint: null,
     diffStat: (await gitOptAsync(repoRoot, ["diff", "--stat"])) || "",
+    ...(postFp ? { integratedFingerprints: postFp.integratedFingerprints, ...(postFp.staleAfterApply.length ? { staleAfterApply: postFp.staleAfterApply } : {}) } : {}),
   };
 }

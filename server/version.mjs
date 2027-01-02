@@ -7,7 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 /** Absolute plugin root (directory containing plugin.json). */
 export const PLUGIN_ROOT = path.resolve(__dirname, "..");
 
-const FALLBACK_VERSION = "0.8.2";
+const FALLBACK_VERSION = "0.8.4";
 
 function readPluginVersion() {
   try {

@@ -7,7 +7,7 @@ import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import { finishWorkerJob, killProcessTree, scopedChildEnv, spawnResolved } from "./drivers/index.mjs";
 import {
-  buildCodexPureProviderArgs, clampProviderEffort, geminiRedactor, getProviderStatus,
+  buildCodexPureProviderArgs, clampProviderEffort, providerRedactor, getProviderStatus,
   listProviderPresets, matchesThreadProvider, normalizeProviderId, redactSecrets, resolveProviderEnv,
 } from "./providers.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
@@ -128,17 +128,29 @@ export function resolveCodexBin({ fresh = false } = {}) {
   return value;
 }
 
+// Remote providers with their own credentials never share a warm process.
+function isolatedProvider(id, env = {}) {
+  const provider = normalizeProviderId(id);
+  if (provider === "xai" || provider === "gemini") return provider;
+  if (id == null) {
+    if (env.XAI_API_KEY || env.GROK_API_KEY) return "xai";
+    if (env.GEMINI_API_KEY || env.GOOGLE_API_KEY) return "gemini";
+  }
+  return null;
+}
+
 /** Child env for codex processes, honoring an explicit CODEX_HOME and per-provider secret env (never logged). */
 export function codexChildEnv({ codexHome = null, providerEnv = null, modelProvider = null } = {}) {
   const extra = {
     ...(codexHome ? { CODEX_HOME: codexHome } : {}),
     ...(providerEnv && typeof providerEnv === "object" ? providerEnv : {}),
   };
-  if (normalizeProviderId(modelProvider) === "gemini" || extra.GEMINI_API_KEY || extra.GOOGLE_API_KEY) {
-    return scopedChildEnv("gemini", { PATH: childEnv().PATH, ...resolveProviderEnv("gemini").env, ...extra });
+  const isolated = isolatedProvider(modelProvider, extra);
+  if (isolated) {
+    return scopedChildEnv(isolated, { PATH: childEnv().PATH, ...resolveProviderEnv(isolated).env, ...extra });
   }
   const env = childEnv(extra);
-  for (const key of Object.keys(env)) if (/^(?:GEMINI|GOOGLE)_API_KEY$/i.test(key)) delete env[key];
+  for (const key of Object.keys(env)) if (/^(?:GEMINI|GOOGLE|XAI|GROK)_API_KEY$/i.test(key)) delete env[key];
   return env;
 }
 
@@ -160,6 +172,29 @@ export function resolvePureMode({ explicit, swarm } = {}) {
   }
   if (typeof swarm?.defaultPure === "boolean") return swarm.defaultPure;
   return envPureDefault();
+}
+
+/** Detect account changes using file metadata only. */
+export function getCodexAuthFingerprint(codexHome) {
+  const home = codexHome || process.env.CODEX_HOME || path.join(HOME, ".codex");
+  try {
+    const { mtimeMs, size } = fs.statSync(path.join(home, "auth.json"));
+    return `${mtimeMs}:${size}`;
+  } catch { return null; }
+}
+
+function isUnauthorized(error) {
+  const rpc = error?.rpcError;
+  const data = rpc?.data ?? error?.data;
+  const info = data?.codexErrorInfo ?? error?.codexErrorInfo;
+  const details = info && typeof info === "object" ? Object.values(info) : [info];
+  return [error, error?.response, rpc, data, ...details].some((e) =>
+    [e, e?.code, e?.status, e?.statusCode, e?.httpStatusCode, e?.message, e?.additionalDetails]
+      .some((v) => v === 401 || (typeof v === "string" && /\b401\b|\bunauthorized\b/i.test(v))));
+}
+
+function accountChangedError() {
+  return Object.assign(new Error("codex app-server recycled for Codex account change"), { code: "CODEX_AUTH_CHANGED" });
 }
 
 export function listLocalModels({ codexHome } = {}) {
@@ -303,10 +338,27 @@ function classifyTurnErrorInner(turnError) {
   return { retryable: false, kind: "permanent", code: "other", message };
 }
 
-export function toSandboxPolicy(sandboxMode, cwd = null) {
+export function codexAccessConfig({ allowInternet, extraDirs } = {}, config = null) {
+  if (allowInternet == null && !extraDirs?.length) return config;
+  return {
+    ...config,
+    ...(allowInternet == null ? {} : { web_search: allowInternet ? "live" : "disabled" }),
+    sandbox_workspace_write: {
+      ...config?.sandbox_workspace_write,
+      ...(allowInternet == null ? {} : { network_access: allowInternet }),
+      ...(extraDirs?.length ? { writable_roots: [...extraDirs] } : {}),
+    },
+  };
+}
+
+export function toSandboxPolicy(sandboxMode, cwd = null, { allowInternet, extraDirs } = {}) {
   if (sandboxMode === "danger-full-access") return { type: "dangerFullAccess" };
-  if (sandboxMode === "workspace-write") return { type: "workspaceWrite", writableRoots: cwd ? [path.resolve(cwd)] : [], networkAccess: false };
-  return { type: "readOnly", networkAccess: false };
+  const networkAccess = allowInternet === true;
+  if (sandboxMode === "workspace-write") {
+    const roots = [...(cwd ? [path.resolve(cwd)] : []), ...(extraDirs || [])];
+    return { type: "workspaceWrite", writableRoots: [...new Set(roots)], networkAccess };
+  }
+  return { type: "readOnly", networkAccess };
 }
 
 export function resolveCodexEffort(effort, model, { codexHome, modelProvider = null } = {}) {
@@ -352,6 +404,7 @@ function codexTreeStop(child) {
 
 export function buildPureExecArgs({
   cwd, sandbox = "read-only", model = null, effort = null, skipGitRepoCheck = false, addDirs = [],
+  allowInternet, extraDirs,
   modelProvider = null, providerArgs = null, codexHome = null,
 }) {
   // The final agent_message is already in JSONL. An output file would persist
@@ -361,6 +414,11 @@ export function buildPureExecArgs({
   // secrets are passed ONLY through the child env (env_key), never argv.
   const pArgs = Array.isArray(providerArgs) ? providerArgs : (modelProvider ? buildCodexPureProviderArgs(modelProvider) : []);
   args.push(...pArgs);
+  const access = codexAccessConfig({ allowInternet, extraDirs });
+  if (access?.web_search) args.push("-c", `web_search=${JSON.stringify(access.web_search)}`);
+  for (const [key, value] of Object.entries(access?.sandbox_workspace_write || {})) {
+    args.push("-c", `sandbox_workspace_write.${key}=${JSON.stringify(value)}`);
+  }
   if (sandbox) args.push("-s", sandbox);
   if (model) args.push("-m", model);
   const provider = normalizeProviderId(modelProvider);
@@ -381,16 +439,17 @@ export function buildPureExecArgs({
  */
 export async function runPureExecTurn({
   codexBin = null, cwd, sandbox = "read-only", model = null, effort = null,
+  allowInternet, extraDirs,
   prompt, skipGitRepoCheck = false, addDirs = [], signal = null,
   onEvent = null, onSpawn = null, modelProvider = null, codexHome = null, providerArgs = null, providerEnv = null,
 }) {
   const bin = codexBin || resolveCodexBin();
   const provider = modelProvider ? normalizeProviderId(modelProvider) : null;
   const sentEffort = effort ? (provider ? clampProviderEffort(effort, provider) : effort) : null;
-  const args = buildPureExecArgs({ cwd, sandbox, model, effort: sentEffort, skipGitRepoCheck, addDirs, modelProvider: provider, providerArgs, codexHome });
+  const args = buildPureExecArgs({ cwd, sandbox, model, effort: sentEffort, skipGitRepoCheck, addDirs, allowInternet, extraDirs, modelProvider: provider, providerArgs, codexHome });
   const secretEnv = providerEnv || (provider ? resolveProviderEnv(provider).env : null);
   const env = codexChildEnv({ codexHome: codexHome || process.env.CODEX_HOME || null, providerEnv: secretEnv, modelProvider: provider });
-  const scrub = geminiRedactor(env);
+  const scrub = providerRedactor(env);
   const diagnostics = scrub.stream();
 
   return new Promise((resolve) => {
@@ -437,7 +496,7 @@ export async function runPureExecTurn({
       const trimmed = line.trim();
       if (!trimmed) return;
       let ev;
-      try { ev = JSON.parse(trimmed, provider === "gemini" ? (_k, v) => scrub(v) : undefined); } catch { return; }
+      try { ev = JSON.parse(trimmed, isolatedProvider(provider) ? (_k, v) => scrub(v) : undefined); } catch { return; }
       if (!ev?.type) return;
       if (ev.type === "thread.started" && ev.thread_id) {
         threadId = ev.thread_id;
@@ -561,19 +620,46 @@ export class AppServerClient extends EventEmitter {
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
     // Optional () => env object merged into the app-server child env at each spawn (provider secrets; never logged).
     this.envProvider = typeof opts.envProvider === "function" ? opts.envProvider : null;
-    this._gemini = normalizeProviderId(opts.modelProvider) === "gemini";
+    this._isolatedProvider = isolatedProvider(opts.modelProvider);
     this.procGeneration = 0;
     this._extraEnv = {}; this._spawnEnvKeys = new Map(); this._modelCache = new Map();
     this.proc = null; this._rl = null; this.ready = false;
     this.loadedThreads = new Set(); this._threadOwnership = new Map(); this.stderrTail = [];
     this._starting = null; this._closed = false; this._nextId = 1; this._pending = new Map();
     this._retiring = new Map();
+    this._authFingerprint = null;
+    this._refreshing = null;
+    this._rateLimitCache = null;
+    this._activeTurns = new Map();
+    this._turnStarts = new Set();
+    this.on("turn/started", (p, { procGeneration = this.procGeneration } = {}) => {
+      const id = p?.turn?.id || p?.turnId;
+      if (procGeneration === this.procGeneration && p?.threadId && id) this._activeTurns.set(p.threadId, id);
+    });
+    this.on("turn/completed", (p, { procGeneration = this.procGeneration } = {}) => {
+      const id = p?.turn?.id || p?.turnId;
+      if (procGeneration !== this.procGeneration || !p?.threadId || !id) return;
+      if (this._activeTurns.get(p.threadId) === id) this._activeTurns.delete(p.threadId);
+      // A very short turn can finish before turn/start returns its ID.
+      for (const start of this._turnStarts) if (start.threadId === p.threadId) start.completed.add(id);
+    });
+  }
+
+  hasActiveTurns() {
+    if (this._turnStarts.size || this._activeTurns.size) return true;
+    for (const p of this._pending.values()) if (p.method === "turn/start") return true;
+    return false;
   }
 
   _detachProc(proc = this.proc) {
     if (proc && this.proc !== proc) return null;
     const prev = { proc: this.proc, rl: this._rl };
     this.proc = null; this._rl = null; this.ready = false; this.loadedThreads.clear(); this._threadOwnership.clear();
+    this._activeTurns.clear();
+    this._turnStarts.clear();
+    this._modelCache.clear();
+    this._rateLimitCache = null;
+    this._authFingerprint = null;
     return prev;
   }
 
@@ -592,14 +678,14 @@ export class AppServerClient extends EventEmitter {
   }
 
   _secretEnv() {
-    if (this._gemini) return { ...resolveProviderEnv("gemini").env, ...this._extraEnv };
+    if (this._isolatedProvider) return { ...resolveProviderEnv(this._isolatedProvider).env, ...this._extraEnv };
     let provided = {};
     try { provided = this.envProvider ? (this.envProvider() || {}) : {}; } catch { provided = {}; }
     return { ...provided, ...this._extraEnv };
   }
 
   acceptsProvider(modelProvider) {
-    return this._gemini === (normalizeProviderId(modelProvider) === "gemini");
+    return this._isolatedProvider === isolatedProvider(modelProvider);
   }
 
   /**
@@ -607,30 +693,53 @@ export class AppServerClient extends EventEmitter {
    * If the running process lacks it, it is recycled when `canRestart` (no live Codex turns), else throws.
    */
   async ensureEnv(env = {}, { canRestart = false, modelProvider = undefined } = {}) {
-    const gemini = modelProvider === undefined
-      ? this._gemini || Boolean(env?.GEMINI_API_KEY || env?.GOOGLE_API_KEY)
-      : normalizeProviderId(modelProvider) === "gemini";
+    const isolated = modelProvider === undefined
+      ? isolatedProvider(null, env || {}) || this._isolatedProvider
+      : isolatedProvider(modelProvider);
     const entries = Object.entries(env || {}).filter(([k, v]) => k && typeof v === "string" && v);
-    if (!entries.length && !gemini && !this._gemini) return { restarted: false };
+    if (!entries.length && !isolated && !this._isolatedProvider) return { restarted: false };
+    if (this._refreshing) await this._refreshing;
     if (this._starting) await this._starting.catch(() => {});
-    const stale = this.proc && (gemini !== this._gemini
+    const stale = this.proc && (isolated !== this._isolatedProvider
       || entries.some(([k, v]) => this._spawnEnvKeys.get(k) !== v)
-      || (gemini && !entries.length && this._spawnEnvKeys.has("GEMINI_API_KEY")));
+      || (isolated && !entries.length && this._spawnEnvKeys.size > 0));
     if (stale && !canRestart) {
       const err = new Error("Codex app-server provider credentials changed. Retry once other Codex workers are idle.");
       err.code = "PROVIDER_ENV_STALE";
       throw err;
     }
-    if (gemini || this._gemini) this._extraEnv = {};
-    this._gemini = gemini;
+    if (isolated || this._isolatedProvider) this._extraEnv = {};
+    this._isolatedProvider = isolated;
     for (const [k, v] of entries) this._extraEnv[k] = v;
     if (!stale) return { restarted: false };
+    await this._recycleProc(new Error("codex app-server recycled for provider credentials"));
+    return { restarted: true };
+  }
+
+  // Keep the provider environment, but retire all state owned by this child.
+  async _recycleProc(error) {
     const prev = this._detachProc();
-    this._modelCache.clear();
-    for (const p of this._pending.values()) p.reject(new Error("codex app-server recycled for provider credentials"));
+    for (const p of this._pending.values()) p.reject(error);
     this._pending.clear();
     if (prev) await this._cleanupProc(prev.proc, prev.rl);
-    return { restarted: true };
+  }
+
+  /** Share a single restart across readers. Leave a changed fingerprint pending while busy. */
+  async refreshIfAuthChanged({ force = false } = {}) {
+    if (this._starting && !this._refreshing) await this._starting;
+    if (this._refreshing) return this._refreshing;
+    if (this._closed || !this.proc || this.hasActiveTurns()) return false;
+    // Do not tear down a worker between a thread RPC and its ownership check.
+    for (const p of this._pending.values()) if (p.method.startsWith("thread/")) return false;
+    const home = this._spawnEnvKeys.get("CODEX_HOME") || this.codexHome;
+    if (force !== true && getCodexAuthFingerprint(home) === this._authFingerprint) return false;
+    const refresh = this._recycleProc(accountChangedError()).then(async () => {
+      if (this._refreshing !== refresh) return false; // close() during teardown
+      await this.ensureReady();
+      return true;
+    }).finally(() => { if (this._refreshing === refresh) this._refreshing = null; });
+    this._refreshing = refresh;
+    return refresh;
   }
 
   async ensureReady() {
@@ -655,9 +764,10 @@ export class AppServerClient extends EventEmitter {
     const args = ["app-server", "--stdio", ...(disableApps ? ["--disable", "apps"] : [])];
     const secretEnv = this._secretEnv();
     const gen = ++this.procGeneration;
-    const env = codexChildEnv({ codexHome: this.codexHome || null, providerEnv: secretEnv, modelProvider: this._gemini ? "gemini" : null });
-    const scrub = geminiRedactor(env);
-    const reviver = this._gemini ? (_k, v) => scrub(v) : undefined;
+    const env = codexChildEnv({ codexHome: this.codexHome || null, providerEnv: secretEnv, modelProvider: this._isolatedProvider });
+    const fingerprint = getCodexAuthFingerprint(env.CODEX_HOME);
+    const scrub = providerRedactor(env);
+    const reviver = this._isolatedProvider ? (_k, v) => scrub(v) : undefined;
     const proc = spawnResolved(this.codexBin || resolveCodexBin(), args, {
       stdio: ["pipe", "pipe", "pipe"], windowsHide: true, windowsJob: true,
       env,
@@ -665,6 +775,7 @@ export class AppServerClient extends EventEmitter {
     this._spawnEnvKeys = new Map(Object.entries(secretEnv).filter(([, v]) => typeof v === "string"));
     const rl = readline.createInterface({ input: proc.stdout });
     this.proc = proc;
+    this._authFingerprint = fingerprint;
     this._rl = rl;
     this.stderrTail = [];
     proc.stdin.on("error", () => {});
@@ -687,7 +798,7 @@ export class AppServerClient extends EventEmitter {
       if (delta) this._handleMessage({ method: "item/agentMessage/delta", params: { ...pending.ref, delta } }, gen);
     };
     rl.on("line", (line) => {
-      if (!line.trim()) return;
+      if (this.proc !== proc || !line.trim()) return;
       try {
         const msg = JSON.parse(line, reviver);
         const p = msg?.params;
@@ -807,9 +918,12 @@ export class AppServerClient extends EventEmitter {
 
   async _openThread(method, params, { optionalKeys = [] } = {}) {
     const clean = omitEmpty(params);
-    if (normalizeProviderId(clean.modelProvider) === "gemini") {
-      clean.modelProvider = "gemini";
-      if (!this._gemini) await this.ensureEnv(resolveProviderEnv("gemini").env, { modelProvider: "gemini", canRestart: !this.loadedThreads.size });
+    const isolated = isolatedProvider(clean.modelProvider);
+    if (isolated) {
+      clean.modelProvider = isolated;
+      if (isolated !== this._isolatedProvider) {
+        await this.ensureEnv(resolveProviderEnv(isolated).env, { modelProvider: isolated, canRestart: !this.loadedThreads.size });
+      }
     }
     let res;
     try {
@@ -846,7 +960,8 @@ export class AppServerClient extends EventEmitter {
     };
   }
 
-  startThread({ cwd, sandbox = "read-only", model = null, modelProvider = null, developerInstructions = null, dynamicTools = null, approvalPolicy = "never", config = null, ephemeral = false } = {}) {
+  async startThread({ cwd, sandbox = "read-only", model = null, modelProvider = null, developerInstructions = null, dynamicTools = null, approvalPolicy = "never", config = null, ephemeral = false } = {}) {
+    await this.refreshIfAuthChanged();
     return this._openThread("thread/start", { cwd, sandbox, approvalPolicy, model, modelProvider, developerInstructions, dynamicTools, config, ...(ephemeral ? { ephemeral: true } : {}) });
   }
   forkThread({ threadId, cwd = null, sandbox = null, model = null, modelProvider = null, config = null, developerInstructions = null, approvalPolicy = "never", excludeTurns = true }) {
@@ -884,12 +999,24 @@ export class AppServerClient extends EventEmitter {
       ? resolveCodexEffort(effort, model, { codexHome: this.codexHome, modelProvider: provider })
       : effort;
     const params = omitEmpty({ threadId, input: input || [{ type: "text", text }], model, effort: resolvedEffort, sandboxPolicy, approvalPolicy });
-    const res = await this.request("turn/start", params, this.requestTimeoutMs, () => {
-      // ensureReady can reconnect between validation and sending the prompt.
-      if (this._threadOwnership.get(threadId) !== ownership || !this.acceptsProvider(provider)) {
-        throw new Error("Codex thread ownership changed before turn/start. Resume the thread before retrying.");
+    const start = { threadId, completed: new Set() };
+    this._turnStarts.add(start);
+    let res;
+    try {
+      res = await this.request("turn/start", params, this.requestTimeoutMs, () => {
+        // ensureReady can reconnect between validation and sending the prompt.
+        if (this._threadOwnership.get(threadId) !== ownership || !this.acceptsProvider(provider)) {
+          throw new Error("Codex thread ownership changed before turn/start. Resume the thread before retrying.");
+        }
+      });
+      const turn = res.turn;
+      if (this._turnStarts.has(start) && turn?.id && !start.completed.has(turn.id)
+          && !["completed", "failed", "interrupted"].includes(turn.status)) {
+        this._activeTurns.set(threadId, turn.id);
       }
-    });
+    } finally {
+      this._turnStarts.delete(start);
+    }
     return {
       turnId: res.turn?.id,
       turn: res.turn,
@@ -909,15 +1036,55 @@ export class AppServerClient extends EventEmitter {
     const hit = this._modelCache.get(cacheKey);
     if (!fresh && hit && Date.now() - hit.at < 60_000) return hit.models;
     const out = [];
-    let cursor = null;
+    let cursor = null, proc = this.proc;
     for (let page = 0; page < 5; page++) {
       const live = await this.request("model/list", { includeHidden: Boolean(all), limit: 100, ...(cursor ? { cursor } : {}) }, 10_000);
+      if (proc && this.proc !== proc) throw accountChangedError();
+      proc = this.proc;
       out.push(...(Array.isArray(live?.data) ? live.data : []));
       cursor = live?.nextCursor || null;
       if (!cursor) break;
     }
     this._modelCache.set(cacheKey, { at: Date.now(), models: out });
     return out;
+  }
+
+  async _recoverAuthRead(error, proc) {
+    if (this._closed) return false;
+    // A concurrent refresh can interrupt this read or finish before its reply.
+    if (error?.code === "CODEX_AUTH_CHANGED") {
+      if (this._refreshing) await this._refreshing;
+      return Boolean(this.proc);
+    }
+    if (!isUnauthorized(error) || this.hasActiveTurns()) return false;
+    if (!proc || proc === this.proc) await this.refreshIfAuthChanged({ force: true });
+    else if (this._refreshing) await this._refreshing;
+    return true;
+  }
+
+  _readRateLimits() {
+    // Only coalesce simultaneous reads. Each subsequent poll still sees fresh usage.
+    if (!this._rateLimitCache) {
+      const proc = this.proc;
+      const pending = this.request("account/rateLimits/read", {}, 3_000)
+        .then((result) => {
+          if (proc && this.proc !== proc) throw accountChangedError();
+          return result?.rateLimits ?? null;
+        })
+        .finally(() => { if (this._rateLimitCache === pending) this._rateLimitCache = null; });
+      this._rateLimitCache = pending;
+    }
+    return this._rateLimitCache;
+  }
+
+  async readRateLimits() {
+    await this.refreshIfAuthChanged();
+    const proc = this.proc;
+    try { return await this._readRateLimits(); }
+    catch (err) {
+      if (!await this._recoverAuthRead(err, proc)) throw err;
+      return this._readRateLimits();
+    }
   }
 
   async listModels({ all = false, codexHome = this.codexHome, modelProvider = null, fresh = false, includePresets = true } = {}) {
@@ -932,40 +1099,55 @@ export class AppServerClient extends EventEmitter {
       // Custom providers: Codex model/list only reports the built-in catalog; expose curated presets.
       return { defaultModel: null, modelProvider: provider, models: presetRows(), rateLimits: null, quotaNote: null };
     }
+    await this.refreshIfAuthChanged();
+    // Retry the whole live catalog once, including pagination, so quota and
+    // models cannot come from different accounts after a 401 on either RPC.
+    let liveModels, rateLimits = null, quotaNote = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const proc = this.proc;
+      try {
+        liveModels = await this._listLiveModels({ all, codexHome, fresh: fresh || attempt > 0 });
+        // A cache hit can resolve just as another caller replaces the child.
+        if (proc && this.proc !== proc) throw accountChangedError();
+      } catch (err) {
+        if (!attempt && await this._recoverAuthRead(err, proc)) continue;
+        liveModels = []; // Fall back to the local catalog.
+      }
+      const rateProc = this.proc;
+      try { rateLimits = await this._readRateLimits(); }
+      catch (err) {
+        if (!attempt && await this._recoverAuthRead(err, rateProc)) continue;
+        const firstLine = String(err.message || "unavailable").split(/\r?\n/)[0].slice(0, 120);
+        quotaNote = `rateLimits unavailable (${firstLine})`;
+      }
+      break;
+    }
     const local = listLocalModels({ codexHome });
     const bySlug = new Map(local.models.map((m) => [m.slug, { ...m }]));
-    try {
-      for (const m of await this._listLiveModels({ all, codexHome, fresh })) {
-        const slug = m.model || m.id;
-        if (!slug) continue;
-        const levels = (m.supportedReasoningEfforts || []).map((e) => e.reasoningEffort).filter(Boolean);
-        const cur = bySlug.get(slug);
-        bySlug.set(slug, {
-          slug, displayName: cur?.displayName || m.displayName || slug, description: cur?.description || m.description || "",
-          isGroup: cur?.isGroup ?? /^(?:auto|group)\//.test(slug),
-          isDefault: local.defaultModel ? local.defaultModel === slug : Boolean(m.isDefault),
-          reasoningLevels: levels.length ? levels : (cur?.reasoningLevels || []),
-        });
-      }
-    } catch { /* fall back to local catalog */ }
+    for (const m of liveModels) {
+      const slug = m?.model || m?.id;
+      if (typeof slug !== "string" || !slug) continue;
+      const levels = Array.isArray(m.supportedReasoningEfforts)
+        ? m.supportedReasoningEfforts.map((e) => e?.reasoningEffort).filter(Boolean) : [];
+      const cur = bySlug.get(slug);
+      bySlug.set(slug, {
+        slug, displayName: cur?.displayName || m.displayName || slug, description: cur?.description || m.description || "",
+        isGroup: cur?.isGroup ?? /^(?:auto|group)\//.test(slug),
+        isDefault: local.defaultModel ? local.defaultModel === slug : Boolean(m.isDefault),
+        reasoningLevels: levels.length ? levels : (cur?.reasoningLevels || []),
+      });
+    }
     if (includePresets) {
       const ready = new Set(getProviderStatus().filter((p) => p.configured).map((p) => p.id));
       for (const p of presetRows()) if (ready.has(p.modelProvider) && !bySlug.has(p.slug)) bySlug.set(p.slug, p);
-    }
-    let rateLimits = null;
-    let quotaNote = null;
-    try { rateLimits = (await this.request("account/rateLimits/read", {}, 3_000))?.rateLimits ?? null; }
-    catch (err) {
-      const firstLine = String(err.message || "unavailable").split(/\r?\n/)[0].slice(0, 120);
-      quotaNote = `rateLimits unavailable (${firstLine})`;
     }
     return { defaultModel: local.defaultModel, models: [...bySlug.values()], rateLimits, quotaNote };
   }
 
   async close({ permanent = true } = {}) {
     if (permanent) this._closed = true;
+    this._refreshing = null;
     const prev = this._detachProc();
-    this._modelCache.clear();
     this._extraEnv = {};
     this._spawnEnvKeys.clear();
     for (const p of this._pending.values()) p.reject(new Error("AppServerClient closed"));

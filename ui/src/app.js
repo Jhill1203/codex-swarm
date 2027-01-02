@@ -1,6 +1,6 @@
 import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.8.2";
+const APP_VERSION = typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.8.4";
 
 let app = null;
 const seqs = { connect: 0, state: 0, detail: 0, rules: 0, telemetry: 0 };
@@ -41,6 +41,11 @@ const FALLBACK_GEMINI_MODELS = [
   "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite",
 ].map((id) => ({ id, label: id, harness: "gemini" }));
 
+const FALLBACK_GROK_MODELS = [
+  "grok-4", "grok-4-fast", "grok-code-fast-1", "grok-3", "grok-3-mini",
+].map((id) => ({ id, label: id, harness: "grok" }));
+const API_CATALOGS = new Map([["gemini", FALLBACK_GEMINI_MODELS], ["xai", FALLBACK_GROK_MODELS]]);
+
 const FALLBACK_HF_PRESETS = [
   { id: "hf/openai/gpt-oss-120b", label: "GPT-OSS 120B (HF)", harness: "codex", modelProvider: "hf", reasoningLevels: ["low", "medium", "high"], preset: true },
   { id: "hf/openai/gpt-oss-20b", label: "GPT-OSS 20B (HF)", harness: "codex", modelProvider: "hf", reasoningLevels: ["low", "medium", "high"], preset: true },
@@ -64,13 +69,17 @@ const state = {
   contextId: null,
   selectionSeq: 0,
   pendingJump: null,
+  swarmSearch: "", swarmFilter: "active", showAllSwarms: false, initialListLimit: null,
   activeTab: "overview", // "overview" | "agents" | "board"
+  showKilled: false, workerSort: "status",
+  storagePanel: { open: null, worktreesOnly: false, snapshot: null, request: null, error: null, restart: null },
   selectedChannel: "*", boardQuery: "", expandedPosts: new Set(),
   inspector: blankInspector(),
   autoRefresh: true, busyAction: false,
   pendingCap: false, editingCap: false, capDraft: null,
   composerKey: null, drafts: new Map(),
   confirmKill: null, confirmReset: null, confirmDeleteSwarm: null, composerChannel: "main",
+  accessDraft: null,
   openMenu: null, menuFocusIdx: -1, modelSearch: "",
   error: null, lastUpdated: "",
 };
@@ -81,9 +90,10 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 const badge = (text, cls = "b-muted") => `<span class="badge ${cls}">${esc(text)}</span>`;
 const caps = () => state.data?.capabilities || {};
 
-const HARNESS_LABELS = { codex: "Codex", claude: "Claude", pi: "Pi", omp: "OMP", dsh: "DSH", gemini: "Gemini CLI" };
+const HARNESS_LABELS = { codex: "Codex", claude: "Claude", pi: "Pi", omp: "OMP", dsh: "DSH", gemini: "Gemini CLI", grok: "Grok CLI" };
 const PROVIDER_META = {
   gemini: { label: "Gemini API", cls: "b-gemini" },
+  xai: { label: "xAI API", cls: "b-xai" },
   hf: { label: "HF", cls: "b-hf" },
   huggingface: { label: "HF", cls: "b-hf" },
   ollama: { label: "Ollama", cls: "b-local" },
@@ -106,15 +116,17 @@ function harnessLabel(h) {
 
 function normalizeProviderId(raw, harness = "codex") {
   const s = String(raw || "").trim().toLowerCase();
-  if (!s || harness === "gemini") return null;
+  if (!s || harness === "gemini" || harness === "grok") return null;
   if (harness === "codex" && s === "google") return "gemini";
+  if (harness === "codex" && s === "grok") return "xai";
   if (s === "huggingface") return "hf";
   return s;
 }
 
 function detectProviderFromSlug(slug, harness = "codex") {
   const s = String(slug || "").trim();
-  if (harness === "codex" && /^(gemini|google)\//i.test(s)) return "gemini";
+  const api = harness === "codex" && /^(gemini|google|xai|grok)\//i.exec(s);
+  if (api) return normalizeProviderId(api[1], harness);
   const m = /^(hf|huggingface|ollama|lmstudio|local)[/:]/i.exec(s);
   return m ? normalizeProviderId(m[1], harness) : null;
 }
@@ -128,17 +140,20 @@ function memberProvider(m) {
 function providerNotice(id, p = state.providers.find((row) => normalizeProviderId(row?.id) === id)) {
   if (!id || !p) return null;
   const label = PROVIDER_META[id]?.label || id;
-  const overrides = "CODEX_SWARM_GEMINI_BASE_URL or GEMINI_OPENAI_BASE_URL";
+  const overrides = id === "xai" ? "CODEX_SWARM_XAI_BASE_URL or XAI_BASE_URL" : "CODEX_SWARM_GEMINI_BASE_URL or GEMINI_OPENAI_BASE_URL";
   if (p.status === "invalid-url") {
-    const setting = id === "gemini" ? overrides : "the provider's base URL setting";
+    const setting = API_CATALOGS.has(id) ? overrides : "the provider's base URL setting";
     return { blocked: true, mark: "✗ invalid URL", note: `Invalid ${label} URL. Check ${setting}.` };
+  }
+  const ready = p.status ? p.status === "ready" : Boolean(p.configured ?? p.tokenPresent);
+  if (id === "xai") {
+    return ready ? null : { blocked: true, mark: "✗ missing key", note: "Set XAI_API_KEY or GROK_API_KEY for the xAI API." };
   }
   if (id !== "gemini") {
     return p.status === "no-token"
       ? { blocked: true, mark: "✗ missing key", note: `Configure ${p.envKey || "credentials"} for ${label}.` }
       : null;
   }
-  const ready = p.status ? p.status === "ready" : Boolean(p.configured ?? p.tokenPresent);
   const key = ready ? "✓ key" : "✗ missing key";
   const setup = ready ? "" : "Set GEMINI_API_KEY or GOOGLE_API_KEY.";
   if (p.requiresResponsesGateway) {
@@ -171,9 +186,9 @@ function policyBadge(m) {
 const defaultEffortFor = (h) => (h === "omp" ? "max" : "medium");
 
 function displayEffort(m) {
-  if (m.harness === "gemini") return null; // The CLI driver has no effort switch.
+  if (m.harness === "gemini" || m.harness === "grok") return null; // These CLIs have no effort switch.
   const effort = m.effort || defaultEffortFor(m.harness);
-  return (m.harness || "codex") === "codex" && memberProvider(m) === "gemini" && !PROVIDER_EFFORTS.includes(effort)
+  return (m.harness || "codex") === "codex" && API_CATALOGS.has(memberProvider(m)) && !PROVIDER_EFFORTS.includes(effort)
     ? "high" : effort;
 }
 
@@ -368,9 +383,11 @@ function invalidateScope() {
   state.confirmKill = null;
   state.confirmReset = null;
   state.confirmDeleteSwarm = null;
+  state.accessDraft = null;
   state.openMenu = null;
   state.menuFocusIdx = -1;
   state.modelSearch = "";
+  state.swarmSearch = "";
   state.stateRev = null;
   state.unchangedStreak = 0;
 }
@@ -391,7 +408,7 @@ function normalizeModelEntry(m, fallbackHarness = null) {
   const displayName = m.displayName && m.displayName !== id ? `${m.displayName} (${id})` : id;
   return {
     id,
-    label: harness === "codex" && provider === "gemini" ? id.slice("gemini/".length) : displayName,
+    label: harness === "codex" && API_CATALOGS.has(provider) ? id.slice(provider.length + 1) : displayName,
     displayName: m.displayName || id,
     harness,
     modelProvider: provider,
@@ -405,8 +422,7 @@ function normalizeSwarm(raw) {
   if (!raw?.meta) return null;
   const toList = (v) => (Array.isArray(v) ? v : v && typeof v === "object" ? Object.values(v) : []);
   const posts = Array.isArray(raw.board) ? raw.board : toList(raw.board?.posts);
-  const rank = (m) => (m.name === "coordinator" ? -1 : m.killed || m.state === "killed" ? 3 : m.state === "working" ? 0 : m.retrying ? 1 : 2);
-  const members = toList(raw.members).sort((a, b) => rank(a) - rank(b) || String(a.name).localeCompare(String(b.name)));
+  const members = toList(raw.members);
   const workers = members.filter((m) => m.name !== "coordinator" && m.role !== "coordinator");
   const counts = new Map();
   for (const p of posts) counts.set(p.channel || "main", (counts.get(p.channel || "main") || 0) + 1);
@@ -425,8 +441,84 @@ function normalizeSwarm(raw) {
   };
 }
 
+const WORKER_SORTS = { status: "Status", errors: "Errors First", recent: "Recent Activity", name: "Name A-Z" };
+const isLiveWorker = (m) => m.killed !== true && m.state !== "killed";
+
+function workerRank(m, errorsFirst) {
+  if (!isLiveWorker(m)) return 4;
+  const error = isPolicyBlocked(m) || m.lastError || m.state === "error";
+  if (errorsFirst && error) return -1;
+  if (m.state === "working" || m.state === "running") return 0;
+  if (error) return 2;
+  return m.state === "stopped" ? 3 : 1;
+}
+
+function workerActivityTime(m) {
+  // Older hosts send last_post_time and lastProgressAt. lastActivity is often prose.
+  let latest = 0;
+  for (const value of [m.lastPostTime, m.last_post_time, m.updatedAt, m.lastProgressAt, m.lastActivity]) {
+    let ts;
+    if (typeof value === "number" || /^\d{10,13}$/.test(value)) {
+      ts = Number(value);
+      if (ts < 1e11) ts *= 1000;
+    } else if (typeof value === "string" && /^\d{4}-\d\d-\d\d/.test(value)) {
+      ts = Date.parse(value);
+    }
+    if (Number.isFinite(ts)) latest = Math.max(latest, ts);
+  }
+  return latest;
+}
+
+function workerList(workers) {
+  const live = workers.filter(isLiveWorker);
+  const visible = state.showKilled ? [...workers] : live;
+  const mode = state.workerSort;
+  const recent = mode === "recent" ? new Map(visible.map((m) => [m, workerActivityTime(m)])) : null;
+  visible.sort((a, b) => {
+    if (recent && recent.get(a) !== recent.get(b)) return recent.get(b) - recent.get(a);
+    const rank = mode === "name" ? 0 : workerRank(a, mode === "errors") - workerRank(b, mode === "errors");
+    return rank || String(a.name).localeCompare(String(b.name));
+  });
+  return { live, visible, killedCount: workers.length - live.length };
+}
+
+function syncInspectorWorker(swarm, visible) {
+  const current = swarm?.memberByName.get(state.inspector.worker);
+  if (current && (state.showKilled || isLiveWorker(current))) return false;
+  const worker = (visible || workerList(swarm?.workers || []).visible)[0]?.name || null;
+  if (worker === state.inspector.worker) return false;
+  // A late response, draft, or confirmation must never follow the selection.
+  seqs.detail++;
+  state.inspector = { ...blankInspector(), worker };
+  state.confirmKill = state.confirmReset = null;
+  if (state.accessDraft?.name) state.accessDraft = null;
+  if (state.openMenu?.startsWith("model:")) {
+    state.openMenu = null;
+    state.menuFocusIdx = -1;
+    state.modelSearch = "";
+  }
+  return true;
+}
+
+function renderWorkerHeader(liveCount, title = "Workers") {
+  const options = Object.entries(WORKER_SORTS).map(([value, label]) =>
+    `<option value="${value}"${state.workerSort === value ? " selected" : ""}>${label}</option>`
+  ).join("");
+  return `<div class="worker-heading row between">
+    <span class="section-label">${title} (${liveCount} live)</span>
+    <label class="row nowrap sub"><span>Sort</span><select class="ctrl-select xs" id="worker-sort" aria-label="Sort workers" title="Sort workers">${options}</select></label>
+  </div>`;
+}
+
+function renderKilledToggle(shown, total = shown) {
+  if (!shown) return "";
+  const count = Number.isSafeInteger(total) && total > shown ? `${shown} of ${total}` : shown;
+  return `<button type="button" id="btn-toggle-killed" class="btn btn-xs btn-ghost" aria-expanded="${state.showKilled}" aria-controls="worker-list">${ICONS.chev}${state.showKilled ? "Hide killed" : "Show killed"} (${count})</button>`;
+}
+
 function stateBadge(m) {
-  const st = m.killed ? "killed" : m.state || "waiting";
+  if (!isLiveWorker(m)) return badge("Killed");
+  const st = m.state || "waiting";
   if (m.retrying) {
     const ms = Date.parse(m.nextRetryAt);
     const cd = Number.isFinite(ms) ? ` · <span data-retry-at="${ms}">${retryLeft(ms)}</span>` : "";
@@ -448,12 +540,12 @@ function stateBadge(m) {
 
 function hasActiveWork() {
   return (state.data?.slots?.active || 0) > 0 || (state.data?.slots?.queued || 0) > 0 ||
-    (state.data?.fleet?.length || 0) > 0 ||
-    Boolean(state.swarm?.workers.some((m) => !m.killed && (m.state === "working" || m.retrying || m.queued)));
+    state.data?.fleet?.some(isLiveWorker) ||
+    Boolean(state.swarm?.workers.some((m) => isLiveWorker(m) && (m.state === "working" || m.retrying || m.queued)));
 }
 
 const workerSig = (m) => (m
-  ? [m.state, m.retrying, m.turns, m.model, m.modelProvider, m.effort, m.policyBlocked, m.last_post_seq, m.lastActivity, m.lastError?.at].join("|")
+  ? [m.state, m.killed, m.retrying, m.turns, m.model, m.modelProvider, m.effort, m.policyBlocked, m.last_post_seq, m.lastActivity, m.lastError?.at].join("|")
   : "");
 
 function getModelsForHarness(harness) {
@@ -464,9 +556,10 @@ function getModelsForHarness(harness) {
     if (!caps().providers) return base;
     const models = [...base];
     if (!base.some((m) => m.modelProvider === "hf")) models.push(...FALLBACK_HF_PRESETS);
-    if (!base.some((m) => m.modelProvider === "gemini") && state.providers.some((p) => normalizeProviderId(p?.id) === "gemini")) {
-      for (const { id } of FALLBACK_GEMINI_MODELS) {
-        models.push({ id: `gemini/${id}`, label: id, harness: h, modelProvider: "gemini", reasoningLevels: PROVIDER_EFFORTS, preset: true });
+    for (const [provider, fallback] of API_CATALOGS) {
+      if (base.some((m) => m.modelProvider === provider) || !state.providers.some((p) => normalizeProviderId(p?.id) === provider)) continue;
+      for (const { id } of fallback) {
+        models.push({ id: `${provider}/${id}`, label: id, harness: h, modelProvider: provider, reasoningLevels: PROVIDER_EFFORTS, preset: true });
       }
     }
     return models;
@@ -475,6 +568,7 @@ function getModelsForHarness(harness) {
   if (h === "claude") return FALLBACK_CLAUDE_MODELS;
   if (h === "dsh") return FALLBACK_DSH_MODELS;
   if (h === "gemini") return FALLBACK_GEMINI_MODELS;
+  if (h === "grok") return FALLBACK_GROK_MODELS;
   return [];
 }
 
@@ -483,11 +577,11 @@ function getEffortOptions(harness, modelId, resolvedModel, currentEffort) {
   const list = getModelsForHarness(h);
   const target = modelId || resolvedModel || "";
   const targetProvider = detectProviderFromSlug(target, h);
-  if (targetProvider === "gemini") return PROVIDER_EFFORTS;
+  if (API_CATALOGS.has(targetProvider)) return PROVIDER_EFFORTS;
   const baseTarget = targetProvider ? target.replace(/:[^/]+$/, "") : target;
   let found = list.find((m) => m.id === target) || (baseTarget !== target ? list.find((m) => m.id === baseTarget) : null);
   if (!found && !targetProvider) found = list.find((m) => m.isDefault);
-  if (h === "gemini" && !found?.reasoningLevels?.length) return [];
+  if ((h === "gemini" || h === "grok") && !found?.reasoningLevels?.length) return [];
   const fallback = targetProvider ? PROVIDER_EFFORTS : (HARNESS_DEFAULT_EFFORTS[h] || DEFAULT_EFFORTS);
   const levels = Array.isArray(found?.reasoningLevels) && found.reasoningLevels.length ? found.reasoningLevels : fallback;
   return currentEffort && !levels.includes(currentEffort) ? [...levels, currentEffort] : levels;
@@ -584,6 +678,7 @@ function requestPin(swarmId, target = {}) {
   state.selectionSeq++;
   seqs.state++;
   invalidateScope();
+  state.topView = "swarm";
   state.pendingJump = { swarmId, ...target };
   render();
   void refreshState({ forceFull: true });
@@ -607,6 +702,7 @@ function ingestState(payload) {
 
   state.data = payload;
   state.swarm = normalizeSwarm(payload.currentSwarm);
+  syncStorageConfig();
 
   const byHarness = {};
   if (payload.modelsByHarness && typeof payload.modelsByHarness === "object") {
@@ -641,10 +737,10 @@ function ingestState(payload) {
   if (jump) {
     state.pendingJump = null;
     if (nextId !== jump.swarmId || (jump.worker && !state.swarm?.memberByName.has(jump.worker))) {
+      syncInspectorWorker(state.swarm);
       showToast("Target swarm or worker is currently unavailable");
       return;
     }
-    state.topView = "swarm";
     state.selectionMode = "pinned";
     state.pinnedSwarmId = nextId;
     if (jump.worker) {
@@ -652,9 +748,7 @@ function ingestState(payload) {
       state.inspector = { ...blankInspector(), worker: jump.worker, tab: jump.tab || "stream" };
     }
   }
-  if (state.swarm && (!state.inspector.worker || !state.swarm.memberByName.has(state.inspector.worker))) {
-    state.inspector.worker = state.swarm.workers[0]?.name || null;
-  }
+  syncInspectorWorker(state.swarm);
 }
 
 function buildStreamBaseSig(swarmId, m, ins, detail) {
@@ -727,12 +821,20 @@ async function loadWorkerDetail(force = false) {
   }
 }
 
-async function refreshState({ silent = false, forceFull = false } = {}) {
+async function refreshState({ silent = false, forceFull = false, loadAll = false } = {}) {
   if (!state.connected) return boot();
   if (!state.canCallServer) return;
   clearTimeout(timers.poll);
   const reqSwarmId = state.pendingJump?.swarmId ?? (state.selectionMode === "pinned" ? state.pinnedSwarmId : null);
   const args = reqSwarmId ? { swarmId: reqSwarmId } : state.contextId ? { contextId: state.contextId } : {};
+  // Keep the expanded list through pins and polling. Older hosts get their usual args until opted in.
+  const data = state.data || {};
+  if (loadAll || state.showAllSwarms) {
+    args.limit = Math.max(100, data.totalSwarms || 100);
+    // v0.8.2/3 ignore "limit" and cap their legacy "swarmLimit" at 200.
+    if (/^0\.8\.[23]\b/.test(data.serverVersion)) args.swarmLimit = Math.min(200, args.limit);
+    if (caps().showAllSwarms) args.showAllSwarms = true;
+  } else if (state.initialListLimit) Object.assign(args, state.initialListLimit);
   const canUseRev = Boolean(caps().ifNoneMatchRev && state.stateRev && !forceFull && !state.pendingJump && !state.error && state.data);
   if (canUseRev) args.ifNoneMatchRev = state.stateRev;
 
@@ -741,6 +843,7 @@ async function refreshState({ silent = false, forceFull = false } = {}) {
   try {
     let payload = await callAppTool("app_get_state", args);
     if (seq !== seqs.state || selSeq !== state.selectionSeq) return;
+    if (loadAll && !isValidDashboardPayload(payload)) throw new Error("No expanded swarm list returned");
     if (payload?.unchanged === true) {
       const hadError = Boolean(state.error);
       state.error = null;
@@ -763,12 +866,21 @@ async function refreshState({ silent = false, forceFull = false } = {}) {
       if (state.pendingJump || !payload) throw new Error("Target swarm does not exist");
       payload = { ...payload, currentSwarm: null, selectionError: "SWARM_NOT_FOUND" };
     }
+    if (loadAll) {
+      state.swarmFilter = "all";
+      state.showAllSwarms ||= !payload.swarmsTruncated || payload.swarms.length > data.swarms.length;
+      if (payload.swarmsTruncated) {
+        const total = payload.totalSwarms || data.totalSwarms;
+        showToast(`The server returned ${payload.swarms.length}${total ? ` of ${total}` : ""} swarms`);
+      }
+    }
     ingestState(payload);
     render({ silent });
     const m = state.topView === "swarm" && state.activeTab === "agents" && state.inspector.worker && state.swarm?.memberByName.get(state.inspector.worker);
     if (m && (workerSig(m) !== state.inspector.sig || m.state === "working" || !silent)) await loadWorkerDetail(!silent);
   } catch (err) {
     if (seq === seqs.state) {
+      if (loadAll) return showToast(`Could not load all swarms: ${err.message}`);
       state.error = err.message;
       state.errorStreak = Math.min(state.errorStreak + 1, 6);
       state.pendingJump = null;
@@ -806,6 +918,98 @@ async function runBusy(fn, errLabel, afterRender = render) {
   try { await fn(); await refreshState({ silent: true, forceFull: true }); }
   catch (err) { showToast(`${errLabel}: ${err.message}`); }
   finally { state.busyAction = false; afterRender(); }
+}
+
+// Storage is global and must also be available before the first swarm exists.
+function dashboardStorage(data = state.data) {
+  if (!data?.storage && !data?.capabilities?.storage) return null;
+  const storage = data.storage || data.capabilities.storage;
+  const snapshot = state.storagePanel.snapshot;
+  return { ...snapshot?.effective, ...snapshot, ...storage.effective, ...storage,
+    drives: storage.drives?.length ? storage.drives : snapshot?.drives ?? storage.drives };
+}
+
+function syncStorageConfig() {
+  const storage = state.data?.storage || caps().storage;
+  const panel = state.storagePanel;
+  if (!storage || (storage.activeDataDir && storage.activeDataDir === panel.restart?.nextDataDir)) panel.restart = null;
+  if (!storage || Array.isArray(storage.drives)) {
+    // A full dashboard snapshot supersedes any pending or cached drive query.
+    panel.request = panel.snapshot = null;
+  } else if (!panel.snapshot && !panel.error) {
+    void loadStorageConfig();
+  }
+}
+
+function storageWarning(storage) {
+  return storage.driveSelectionRequired === true || (storage.onSystemDrive && !storage.configured);
+}
+
+function isSystemDrive(drive, storage) {
+  return drive.isSystemDrive || drive.drive === "C:" || drive.drive === storage.systemDrive;
+}
+
+async function loadStorageConfig() {
+  const panel = state.storagePanel;
+  if (!state.connected || !state.canCallServer || panel.request || !dashboardStorage()) return;
+  const gen = seqs.connect;
+  panel.error = null;
+  const request = callAppTool("app_get_storage_config");
+  panel.request = request;
+  try {
+    const result = await request;
+    if (gen !== seqs.connect || panel.request !== request) return;
+    const storage = result?.storage || result;
+    if (!Array.isArray(storage?.drives)) throw new Error("No drive information returned.");
+    panel.snapshot = storage;
+  } catch (err) {
+    if (gen === seqs.connect && panel.request === request) panel.error = err.message;
+  } finally {
+    if (panel.request === request) {
+      panel.request = null;
+      if (gen === seqs.connect) render();
+    }
+  }
+}
+
+function showStoragePanel(open) {
+  const panel = state.storagePanel;
+  panel.open = open;
+  if (open) {
+    state.topView = "swarm";
+    state.activeTab = "overview";
+    state.openMenu = null;
+    if (!Array.isArray(dashboardStorage()?.drives)) void loadStorageConfig();
+  }
+  render();
+  if (open) {
+    $("storage-card")?.scrollIntoView?.({ block: "start" });
+    $("storage-card")?.focus?.({ preventScroll: true });
+  } else $("btn-storage")?.focus?.({ preventScroll: true });
+}
+
+async function saveStorageDrive(drive) {
+  const storage = dashboardStorage();
+  const panel = state.storagePanel;
+  const target = Array.isArray(storage?.drives) && storage.drives.find((d) => d.drive === drive);
+  if (!target || !/^[A-Z]:$/.test(drive) || panel.request) return;
+  const args = { drive };
+  if (panel.worktreesOnly) args.worktreesOnly = true;
+  if (isSystemDrive(target, storage)) args.allowSystemDrive = true;
+  await runBusy(async () => {
+    panel.error = null;
+    try {
+      const result = await callAppTool("app_set_storage_config", args);
+      if (result?.ok === false || result?.error) throw new Error(result.message || result.error?.message || result.error || "Drive unavailable.");
+      panel.snapshot = result?.storage || (result?.drives ? result : null);
+      panel.restart = result?.restartRequired ? result : result?.storage?.restartRequired ? result.storage : null;
+      panel.open = panel.restart ? true : null;
+      showToast(`${args.worktreesOnly ? "New worktrees" : "Storage drive"} set to ${drive}${panel.restart ? " · Restart required" : ""}`);
+    } catch (err) {
+      panel.error = err.message;
+      throw err;
+    }
+  }, "Could not save storage drive");
 }
 
 function changeQuotaTier(tier) {
@@ -918,6 +1122,73 @@ function postComposerMessage(expectedSwarmId = null) {
   }, "Failed to send", syncComposer);
 }
 
+const FILE_ACCESS_LABELS = { "read-only": "Read only", "workspace-write": "Workspace write", full: "Full" };
+
+function accessValues(source, defaults = false) {
+  const internet = defaults ? source.defaultAllowInternet : source.allowInternet;
+  const files = defaults ? source.defaultFileAccess : source.fileAccess ?? source.sandbox;
+  const dirs = defaults ? source.defaultExtraDirs : source.extraDirs;
+  return {
+    allowInternet: internet == null ? "default" : String(internet),
+    fileAccess: files === "danger-full-access" ? "full" : files || "default",
+    extraDirs: Array.isArray(dirs) ? dirs.join("\n") : "",
+  };
+}
+
+function canEditAccess(member) {
+  return caps().accessControls && state.connected && state.canCallServer && !state.busyAction &&
+    (!member || (isLiveWorker(member) && !member.pure && !member.queued && !member.retrying &&
+      (member.state === "waiting" || member.state === "stopped")));
+}
+
+function editAccess(swarmId, name = null) {
+  if (!swarmId || swarmId !== actionSwarmId()) return;
+  const member = name ? state.swarm.memberByName.get(name) : null;
+  if ((name && !member) || !canEditAccess(member)) return;
+  const initial = accessValues(member || state.swarm.meta, !member);
+  state.accessDraft = { swarmId, name, initial, ...initial, useDefaultDirs: false };
+  state.openMenu = null;
+  render();
+}
+
+async function saveAccess(swarmId, name = null) {
+  const draft = state.accessDraft;
+  if (!draft || draft.swarmId !== swarmId || draft.name !== name || swarmId !== actionSwarmId()) return;
+  const member = name ? state.swarm.memberByName.get(name) : null;
+  if ((name && !member) || !canEditAccess(member)) return showToast("Access changes require an idle worker.");
+  const current = accessValues(member || state.swarm.meta, !member);
+  if (Object.keys(current).some((key) => current[key] !== draft.initial[key])) {
+    state.accessDraft = null;
+    render();
+    return showToast("Access settings changed. Review the latest values before editing.");
+  }
+  const patch = {};
+  if (draft.allowInternet !== current.allowInternet) {
+    patch[name ? "allowInternet" : "defaultAllowInternet"] = ["default", "inherit"].includes(draft.allowInternet) ? null : draft.allowInternet === "true";
+  }
+  if (draft.fileAccess !== current.fileAccess) {
+    patch[name ? "fileAccess" : "defaultFileAccess"] = draft.fileAccess === "default" ? null : draft.fileAccess;
+  }
+  if (draft.useDefaultDirs && name) {
+    patch.extraDirs = null;
+  } else if (draft.extraDirs !== current.extraDirs) {
+    patch[name ? "extraDirs" : "defaultExtraDirs"] = draft.extraDirs.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  }
+  if (!Object.keys(patch).length) {
+    state.accessDraft = null;
+    return render();
+  }
+  await runBusy(async () => {
+    const result = name
+      ? await callAppTool("app_worker_action", { swarmId, action: "access", name, ...patch })
+      : await callAppTool("app_set_access_defaults", { swarmId, ...patch });
+    if (state.accessDraft === draft) state.accessDraft = null;
+    if (!name) showToast("Access defaults saved for new workers.");
+    else if (result?.skippedNoop?.includes(name)) showToast(`Access for @${name} is unchanged.`);
+    else showToast(`Access updated for @${name}. The next turn starts a fresh session.`);
+  }, "Could not save access settings");
+}
+
 function runWorkerAction(action, name, extra = {}, expectedSwarmId = null) {
   const swarmId = actionSwarmId();
   if (!swarmId || !name) return;
@@ -1019,7 +1290,7 @@ function handleModelSelection(swarmId, workerName, rawModelVal, explicitProvider
   }
   const member = state.swarm?.memberByName.get(workerName);
   if (!member) return;
-  if (member.killed || member.pure || member.retrying || member.state === "working") {
+  if (!isLiveWorker(member) || member.pure || member.retrying || member.state === "working") {
     showToast(`Cannot switch model for @${workerName} right now (${member.retrying ? "retrying" : member.pure ? "pure mode" : member.state})`);
     return;
   }
@@ -1030,7 +1301,7 @@ function handleModelSelection(swarmId, workerName, rawModelVal, explicitProvider
     : detectProviderFromSlug(trimmed, h);
   const info = h === "codex" ? providerNotice(inferredProvider) : null;
   if (info?.blocked) return showToast(info.note);
-  const model = h === "codex" && inferredProvider === "gemini"
+  const model = h === "codex" && API_CATALOGS.has(inferredProvider)
     ? formatQualifiedModel(trimmed, inferredProvider, h) || null
     : trimmed || null;
   const curProvider = memberProvider(member);
@@ -1050,7 +1321,10 @@ function handleModelSelection(swarmId, workerName, rawModelVal, explicitProvider
 
 function openAgent(name, tab = "stream") {
   if (!state.swarm?.memberByName.has(name) || name === "coordinator") return;
+  // Explicit links in board history can still open a killed worker.
+  if (!isLiveWorker(state.swarm.memberByName.get(name))) state.showKilled = true;
   const changed = state.inspector.worker !== name;
+  if (changed) state.accessDraft = null;
   state.topView = "swarm";
   state.activeTab = "agents";
   state.openMenu = null;
@@ -1650,9 +1924,13 @@ function renderReadinessStrip(data) {
     const id = normalizeProviderId(p?.id) || p?.id || "";
     const label = PROVIDER_META[id]?.label || p?.name || id;
     const info = providerNotice(id, p);
+    const source = /^env:(GEMINI|GOOGLE|XAI|GROK)_API_KEY$/.test(p?.tokenSource) ? ` (${p.tokenSource})` : "";
     if (info) {
-      const source = !info.blocked && /^env:(GEMINI|GOOGLE)_API_KEY$/.test(p.tokenSource) ? ` (${p.tokenSource})` : "";
-      return `<span class="readiness-pill ${info.blocked ? "missing" : "opt"}" title="${esc(info.note + source)}">${esc(label)} ${esc(info.mark)}</span>`;
+      return `<span class="readiness-pill ${info.blocked ? "missing" : "opt"}" title="${esc(info.note + (info.blocked ? "" : source))}">${esc(label)} ${esc(info.mark)}</span>`;
+    }
+    if (id === "xai") {
+      const tip = p.baseUrlOverridden ? "Custom xAI endpoint" : "xAI Responses API";
+      return `<span class="readiness-pill ok" title="${esc(tip + source)}">${esc(label)} ✓</span>`;
     }
     const isRemote = p?.kind === "remote";
     const ok = isRemote ? (p.status ? p.status === "ready" : Boolean(p.tokenPresent || p.configured)) : Boolean(p?.baseUrlOverridden);
@@ -1733,6 +2011,151 @@ function renderRulesView() {
   </div></div>`;
 }
 
+function swarmSummary(s) {
+  const title = s.title || s.swarmId;
+  const working = s.workingCount ?? 0, live = s.liveCount ?? s.memberCount ?? 0;
+  const group = working > 0 ? "Running" : live > 0 && !s.doneAt ? "Idle" : "Done";
+  const folder = pathBasename(s.cwd), head = `#${s.head ?? 0}`;
+  const counts = `${working} working / ${live} live`;
+  const hint = [title, s.swarmId !== title && s.swarmId, group, counts, folder, head].filter(Boolean).join(" · ");
+  return { id: s.swarmId, title, working, live, group, folder, head, counts, hint };
+}
+
+function renderSwarmMenuOptions(items, currentId) {
+  const query = state.swarmSearch.trim().toLowerCase();
+  const matches = query ? items.filter((s) => s.hint.toLowerCase().includes(query)) : items;
+  if (!matches.length) return `<div class="dd-empty" role="status">${query ? "No matching swarms" : "No swarms"}</div>`;
+  let index = 0;
+  return ["Running", "Idle", "Done"].map((group) => {
+    const rows = matches.filter((s) => s.group === group);
+    if (!rows.length) return "";
+    return `<div role="group" aria-label="${group}"><div class="dd-group">${group} (${rows.length})</div>${rows.map((s) => {
+      const selected = s.id === currentId, i = index++;
+      return `<button class="dd-opt ${selected ? "selected" : ""} ${i === state.menuFocusIdx ? "focused" : ""}" id="swarm-option-${i}" type="button" role="option" tabindex="-1" aria-selected="${selected}" data-dd-pick="swarm" data-dd-val="${esc(s.id)}" title="${esc(s.hint)}">
+        <span class="dd-chk">${selected ? "✓" : ""}</span>
+        <span class="grow"><span class="swarm-title trunc">${esc(s.title)}</span>
+          <span class="swarm-meta"><span>${esc(s.counts)}</span>${s.folder ? `<span class="mono trunc">${esc(s.folder)}</span>` : ""}<span class="mono">${esc(s.head)}</span></span>
+        </span>
+      </button>`;
+    }).join("")}</div>`;
+  }).join("");
+}
+
+function renderSwarmPicker(items, currentId, delBtn, dis) {
+  const index = items.findIndex((s) => s.id === currentId);
+  const current = items[index];
+  const label = current ? `${current.title} (${current.counts})${current.group === "Done" ? " ✓" : ""}`
+    : currentId ? state.pendingJump?.swarmId || state.swarm?.meta?.title || currentId : items.length ? "Select swarm" : "No swarms";
+  const open = state.openMenu === "swarm" && !dis;
+  const menu = open ? `<div class="dd-menu swarm-menu">
+    <div class="dd-search-wrap"><input id="swarm-search-input" class="dd-search" type="search" autocomplete="off" spellcheck="false" value="${esc(state.swarmSearch)}" placeholder="Search by title, ID, folder or #head" aria-label="Search swarms" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="swarm-menu-list" /></div>
+    ${state.selectionMode === "pinned" ? `<button type="button" class="btn btn-ghost" data-dd-pick="swarm" data-dd-val="">Follow Current Chat</button>` : ""}
+    <div id="swarm-menu-list" role="listbox" aria-label="Swarms">${renderSwarmMenuOptions(items, currentId)}</div>
+  </div>` : "";
+  // Cycle in server order, including completed swarms and pending selections during rapid taps.
+  const step = (dir, name, arrow) => {
+    const start = index < 0 && dir < 0 ? 0 : index;
+    const target = items.length > 1 ? items[(start + dir + items.length) % items.length] : null;
+    return `<button type="button" id="btn-swarm-${dir < 0 ? "prev" : "next"}" class="btn btn-xs swarm-step" data-select-swarm="${esc(target?.id)}" aria-label="${name} swarm" title="${name} swarm${target ? ` · ${esc(target.title)}` : ""}"${dis || !target ? " disabled" : ""}>${arrow}</button>`;
+  };
+  return `<div class="swarm-picker">
+    ${step(-1, "Previous", "&lt;")}
+    <div class="dd ${open ? "open" : ""}" data-dd="swarm">
+      <button class="dd-btn" type="button" data-dd-toggle="swarm" aria-haspopup="listbox" aria-expanded="${open}" aria-label="Select swarm" title="${esc(current?.hint || label)}"${dis}><span class="trunc">${esc(label)}</span>${ICONS.caret}</button>
+      ${menu}
+    </div>
+    ${step(1, "Next", "&gt;")}${delBtn}
+  </div>`;
+}
+
+function renderSwarmStrip(data, items, currentId, dis) {
+  const load = data.swarmsTruncated
+    ? `<button id="btn-load-all-swarms" type="button" class="btn btn-xs" title="Showing ${items.length}${data.totalSwarms ? ` of ${esc(data.totalSwarms)}` : ""} swarms"${dis || state.pendingJump ? " disabled" : ""}>Load all swarms</button>` : "";
+  if (items.length <= 1) return load;
+  const activeOnly = state.swarmFilter === "active";
+  const visible = activeOnly ? items.filter((s) => s.group !== "Done") : items;
+  const chips = visible.map((s) => {
+    const selected = s.id === currentId;
+    const dot = s.group === "Running" ? "d-working" : s.group === "Idle" ? "d-waiting" : "d-killed";
+    return `<button type="button" class="btn btn-xs swarm-chip ${selected ? "btn-active" : ""}" data-swarm-chip="${esc(s.id)}" aria-current="${selected}" aria-label="${esc(s.hint)}" title="${esc(s.hint)}"${dis}>
+      <span class="dot ${dot}"></span><span class="trunc">${esc(s.title)}</span><span class="swarm-count">${esc(s.working)}/${esc(s.live)}</span>
+    </button>`;
+  }).join("");
+  return `<nav class="swarm-strip" aria-label="Active swarms">
+    <div class="seg" role="group" aria-label="Filter swarm chips">
+      <button type="button" class="seg-btn ${activeOnly ? "active" : ""}" data-swarm-filter="active" aria-pressed="${activeOnly}" title="Running and idle swarms">Active only</button>
+      <button type="button" class="seg-btn ${activeOnly ? "" : "active"}" data-swarm-filter="all" aria-pressed="${!activeOnly}">All</button>
+    </div>
+    <div id="swarm-chips" class="swarm-chips">${chips || `<span class="muted">No active swarms</span>`}</div>
+    ${load}
+  </nav>`;
+}
+
+function storagePanelOpen(storage) {
+  return state.topView === "swarm" && (!state.swarm || state.activeTab === "overview") &&
+    !state.pendingJump && (state.storagePanel.open ?? Boolean(storageWarning(storage) || storage.restartRequired));
+}
+
+function renderStoragePill(data) {
+  const storage = dashboardStorage(data);
+  if (!storage) return "";
+  const warn = storageWarning(storage);
+  const drive = storage.config?.drive || storage.drive || storage.dataDir?.match(/^[A-Za-z]:/)?.[0];
+  const label = drive || (warn ? storage.systemDrive || "Choose" : "");
+  const title = warn ? "Choose a storage drive to protect system disk space" : "Choose where to store swarm data and worktrees";
+  return `<button type="button" id="btn-storage" class="btn btn-xs storage-pill ${warn ? "btn-warn" : ""}" aria-expanded="${storagePanelOpen(storage)}" title="${title}"${state.pendingJump ? " disabled" : ""}>Storage Drive${label ? badge(label, warn ? "b-warn" : "b-muted") : ""}${ICONS.caret}</button>`;
+}
+
+function renderStorageCard() {
+  const storage = dashboardStorage();
+  if (!storage || !storagePanelOpen(storage)) return "";
+  const panel = state.storagePanel;
+  const drives = Array.isArray(storage.drives) ? storage.drives : [];
+  const alternatives = drives.filter((d) => !isSystemDrive(d, storage) && d.freeGB > 0);
+  const best = alternatives.find((d) => d.drive === storage.recommendedDrive || d.recommended)
+    || alternatives.sort((a, b) => b.freeGB - a.freeGB)[0];
+  const readOnly = !state.connected || !state.canCallServer;
+  const disabled = readOnly || state.busyAction || panel.request;
+  const options = drives.map((d) => {
+    const system = isSystemDrive(d, storage);
+    const drive = esc(d.drive);
+    const known = Number.isFinite(d.freeGB) && d.freeGB >= 0 && Number.isFinite(d.totalGB) && d.totalGB > 0;
+    const space = known ? `<span class="sub">${d.freeGB} GB free of ${d.totalGB} GB</span>
+      <progress aria-label="${drive} free space" value="${Math.min(d.freeGB, d.totalGB)}" max="${d.totalGB}"></progress>`
+      : `<span class="muted">Space unavailable</span>`;
+    const tag = system ? badge("System", "b-warn") : d === best ? badge("Recommended", "b-ok") : "";
+    const title = panel.worktreesOnly ? d.suggestedWorktreesDir : d.suggestedDataDir;
+    return `<button class="storage-drive${d === best ? " recommended" : ""}" type="button" data-storage-drive="${drive}" title="${esc(title || `Use ${d.drive}`)}"${disabled || !/^[A-Z]:$/.test(d.drive) ? " disabled" : ""}>
+      <span class="row between"><strong>Use ${drive}</strong>${tag}</span>${space}
+    </button>`;
+  }).join("");
+  const restart = storage.restartRequired ? storage : panel.restart;
+  const active = restart?.activeDataDir || storage.activeDataDir;
+  const next = restart?.nextDataDir || storage.dataDir;
+  const paths = [
+    restart && active && `Active data · ${active}`,
+    next && `${restart ? "Data after restart" : "Data"} · ${next}`,
+    storage.worktreesDir && `Worktrees · ${storage.worktreesDir}`,
+  ].filter(Boolean);
+  const warning = restart ? badge("Restart required", "b-warn") : storageWarning(storage) ? badge("System drive in use", "b-warn") : "";
+  return `<section class="card storage-card stack-sm" id="storage-card" aria-labelledby="storage-title" tabindex="-1">
+    <div class="row between">
+      <div class="row"><strong id="storage-title">Storage Drive</strong>${warning}</div>
+      <button class="btn btn-xs btn-ghost" type="button" id="btn-storage-close">Close</button>
+    </div>
+    ${paths.map((path) => `<span class="mono muted trunc" title="${esc(path)}">${esc(path)}</span>`).join("")}
+    ${restart ? `<div class="notice-bar" role="status">${esc(restart.message || "Restart the server to use the new data directory. Existing files stay in place.")}</div>` : ""}
+    <div class="row between">
+      <span class="sub">Choose a drive for new swarm data and worktrees. Existing files stay in place.</span>
+      <label class="row sub"><input type="checkbox" id="storage-worktrees-only"${panel.worktreesOnly ? " checked" : ""}${disabled ? " disabled" : ""}>New worktrees only</label>
+    </div>
+    ${options ? `<div class="storage-drives">${options}</div>` : `<div class="muted" role="status">${panel.request ? "Loading drives…" : "No drives detected."}</div>`}
+    ${readOnly ? `<div class="muted">This host cannot change storage settings.</div>` : ""}
+    ${panel.error ? `<div class="error-bar" role="alert">${esc(panel.error)}</div>` : ""}
+    ${!disabled && !drives.length ? `<button class="btn btn-xs" type="button" id="btn-storage-retry">Refresh drives</button>` : ""}
+  </section>`;
+}
+
 function renderTopbar(data) {
   const active = data?.slots?.active ?? 0;
   const capCfg = data?.maxConcurrentConfig || {};
@@ -1741,11 +2164,11 @@ function renderTopbar(data) {
   const tierDefault = capCfg.tierDefault ?? data?.quotaTier?.maxConcurrent ?? 24;
   const isCustomCap = capCfg.source === "settings";
   const queued = data?.slots?.queued ?? 0;
-  const working = active > 0 || Boolean(state.swarm?.workers.some((m) => !m.killed && m.state === "working"));
-  const pending = queued > 0 || Boolean(state.swarm?.workers.some((m) => !m.killed && m.retrying));
+  const working = active > 0 || Boolean(state.swarm?.workers.some((m) => isLiveWorker(m) && m.state === "working"));
+  const pending = queued > 0 || Boolean(state.swarm?.workers.some((m) => isLiveWorker(m) && m.retrying));
   const fillCls = active >= maxCap ? "full" : active >= Math.ceil(maxCap * 0.75) ? "warn" : "";
-  const swarms = data?.swarms || [];
-  const curId = state.confirmedSwarmId || "";
+  const items = (data?.swarms || []).map(swarmSummary);
+  const curId = state.pendingJump?.swarmId || state.confirmedSwarmId || "";
   const pinned = state.selectionMode === "pinned";
   const binding = !state.confirmedSwarmId ? "Unbound" : pinned ? "Pinned" : (data?.selectionSource === "context" || Boolean(data?.contextId)) ? "Current Chat" : "Global Default";
   const delConfirm = curId && state.confirmDeleteSwarm?.id === curId && Date.now() <= state.confirmDeleteSwarm.until;
@@ -1753,18 +2176,6 @@ function renderTopbar(data) {
   const capDis = state.pendingCap || !state.connected || !state.canCallServer ? " disabled" : "";
   const inputVal = state.editingCap && state.capDraft !== null ? state.capDraft : maxCap;
   const showTelTab = Boolean(caps().telemetry);
-
-  const swarmItems = swarms.length
-    ? swarms.map((s) => {
-        const live = s.liveCount ?? s.memberCount ?? 0, busy = s.workingCount ?? 0;
-        return { value: s.swarmId, label: `${s.title || s.swarmId} (${busy > 0 ? `${busy} active/` : ""}${live} live)${s.doneAt ? " ✓" : ""}` };
-      })
-    : [{ value: "", label: "No swarms" }];
-  const curSwarmLabel = swarmItems.find((o) => o.value === curId)?.label || (swarms.length ? "Select swarm" : "No swarms");
-  const swarmDrop = renderDropdown({
-    id: "swarm", value: curId, label: curSwarmLabel, options: swarmItems,
-    align: "left", ariaLabel: "Select swarm", title: curSwarmLabel, disabled: dis,
-  });
 
   const tiers = data?.quotaTiers || [];
   const selectedTier = data?.quotaTier?.id;
@@ -1781,7 +2192,7 @@ function renderTopbar(data) {
       })
     : "";
 
-  const delBtn = curId && state.topView === "swarm"
+  const delBtn = curId && !state.pendingJump && state.topView === "swarm"
     ? `<button class="btn btn-xs ${delConfirm ? "btn-danger" : "btn-ghost btn-icon"}" type="button" data-delete-swarm="${esc(curId)}" title="Delete current swarm"${dis}>${ICONS.trash}${delConfirm ? "Confirm?" : ""}</button>`
     : "";
 
@@ -1790,15 +2201,16 @@ function renderTopbar(data) {
   return `<div class="topbar">
     <div class="brand"><span class="dot ${working ? "d-working pulse" : pending ? "d-stopped pulse" : "d-waiting"}"></span><span>Codex Swarm</span></div>
     <div class="seg">
-      <button class="seg-btn ${state.topView === "fleet" ? "active" : ""}" type="button" data-top-view="fleet">Global Fleet (${esc(data?.fleet?.length ?? active)})</button>
+      <button class="seg-btn ${state.topView === "fleet" ? "active" : ""}" type="button" data-top-view="fleet">Global Fleet (${esc(data?.fleet?.filter(isLiveWorker).length ?? active)})</button>
       <button class="seg-btn ${state.topView === "swarm" ? "active" : ""}" type="button" data-top-view="swarm">Current Swarm</button>
       <button class="seg-btn ${state.topView === "rules" ? "active" : ""}" type="button" data-top-view="rules">Custom Rules</button>
       ${showTelTab ? `<button class="seg-btn ${state.topView === "telemetry" ? "active" : ""}" type="button" data-top-view="telemetry">Telemetry</button>` : ""}
     </div>
-    ${state.topView === "swarm" ? `<div class="swarm-picker">${swarmDrop}${delBtn}</div>` : ""}
+    ${renderSwarmPicker(items, curId, delBtn, dis)}
     ${hideBinding ? "" : badge(binding, pinned ? "b-warn" : "b-muted")}
-    ${pinned && !hideBinding ? `<button id="btn-follow" class="btn btn-xs" type="button">Follow Chat</button>` : ""}
+    ${pinned && !hideBinding ? `<button id="btn-follow" class="btn btn-xs" type="button"${dis}>Follow Chat</button>` : ""}
     <div class="grow"></div>
+    ${renderStoragePill(data)}
     <div class="cap-wrap">
       ${tierHtml}
       <div class="cap-pill ${isCustomCap ? "cap-custom" : ""}" title="${esc(capCfg.envWarning ? `${capCfg.envWarning} · ` : "")}${isCustomCap ? `Custom concurrency limit ${maxCap} (tier default ${tierDefault})` : `Global concurrency limit 1–${capLimit}`}">
@@ -1814,12 +2226,12 @@ function renderTopbar(data) {
     </div>
     <button id="btn-live" class="btn btn-xs" type="button" aria-pressed="${state.autoRefresh}"><span class="dot ${state.autoRefresh ? "d-waiting" : "d-killed"}"></span>${state.autoRefresh ? "Live" : "Paused"}</button>
     <button id="btn-refresh" class="btn btn-xs btn-icon" type="button" title="Refresh">${ICONS.refresh}</button>
-  </div>${state.error ? `<div class="error-bar" role="status">Sync error: ${esc(state.error)}</div>` : ""}`;
+  </div>${renderSwarmStrip(data, items, curId, dis)}${state.error ? `<div class="error-bar" role="status">Sync error: ${esc(state.error)}</div>` : ""}`;
 }
 
 function renderTabs(swarm) {
   if (!swarm || state.topView !== "swarm") return "";
-  const live = swarm.workers.filter((m) => !m.killed);
+  const live = swarm.workers.filter(isLiveWorker);
   const working = live.filter((m) => m.state === "working").length;
   const alerts = live.filter((m) => m.lastError || m.retrying || isPolicyBlocked(m)).length + (swarm.worktreeOverview?.status && swarm.worktreeOverview.status !== "clean" ? 1 : 0);
   const tabs = [
@@ -1840,24 +2252,100 @@ function renderTabs(swarm) {
   return `<div class="nav-bar" role="tablist"><div class="seg">${btns}</div><div class="nav-meta">${meta}</div></div>`;
 }
 
+function accessBadges(source, defaults = false, compact = false) {
+  const { allowInternet, fileAccess, extraDirs } = accessValues(source, defaults);
+  const network = allowInternet === "true" ? "On" : allowInternet === "false" ? "Off" : "Default";
+  const files = FILE_ACCESS_LABELS[fileAccess] || "Default";
+  const count = extraDirs ? extraDirs.split("\n").length : 0;
+  return `<span class="access-badges" title="Requested settings. Enforcement depends on the worker harness.">
+    ${badge(`${compact ? "Internet" : "Internet Access"} · ${network}`, allowInternet === "true" ? "b-info" : "b-muted")}
+    ${badge(`${compact ? "Files" : "File Access"} · ${files}`, fileAccess === "full" ? "b-warn" : "b-muted")}
+    ${count ? `<span class="badge b-muted" title="${esc(extraDirs)}">+${count} ${count === 1 ? "directory" : "directories"}</span>` : ""}
+  </span>`;
+}
+
+function renderAccessControls(swarmId, member = null) {
+  if (!caps().accessControls || !state.swarm) return "";
+  const name = member?.name ?? null;
+  const draft = state.accessDraft?.swarmId === swarmId && state.accessDraft.name === name ? state.accessDraft : null;
+  const scope = `data-swarm-id="${esc(swarmId)}" data-access-worker="${esc(name)}"`;
+  const disabled = canEditAccess(member) ? "" : " disabled";
+  const heading = member ? "" : '<span class="section-label">New worker defaults</span>';
+  const summary = `<div class="row between">
+    <div class="row">${heading}${accessBadges(member || state.swarm.meta, !member)}</div>
+    <button type="button" class="btn btn-xs" data-access-action="${draft ? "cancel" : "edit"}" ${scope} aria-expanded="${!!draft}"${draft ? "" : disabled}>${draft ? "Cancel" : "Edit access"}</button>
+  </div>`;
+  if (!draft) return summary;
+
+  const option = (value, label, selected) => `<option value="${esc(value)}"${value === selected ? " selected" : ""}>${esc(label)}</option>`;
+  const defaults = accessValues(state.swarm.meta, true);
+  const inherit = member ? "Use swarm default" : "Harness default";
+  const dirs = draft.useDefaultDirs ? defaults.extraDirs : draft.extraDirs;
+  // A worker created before a swarm default changed can still have an unset network policy.
+  const unset = member && draft.initial.allowInternet === "default" && defaults.allowInternet !== "default";
+  return `<div class="stack-sm">
+    ${summary}
+    <div class="access-editor" role="group" aria-label="${member ? "Worker access" : "New worker defaults"}" ${scope}>
+      <span class="hint-inline">Each harness applies these settings differently. Other tools may still have network access.</span>
+      <div class="access-fields">
+        <label>Internet Access
+          <select class="ctrl-select" data-access-field="allowInternet"${disabled}>
+            ${unset ? option("default", "Harness default", draft.allowInternet) : ""}
+            ${option(unset ? "inherit" : "default", inherit, draft.allowInternet)}
+            ${option("false", "Off", draft.allowInternet)}${option("true", "On", draft.allowInternet)}
+          </select>
+        </label>
+        <label>File Access
+          <select class="ctrl-select" data-access-field="fileAccess"${disabled}>
+            ${option("default", inherit, draft.fileAccess)}
+            ${Object.entries(FILE_ACCESS_LABELS).map(([id, label]) => option(id, label, draft.fileAccess)).join("")}
+          </select>
+        </label>
+      </div>
+      <label>Extra directories <span class="muted">One path per line</span>
+        <textarea class="mono" data-access-field="extraDirs" rows="2" spellcheck="false"${draft.useDefaultDirs ? " disabled" : disabled}>${esc(dirs)}</textarea>
+      </label>
+      ${member ? `<label class="row"><input type="checkbox" data-access-field="useDefaultDirs"${draft.useDefaultDirs ? " checked" : ""}${disabled}>Use swarm directories</label>` : ""}
+      <div class="row between">
+        <span class="hint-inline">${member ? "Changes start a fresh session on the next turn." : "These settings apply to new workers only."}</span>
+        <button type="button" class="btn btn-xs btn-primary" data-access-action="save" ${scope}${disabled}>${member ? "Apply and reset session" : "Save defaults"}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
 function renderFleetView(data) {
-  const fleet = data?.fleet || [];
-  const alerts = data?.recentAlerts || [];
+  const workerKey = (m) => `${m.swarmId}:${m.name}`;
+  const liveFleet = [];
+  const killed = new Map();
+  for (const m of data?.fleet || []) {
+    if (isLiveWorker(m)) liveFleet.push(m);
+    else killed.set(workerKey(m), m);
+  }
+  // Prefer the dedicated history when a host also includes legacy killed entries.
+  for (const m of data?.fleetKilled || []) {
+    killed.set(workerKey(m), isLiveWorker(m) ? { ...m, killed: true } : m);
+  }
+  const { live, visible, killedCount } = workerList([...liveFleet, ...killed.values()]);
+  const alerts = (data?.recentAlerts || []).filter((a) =>
+    state.showKilled || (isLiveWorker(a) && !killed.has(workerKey(a))));
   const readiness = renderReadinessStrip(data);
-  const cards = fleet.map((f) => {
+  const cards = visible.map((f) => {
     const mdl = modelSummary(f);
     return `<button class="agent-card" type="button" data-jump-swarm="${esc(f.swarmId)}" data-jump-worker="${esc(f.name)}">
-      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(f.state || "working")}"></span><strong class="trunc" title="@${esc(f.name)}">@${esc(f.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(f.harness)}${providerBadge(f.modelProvider, f.harness)}${policyBadge(f)}${f.pure ? badge("Pure", "b-pure") : ""}${stateBadge(f)}</span></div>
+      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(isLiveWorker(f) ? f.state || "working" : "killed")}"></span><strong class="trunc" title="@${esc(f.name)}">@${esc(f.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(f.harness)}${providerBadge(f.modelProvider, f.harness)}${policyBadge(f)}${f.pure ? badge("Pure", "b-pure") : ""}${stateBadge(f)}</span></div>
       <div class="muted trunc">${esc(f.swarmTitle || f.swarmId)}${f.workspace?.branch ? ` · ${esc(f.workspace.branch)}` : ""}</div>
       <div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${f.autoWorktree ? badge("auto-worktree", "b-info") : ""}</div>
-      <div class="sub trunc">${esc(f.lastError?.message || f.lastActivity || "Working…")}</div>
+      ${caps().accessControls ? accessBadges(f, false, true) : ""}
+      <div class="sub trunc">${esc(f.lastError?.message || f.lastActivity || (isLiveWorker(f) ? "Working…" : "Killed"))}</div>
     </button>`;
   }).join("");
   const alertRows = alerts.map((a) => `<div class="list-row"><div class="grow"><strong>@${esc(a.name)}</strong> <span class="muted">· ${esc(a.swarmTitle || a.swarmId)}</span><div class="muted trunc">${esc(a.message)}</div></div><button class="btn btn-xs" type="button" data-jump-swarm="${esc(a.swarmId)}" data-jump-worker="${esc(a.name)}">View</button></div>`).join("");
   return `<div class="scroll-pane"><div class="stack">
     ${readiness}
-    <div class="section-label">Global Active Workers (${fleet.length})</div>
-    ${cards ? `<div class="grid">${cards}</div>` : `<div class="card"><div class="muted">No active or queued workers globally.</div></div>`}
+    ${renderWorkerHeader(live.length, "Global Active Workers")}
+    <div id="worker-list" class="${cards ? "grid" : "card muted"}">${cards || "No active or queued workers globally."}</div>
+    ${renderKilledToggle(killedCount, data?.fleetKilledCount)}
     ${alertRows ? `<div class="section-label">Recent Alerts (${alerts.length})</div><div class="stack-sm">${alertRows}</div>` : ""}
   </div></div>`;
 }
@@ -1901,9 +2389,10 @@ function renderNativeSwarmCard(ns) {
 }
 
 function renderOverview(swarm) {
-  const parts = [];
+  const parts = [renderStorageCard()];
   const readiness = renderReadinessStrip(state.data);
   if (readiness) parts.push(readiness);
+  if (caps().accessControls) parts.push(`<div class="card">${renderAccessControls(swarm.meta.swarmId)}</div>`);
   if (swarm.nativeSwarm?.linked) parts.push(renderNativeSwarmCard(swarm.nativeSwarm));
 
   const wt = swarm.worktreeOverview;
@@ -1913,7 +2402,7 @@ function renderOverview(swarm) {
     ).join("");
     parts.push(`<div class="banner ${wt.status === "overlap" ? "danger" : ""}"><div class="banner-title">Worktree ${esc(wt.status)}</div>${items || `<div class="muted">Review worker Git tabs before integrating.</div>`}</div>`);
   }
-  const live = swarm.workers.filter((m) => !m.killed);
+  const { live, visible, killedCount } = workerList(swarm.workers);
   const cnt = (st) => live.filter((m) => m.state === st).length;
   const goalTitle = swarm.plan?.goal?.title || swarm.meta.title || swarm.meta.swarmId;
   const goalLine = swarm.plan?.goal?.line || swarm.meta.cwd || "";
@@ -1929,15 +2418,17 @@ function renderOverview(swarm) {
     parts.push(`<div class="banner"><div class="banner-title">Needs Attention</div><div class="stack-sm">${rows}</div></div>`);
   }
 
-  if (swarm.workers.length) {
-    const cards = swarm.workers.map((m) => {
+  parts.push(renderWorkerHeader(live.length));
+  if (visible.length) {
+    const cards = visible.map((m) => {
       const mdl = modelSummary(m);
-      const act = m.lastError?.message || m.lastActivity || (m.killed ? "Killed" : "Waiting");
+      const act = m.lastError?.message || m.lastActivity || (!isLiveWorker(m) ? "Killed" : m.state === "working" ? "Working…" : m.state === "stopped" ? "Stopped" : "Waiting");
       const ws = m.workspace?.mode === "worktree" ? badge(m.autoWorktree ? "auto-worktree" : (m.workspace.branch || "worktree"), "b-info") : "";
-      return `<button class="agent-card" type="button" data-inspect="${esc(m.name)}"><div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong class="trunc" title="@${esc(m.name)}">@${esc(m.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(m.harness)}${providerBadge(m.modelProvider, m.harness)}${policyBadge(m)}${m.pure ? badge("Pure", "b-pure") : ""}${stateBadge(m)}</span></div><div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${ws}</div><div class="sub trunc">${esc(act)}</div></button>`;
+      return `<button class="agent-card" type="button" data-inspect="${esc(m.name)}"><div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong class="trunc" title="@${esc(m.name)}">@${esc(m.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(m.harness)}${providerBadge(m.modelProvider, m.harness)}${policyBadge(m)}${m.pure ? badge("Pure", "b-pure") : ""}${stateBadge(m)}</span></div><div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${ws}</div>${caps().accessControls ? accessBadges(m, false, true) : ""}<div class="sub trunc">${esc(act)}</div></button>`;
     }).join("");
-    parts.push(`<div class="section-label">Workers (${swarm.workers.length})</div><div class="grid">${cards}</div>`);
-  } else parts.push(`<div class="card"><div class="muted">No workers spawned in this swarm yet.</div></div>`);
+    parts.push(`<div id="worker-list" class="grid">${cards}</div>`);
+  } else parts.push(`<div id="worker-list" class="card muted">${killedCount ? "No live workers." : "No workers spawned in this swarm yet."}</div>`);
+  parts.push(renderKilledToggle(killedCount));
 
   const swarms = state.data?.swarms || [];
   if (swarms.length > 1) {
@@ -1958,8 +2449,8 @@ function formatQualifiedModel(curModel, curProvider, harness = "codex") {
   const prov = normalizeProviderId(curProvider, harness);
   const prefix = detectProviderFromSlug(model, harness);
   // A raw HF model can start with its publisher's name, e.g. google/gemma-2-2b-it.
-  if (prefix === "gemini" && (!prov || prov === prefix)) {
-    return model.replace(/^(?:gemini|google)\//i, "gemini/");
+  if (API_CATALOGS.has(prefix) && (!prov || prov === prefix)) {
+    return prefix + model.slice(model.indexOf("/"));
   }
   if (!prov || prefix === prov) return model;
   const lower = model.toLowerCase();
@@ -1985,7 +2476,8 @@ function buildModelPickerItems(m, query) {
   for (const mod of models) {
     if (seen.has(mod.id)) continue;
     seen.add(mod.id);
-    const hay = `${mod.id} ${mod.label} ${mod.modelProvider || ""} ${mod.modelProvider === "gemini" || h === "gemini" ? "Google" : ""}`.toLowerCase();
+    const vendor = mod.modelProvider === "gemini" || h === "gemini" ? "Google" : mod.modelProvider === "xai" || h === "grok" ? "xAI" : "";
+    const hay = `${mod.id} ${mod.label} ${mod.modelProvider || ""} ${vendor}`.toLowerCase();
     if (q && !hay.includes(q)) continue;
     if (mod.modelProvider) providerModels.push(mod);
     else primary.push(mod);
@@ -2067,9 +2559,10 @@ function renderModelControls(swarmId, m, live) {
   const customTip = {
     claude: "Enter a Claude model slug or alias such as claude-opus-5-6 or opus.",
     gemini: "Enter a Gemini CLI model ID such as gemini-2.5-pro.",
-    codex: "Use gemini/<id>, google/<id>, hf/org/model[:backend], ollama/model, lmstudio/model or local/model. Changing providers starts a new thread.",
+    grok: "Enter a Grok CLI model ID such as grok-code-fast-1.",
+    codex: "Use xai/<id>, grok/<id>, gemini/<id>, google/<id>, hf/org/model[:backend], ollama/model, lmstudio/model or local/model. Changing providers starts a new thread.",
   }[h] || "Enter a model ID or a provider/model slug.";
-  const placeholder = h === "gemini" ? "Filter or enter a Gemini model ID" : "Filter or enter a model slug";
+  const placeholder = h === "gemini" || h === "grok" ? `Filter or enter a ${harnessLabel(h)} model ID` : "Filter or enter a model slug";
 
   const modelMenu = isOpen
     ? `<div class="dd-menu model-menu" role="listbox" data-model-menu="${esc(m.name)}" data-swarm-id="${esc(swarmId)}">
@@ -2172,23 +2665,35 @@ function renderGitTab(g) {
 }
 
 function renderAgentsView(swarm) {
-  if (!swarm.workers.length) return emptyBox("No Workers", "Spawn workers to inspect live conversation streams, switch models/providers or reasoning effort, and review Git diffs here.");
+  const { live: liveWorkers, visible, killedCount } = workerList(swarm.workers);
+  syncInspectorWorker(swarm, visible);
   const swarmId = swarm.meta.swarmId;
   const ins = state.inspector;
-  const m = swarm.memberByName.get(ins.worker) || swarm.workers[0];
-  if (ins.worker !== m.name) ins.worker = m.name;
+  const m = swarm.memberByName.get(ins.worker);
 
-  const rail = swarm.workers.map((w) => {
+  const rail = visible.map((w) => {
     const mdl = modelSummary(w);
-    return `<button class="rail-item ${w.name === m.name ? "active" : ""} ${w.killed ? "is-killed" : ""}" type="button" data-inspect="${esc(w.name)}">
-      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(w.killed ? "killed" : w.state || "waiting")}"></span><span class="rail-name trunc" title="@${esc(w.name)}">@${esc(w.name)}</span></div><span class="row nowrap rail-badges">${harnessBadge(w.harness)}${providerBadge(w.modelProvider, w.harness)}${policyBadge(w)}${w.pure ? badge("P", "b-pure") : ""}${w.state === "working" ? badge("run", "b-info") : w.lastError ? badge("err", "b-err") : ""}</span></div>
+    const killed = !isLiveWorker(w);
+    const status = killed ? badge("Killed") : w.state === "working" ? badge("run", "b-info") : w.lastError ? badge("err", "b-err") : "";
+    return `<button class="rail-item ${w.name === ins.worker ? "active" : ""} ${killed ? "is-killed" : ""}" type="button" aria-current="${w.name === ins.worker}" data-inspect="${esc(w.name)}">
+      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(killed ? "killed" : w.state || "waiting")}"></span><span class="rail-name trunc" title="@${esc(w.name)}">@${esc(w.name)}</span></div><span class="row nowrap rail-badges">${harnessBadge(w.harness)}${providerBadge(w.modelProvider, w.harness)}${policyBadge(w)}${w.pure ? badge("P", "b-pure") : ""}${status}</span></div>
       <div class="muted mono trunc">${esc(mdl)}</div>
       <div class="muted trunc">${esc(w.lastError?.message || w.lastActivity || w.state)}</div>
     </button>`;
   }).join("");
 
+  const sidebar = `<aside class="agent-rail" aria-label="Worker list">
+    ${renderWorkerHeader(liveWorkers.length)}
+    <div id="worker-list" class="rail-list">${rail}</div>
+    ${renderKilledToggle(killedCount)}
+  </aside>`;
+  if (!m) {
+    const message = killedCount ? emptyBox("No live workers", "Show killed workers to review their history.")
+      : emptyBox("No Workers", "Spawn workers to inspect live conversation streams, switch models/providers or reasoning effort, and review Git diffs here.");
+    return `<div class="agents-layout">${sidebar}<section class="inspector-pane">${message}</section></div>`;
+  }
   const detail = ins.detail?.swarmId === swarmId && ins.detail?.member?.name === m.name ? ins.detail : null;
-  const live = !m.killed && m.state !== "killed";
+  const live = isLiveWorker(m);
   const tokStr = m.usageReported && m.usage ? `${fmtNum(m.usage.inputTokens)}/${fmtNum(m.usage.outputTokens)} tok` : "tokens pending";
   const killSafeConfirm = state.confirmKill?.swarmId === swarmId && state.confirmKill?.name === m.name && !state.confirmKill?.discard && Date.now() <= state.confirmKill.until;
   const killDiscardConfirm = state.confirmKill?.swarmId === swarmId && state.confirmKill?.name === m.name && Boolean(state.confirmKill?.discard) && Date.now() <= state.confirmKill.until;
@@ -2252,11 +2757,12 @@ function renderAgentsView(swarm) {
   }
 
   return `<div class="agents-layout">
-    <aside class="agent-rail" aria-label="Worker list">${rail}</aside>
+    ${sidebar}
     <section class="inspector-pane">
       <div class="insp-head">
         <div class="row between"><div class="row"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong>@${esc(m.name)}</strong>${harnessBadge(m.harness)}${providerBadge(m.modelProvider, m.harness)}${policyBadge(m)}${stateBadge(m)}<span class="muted">T${esc(m.turns || 0)} · ${esc(tokStr)}</span></div><div class="row">${actions}</div></div>
         ${renderModelControls(swarmId, m, live)}
+        ${renderAccessControls(swarmId, m)}
       </div>
       ${notices.join("")}
       <div class="insp-subnav"><div class="seg">${subTabs}</div>${rightTool}</div>
@@ -2309,7 +2815,7 @@ function syncComposer() {
   }
   const swarmId = actionSwarmId();
   const activeWorker = state.topView === "swarm" && state.activeTab === "agents" && state.inspector.worker ? state.swarm?.memberByName.get(state.inspector.worker) : null;
-  const agentLive = Boolean(activeWorker && !activeWorker.killed && !activeWorker.pure);
+  const agentLive = Boolean(activeWorker && isLiveWorker(activeWorker) && !activeWorker.pure);
   const visible = Boolean(swarmId && state.topView === "swarm" && (state.activeTab === "board" || agentLive));
   bar.classList.toggle("hidden", !visible);
   bar.dataset.swarmId = swarmId || "";
@@ -2334,25 +2840,62 @@ function syncComposer() {
   select.disabled = input.disabled = btn.disabled = state.busyAction || !state.connected || !state.canCallServer;
 }
 
+function updateTopbar(slot) {
+  const focus = document.activeElement;
+  const menuTop = $("swarm-menu-list")?.scrollTop || 0;
+  const chips = $("swarm-chips");
+  const left = chips?.scrollLeft || 0;
+  const selected = '.swarm-chip[aria-current="true"]';
+  const previous = chips?.querySelector(selected)?.dataset.swarmChip;
+  if (!updateSlot(slot, state.data ? renderTopbar(state.data) : "")) return;
+  const nextChips = $("swarm-chips");
+  if (nextChips) {
+    nextChips.scrollLeft = left;
+    const current = nextChips.querySelector(selected);
+    if (current && current.dataset.swarmChip !== previous) current.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (focus?.dataset?.swarmChip) {
+      const same = [...nextChips.children].find((el) => el.dataset.swarmChip === focus.dataset.swarmChip);
+      same?.focus({ preventScroll: true });
+    }
+    if (focus?.dataset?.swarmFilter) slot.querySelector('[data-swarm-filter][aria-pressed="true"]')?.focus?.();
+  }
+  const input = $("swarm-search-input");
+  if (focus?.id === "swarm-search-input" && input) {
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(focus.selectionStart, focus.selectionEnd);
+    $("swarm-menu-list").scrollTop = menuTop;
+    if (state.menuFocusIdx >= 0) input.setAttribute("aria-activedescendant", `swarm-option-${state.menuFocusIdx}`);
+  } else if (focus?.id === "swarm-search-input" || focus?.dataset?.ddPick === "swarm" || focus?.dataset?.ddToggle === "swarm") {
+    slot.querySelector('[data-dd-toggle="swarm"]')?.focus?.({ preventScroll: true });
+  } else if (focus?.id === "btn-swarm-prev" || focus?.id === "btn-swarm-next" || focus?.id === "btn-storage") {
+    $(focus.id)?.focus();
+  }
+}
+
 function render({ silent = false, scrollStream = false } = {}) {
   const topSlot = $("topbar-slot"), tabsSlot = $("tabs-slot"), mainSlot = $("main-slot");
   if (!topSlot || !tabsSlot || !mainSlot) return;
   const swarm = state.swarm;
   const topMenuOpen = Boolean(state.openMenu && !state.openMenu.startsWith("model:"));
   const topFocused = topMenuOpen || ((document.activeElement?.tagName === "SELECT" || state.editingCap) && topSlot.contains(document.activeElement));
-  if (!(silent && topFocused)) updateSlot(topSlot, state.data ? renderTopbar(state.data) : "");
-  updateSlot(tabsSlot, renderTabs(swarm));
+  if (!(silent && topFocused)) updateTopbar(topSlot);
+  updateSlot(tabsSlot, renderTabs(state.pendingJump ? null : swarm));
 
   const modelMenuOpen = Boolean(state.openMenu && state.openMenu.startsWith("model:"));
-  const mainFocused = silent && (modelMenuOpen || (document.activeElement && mainSlot.contains(document.activeElement) && ["SELECT", "INPUT", "TEXTAREA"].includes(document.activeElement.tagName)));
+  const focus = document.activeElement;
+  const listControl = ["worker-sort", "btn-toggle-killed", "storage-worktrees-only", "btn-storage-close"].includes(focus?.id);
+  const selectionChanged = state.topView === "swarm" && state.activeTab === "agents" &&
+    (mainSlot.querySelector(".rail-item.active")?.dataset.inspect || null) !== state.inspector.worker;
+  const mainFocused = silent && !selectionChanged && (modelMenuOpen || (!listControl && focus && mainSlot.contains(focus) && ["SELECT", "INPUT", "TEXTAREA"].includes(focus.tagName)));
   const skipMainSilent = silent && (state.topView === "rules" || state.topView === "telemetry");
 
   if (!mainFocused && !skipMainSilent) {
     const prevScroller = mainSlot.querySelector(".scroll-pane, .insp-body");
     const prevScroll = prevScroller?.scrollTop || 0;
-    const prevRail = mainSlot.querySelector(".agent-rail");
+    const prevRail = mainSlot.querySelector(".rail-list");
     const prevRailTop = prevRail?.scrollTop || 0;
     const prevRailLeft = prevRail?.scrollLeft || 0;
+    const prevLayoutTop = mainSlot.querySelector(".agents-layout")?.scrollTop || 0;
 
     let html;
     if (!state.data) {
@@ -2363,13 +2906,17 @@ function render({ silent = false, scrollStream = false } = {}) {
       html = renderTelemetryView();
     } else if (state.topView === "fleet") {
       html = renderFleetView(state.data);
+    } else if (state.pendingJump) {
+      html = emptyBox("Switching swarm…");
     } else if (!swarm) {
       const msg = state.data.selectionSource === "context_unbound"
         ? "This chat is not bound to a Codex Swarm yet. Pick an existing swarm from the top dropdown or start a new one."
         : state.data.selectionError === "SWARM_NOT_FOUND"
           ? "The selected swarm does not exist or has been deleted."
           : "No active Codex Swarm right now.";
-      html = emptyBox("No Bound Swarm", msg, `<button id="btn-empty-refresh" class="btn btn-primary" type="button">Refresh</button>`);
+      const storage = renderStorageCard();
+      const empty = emptyBox("No Bound Swarm", msg, `<button id="btn-empty-refresh" class="btn btn-primary" type="button">Refresh</button>`);
+      html = storage ? `<div class="scroll-pane"><div class="stack">${storage}${empty}</div></div>` : empty;
     } else {
       html = state.activeTab === "agents" ? renderAgentsView(swarm) : state.activeTab === "board" ? renderBoard(swarm) : renderOverview(swarm);
     }
@@ -2383,11 +2930,14 @@ function render({ silent = false, scrollStream = false } = {}) {
           scroller.scrollTop = prevScroll;
         }
       }
-      const rail = mainSlot.querySelector(".agent-rail");
+      const rail = mainSlot.querySelector(".rail-list");
       if (rail) {
         rail.scrollTop = prevRailTop;
         rail.scrollLeft = prevRailLeft;
+        if (selectionChanged) rail.querySelector(".active")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+        if (prevLayoutTop) mainSlot.querySelector(".agents-layout").scrollTop = prevLayoutTop;
       }
+      if (listControl) $(focus.id)?.focus?.({ preventScroll: true });
     }
   }
   syncComposer();
@@ -2402,6 +2952,7 @@ function closeOpenMenu(refocusTrigger = false) {
   state.openMenu = null;
   state.menuFocusIdx = -1;
   state.modelSearch = "";
+  state.swarmSearch = "";
   render();
   if (refocusTrigger) {
     const safeId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(prevId) : prevId.replace(/["\\]/g, "\\$&");
@@ -2417,7 +2968,9 @@ function updateMenuFocusHighlight(menuEl, nextIdx) {
   state.menuFocusIdx = idx;
   opts.forEach((opt, i) => opt.classList.toggle("focused", i === idx));
   opts[idx].scrollIntoView?.({ block: "nearest" });
-  if (document.activeElement?.id !== "model-search-input") {
+  if (document.activeElement?.id === "swarm-search-input") {
+    document.activeElement.setAttribute("aria-activedescendant", opts[idx].id);
+  } else if (document.activeElement?.id !== "model-search-input") {
     opts[idx].focus?.();
   }
 }
@@ -2425,8 +2978,32 @@ function updateMenuFocusHighlight(menuEl, nextIdx) {
 // --- Event Listeners ---
 
 const shell = $("app-shell");
+
+function updateAccessDraft(el) {
+  const field = el.dataset?.accessField;
+  const draft = state.accessDraft;
+  if (!field || !draft) return;
+  const scope = el.closest(".access-editor")?.dataset;
+  if (scope?.swarmId !== draft.swarmId || (scope.accessWorker || null) !== draft.name) return;
+  if (field === "useDefaultDirs") {
+    draft.useDefaultDirs = el.checked;
+    render();
+  } else if (field === "allowInternet" || field === "fileAccess" || field === "extraDirs") {
+    draft[field] = el.value;
+  }
+}
+
 shell.addEventListener("change", (e) => {
   const el = e.target;
+  if (el.id === "storage-worktrees-only") {
+    state.storagePanel.worktreesOnly = el.checked;
+    return render();
+  }
+  if (el.id === "worker-sort" && Object.hasOwn(WORKER_SORTS, el.value)) {
+    state.workerSort = el.value;
+    return render();
+  }
+  if (el.dataset?.accessField) return updateAccessDraft(el);
   if (el.id === "cap-input") void changeConcurrencyCap(el.value);
   else if (el.id === "composer-channel") state.composerChannel = el.value || "main";
   else if (el.dataset?.effortSwap) runWorkerAction("model", el.dataset.effortSwap, { effort: el.value || null }, el.dataset.swarmId || null);
@@ -2447,6 +3024,7 @@ shell.addEventListener("focusout", (e) => {
 });
 
 shell.addEventListener("input", (e) => {
+  if (e.target.dataset?.accessField === "extraDirs") return updateAccessDraft(e.target);
   if (e.target.id === "cap-input") {
     state.editingCap = true;
     state.capDraft = e.target.value;
@@ -2459,6 +3037,17 @@ shell.addEventListener("input", (e) => {
     state.rules.dirty = true;
     state.rules.confirmReset = null;
     syncRulesControls();
+    return;
+  }
+  if (e.target.id === "swarm-search-input") {
+    state.swarmSearch = e.target.value;
+    state.menuFocusIdx = -1;
+    e.target.removeAttribute("aria-activedescendant");
+    const list = $("swarm-menu-list");
+    if (list) {
+      list.innerHTML = renderSwarmMenuOptions(state.data.swarms.map(swarmSummary), state.pendingJump?.swarmId || state.confirmedSwarmId);
+      list.scrollTop = 0;
+    }
     return;
   }
   if (e.target.id === "model-search-input") {
@@ -2514,11 +3103,43 @@ shell.addEventListener("click", (e) => {
   const btn = e.target.closest("button");
   if (!btn || btn.disabled) return;
   const d = btn.dataset;
+  if (btn.id === "btn-storage") return showStoragePanel(btn.getAttribute("aria-expanded") !== "true");
+  if (btn.id === "btn-storage-close") return showStoragePanel(false);
+  if (btn.id === "btn-storage-retry") {
+    void loadStorageConfig();
+    return render();
+  }
+  if (d.storageDrive) return void saveStorageDrive(d.storageDrive);
+  if (btn.id === "btn-toggle-killed") {
+    state.showKilled = !state.showKilled;
+    const changed = syncInspectorWorker(state.swarm);
+    render();
+    if (changed && state.topView === "swarm" && state.activeTab === "agents" && state.inspector.worker) void loadWorkerDetail(true);
+    return;
+  }
+  if (d.accessAction) {
+    const name = d.accessWorker || null;
+    if (d.accessAction === "edit") return editAccess(d.swarmId, name);
+    if (d.accessAction === "save") return void saveAccess(d.swarmId, name);
+    if (d.accessAction === "cancel") {
+      state.accessDraft = null;
+      return render();
+    }
+  }
   if (["btn-refresh", "btn-retry", "btn-empty-refresh"].includes(btn.id)) {
     state.unchangedStreak = 0;
     return void refreshState({ forceFull: true });
   }
   if (btn.id === "btn-follow") return followContext();
+  if (d.swarmChip) return requestPin(d.swarmChip);
+  if (d.swarmFilter) {
+    state.swarmFilter = d.swarmFilter;
+    return render();
+  }
+  if (btn.id === "btn-load-all-swarms") {
+    btn.disabled = true;
+    return void refreshState({ forceFull: true, loadAll: true }).finally(() => { btn.disabled = false; });
+  }
   if (btn.id === "btn-cap-dec") {
     const cur = state.data?.maxConcurrent ?? 24;
     return void changeConcurrencyCap(Math.max(1, cur - 1));
@@ -2558,7 +3179,9 @@ shell.addEventListener("click", (e) => {
     state.openMenu = opening ? d.ddToggle : null;
     state.menuFocusIdx = -1;
     state.modelSearch = "";
+    state.swarmSearch = "";
     render();
+    if (opening && d.ddToggle === "swarm") $("swarm-search-input")?.focus();
     if (opening && d.ddToggle.startsWith("model:")) {
       const searchEl = $("model-search-input");
       if (searchEl) searchEl.focus();
@@ -2567,10 +3190,10 @@ shell.addEventListener("click", (e) => {
   }
   if (d.ddPick) {
     const pick = d.ddPick, val = d.ddVal || "";
+    if (pick === "swarm") return val ? requestPin(val) : followContext();
     state.openMenu = null;
     state.menuFocusIdx = -1;
     render();
-    if (pick === "swarm") return val ? requestPin(val) : followContext();
     if (pick === "tier" && val) return void changeQuotaTier(val);
     return;
   }
@@ -2586,10 +3209,12 @@ shell.addEventListener("click", (e) => {
     return handleModelSelection(swarmId, workerName, val, provider);
   }
   if (d.topView) {
+    state.accessDraft = null;
     state.topView = d.topView;
     state.openMenu = null;
     state.unchangedStreak = 0;
     render();
+    if (d.topView === "swarm" && state.activeTab === "agents" && state.inspector.worker && !state.inspector.detail) void loadWorkerDetail();
     if (d.topView === "rules" && (!state.rules.loaded || !state.rules.dirty)) void loadRules({ silent: state.rules.loaded });
     if (d.topView === "telemetry") void loadTelemetry({ silent: state.telemetry.loaded });
     schedulePoll();
@@ -2603,6 +3228,7 @@ shell.addEventListener("click", (e) => {
     return render();
   }
   if (d.tab) {
+    state.accessDraft = null;
     state.activeTab = d.tab;
     state.openMenu = null;
     state.unchangedStreak = 0;
@@ -2651,7 +3277,7 @@ document.addEventListener("click", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (!state.openMenu) return;
+  if (!state.openMenu || e.isComposing) return;
   const openDd = document.querySelector(`.dd.open`);
   const menuEl = openDd?.querySelector(".dd-menu");
   if (e.key === "Escape") {
@@ -2660,6 +3286,20 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (!menuEl) return;
+  if (state.openMenu === "swarm") {
+    const searching = e.target.id === "swarm-search-input";
+    if (e.key === "Tab") {
+      if (searching && !e.shiftKey && state.selectionMode === "pinned") return;
+      if (!searching && e.shiftKey) return;
+      return closeOpenMenu(true);
+    }
+    if (!searching || e.key === "Home" || e.key === "End") return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      menuEl.querySelectorAll(".dd-opt")[Math.max(0, state.menuFocusIdx)]?.click();
+      return;
+    }
+  }
   if (e.key === "ArrowDown") {
     e.preventDefault();
     updateMenuFocusHighlight(menuEl, state.menuFocusIdx + 1);
@@ -2710,6 +3350,12 @@ async function boot() {
   const inst = new App({ name: "Codex Swarm", version: APP_VERSION }, {});
   inst.ontoolinput = ({ arguments: args }) => {
     if (gen !== seqs.connect) return;
+    if (args?.showAllSwarms === true) {
+      state.showAllSwarms = true;
+      state.swarmFilter = "all";
+    }
+    if (Number.isInteger(args?.limit) && args.limit > 0) state.initialListLimit = { limit: args.limit };
+    else if (Number.isInteger(args?.swarmLimit) && args.swarmLimit > 0) state.initialListLimit = { swarmLimit: args.swarmLimit };
     let scopeChanged = false;
     if (typeof args?.contextId === "string" && args.contextId.trim() && args.contextId.trim() !== state.contextId) {
       state.contextId = args.contextId.trim();
@@ -2772,7 +3418,10 @@ async function boot() {
       state.confirmedSwarmId = null;
     }
     if (!state.data && state.canCallServer) await refreshState({ silent: true, forceFull: true });
-    else render();
+    else {
+      syncStorageConfig();
+      render();
+    }
     schedulePoll();
   } catch (err) {
     await closeInst(inst);

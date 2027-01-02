@@ -21,7 +21,7 @@ export const NON_CRITICAL_MEMBER_KEYS = Object.freeze(new Set([
   "usage", "usageReported", "usageComplete", "usageTurnBaseline", "lastActivity", "lastProgressAt",
   "read_seq", "deliveredSeq", "last_post_seq", "last_post_time", "parked_on",
 ]));
-const BACKED_UP_FILES = new Set(["meta.json", "members.json", "channels.json"]);
+const BACKED_UP_FILES = new Set(["meta.json", "members.json", "channels.json", "waves.json"]);
 let tmpCounter = 0;
 const liveStores = new Set();
 let exitHookInstalled = false;
@@ -523,11 +523,11 @@ function readJsonState(filePath) {
  * or corrupt. Returns `{ value, status }` where status is ok | missing | bak | recovered | corrupt.
  * Never substitutes an empty object for a corrupt file.
  */
-function loadJsonWithBackup(filePath) {
+function loadJsonWithBackup(filePath, valid = (value) => value && typeof value === "object") {
   const primary = readJsonState(filePath);
-  if (primary.status === "ok" && primary.value && typeof primary.value === "object") return primary;
+  if (primary.status === "ok" && valid(primary.value)) return primary;
   const bak = readJsonState(`${filePath}.bak`);
-  const bakOk = bak.status === "ok" && bak.value && typeof bak.value === "object";
+  const bakOk = bak.status === "ok" && valid(bak.value);
   if (primary.status === "missing") return bakOk ? { status: "bak", value: bak.value } : { status: "missing", value: null };
   return bakOk ? { status: "recovered", value: bak.value } : { status: "corrupt", value: null };
 }
@@ -584,7 +584,67 @@ function appendJsonl(filePath, value) {
   fs.appendFileSync(filePath, JSON.stringify(value) + "\n", "utf8");
 }
 
-function buildMember(spec, channels, ts) {
+function hydrateMeta(meta) {
+  meta.defaultModelProvider ??= null;
+  meta.defaultAllowInternet ??= null;
+  meta.defaultFileAccess ??= null;
+  meta.defaultExtraDirs ??= [];
+  meta.maxPeerWakes ??= null;
+  meta.wakeupContext ??= "full";
+  meta.maxTurnTokens ??= null;
+  meta.maxTurnDurationMs ??= null;
+  return meta;
+}
+
+const fileAccessForSandbox = (sandbox) => sandbox === "danger-full-access" ? "full" : sandbox;
+const MEMBER_ACCESS_KEYS = ["allowInternet", "fileAccess", "allowFileAccess", "sandbox", "extraDirs", "writableRoots"];
+
+function hydrateMember(m) {
+  m.modelProvider ??= null;
+  m.policyBlocked ??= false;
+  m.usageTurnBaseline ??= null;
+  // Existing workers keep their own permissions, even if the swarm defaults changed.
+  m.allowInternet ??= null;
+  m.fileAccess ??= fileAccessForSandbox(m.sandbox) ?? "read-only";
+  m.extraDirs ??= [];
+}
+
+function validateAccess(allowInternet, fileAccess, extraDirs) {
+  if (allowInternet != null && typeof allowInternet !== "boolean") throw new Error("allowInternet must be a boolean.");
+  if (fileAccess != null && !["read-only", "workspace-write", "full"].includes(fileAccess)) {
+    throw new Error('fileAccess must be "read-only", "workspace-write" or "full".');
+  }
+  if (extraDirs != null && (!Array.isArray(extraDirs) || extraDirs.some((dir) => typeof dir !== "string" || !dir.trim() || /[\0\r\n]/.test(dir)))) {
+    throw new Error("extraDirs must be an array of directory paths.");
+  }
+}
+
+// Store a snapshot of effective access, never a reference to a mutable defaults array.
+function memberAccess(spec, meta, patch = false) {
+  const access = {};
+  if (!patch || spec.allowInternet !== undefined) {
+    // A resolved null keeps the CLI default, including for helpers with a more restrictive parent.
+    access.allowInternet = spec.allowInternet === undefined ? meta.defaultAllowInternet ?? null : spec.allowInternet;
+  }
+  if (!patch || spec.fileAccess !== undefined || spec.allowFileAccess !== undefined || spec.sandbox !== undefined) {
+    if (spec.allowFileAccess != null && typeof spec.allowFileAccess !== "boolean") throw new Error("allowFileAccess must be a boolean.");
+    if (spec.sandbox != null && !["read-only", "workspace-write", "danger-full-access"].includes(spec.sandbox)) {
+      throw new Error(`Invalid sandbox "${spec.sandbox}".`);
+    }
+    const shorthand = spec.allowFileAccess == null ? null : spec.allowFileAccess ? "workspace-write" : "read-only";
+    access.fileAccess = spec.fileAccess ?? shorthand ?? fileAccessForSandbox(spec.sandbox) ?? meta.defaultFileAccess
+      ?? (spec.role === "coordinator" ? "full" : "read-only");
+    access.sandbox = access.fileAccess === "full" ? "danger-full-access" : access.fileAccess;
+  }
+  if (!patch || spec.extraDirs !== undefined || spec.writableRoots !== undefined) {
+    access.extraDirs = spec.extraDirs ?? spec.writableRoots ?? meta.defaultExtraDirs ?? [];
+  }
+  validateAccess(access.allowInternet, access.fileAccess, access.extraDirs);
+  if (access.extraDirs) access.extraDirs = [...access.extraDirs];
+  return access;
+}
+
+function buildMember(spec, channels, ts, meta = {}) {
   const isCoord = spec.role === "coordinator", readSeq = Number.isInteger(spec.read_seq) ? spec.read_seq : 0;
   return {
     name: spec.name, role: spec.role || "worker", label: spec.label ?? null, group: spec.group ?? null,
@@ -599,7 +659,7 @@ function buildMember(spec, channels, ts) {
     resolvedModel: spec.resolvedModel ?? null, effort: spec.effort ?? null,
     pure: Boolean(spec.pure), backend: spec.backend || (spec.pure ? "exec" : "app-server"),
     autoWorktree: Boolean(spec.autoWorktree), allowSharedCheckout: Boolean(spec.allowSharedCheckout),
-    sandbox: spec.sandbox || (isCoord ? "danger-full-access" : "read-only"), channels, workspace: spec.workspace ?? null,
+    ...memberAccess(spec, meta), channels, workspace: spec.workspace ?? null,
     read_seq: readSeq, last_post_seq: Number.isInteger(spec.last_post_seq) ? spec.last_post_seq : 0,
     last_post_time: spec.last_post_time ?? null, parked_on: spec.parked_on ?? { mode: "mentions", since: readSeq },
     turns: spec.turns ?? 0, peerWakeStreak: spec.peerWakeStreak ?? 0,
@@ -632,6 +692,106 @@ function normalizeChannels(session, rawChannels, { checkArchived = true } = {}) 
   return out;
 }
 
+const WAVE_STATUSES = new Set(["pending", "working", "passed", "failed", "blocked", "killed", "done"]);
+const waveText = (value) => typeof value === "string" && value.trim().length > 0;
+const waveSeq = (value) => Number.isSafeInteger(value) && value >= 0;
+const waveTaskId = (value) => waveText(value) || waveSeq(value);
+const waveWorkerName = (worker) => typeof worker === "string" ? worker : worker?.workerName ?? worker?.name;
+
+function validWaveRegistry(value) {
+  return value && typeof value === "object" && !Array.isArray(value)
+    && Object.entries(value).every(([id, w]) => waveText(id) && w?.waveId === id && waveSeq(w.cursor)
+      && typeof w.title === "string" && (w.requestId === null || waveText(w.requestId))
+      && Array.isArray(w.taskIds) && w.taskIds.every(waveTaskId)
+      && Array.isArray(w.workers) && w.workers.every((worker) => waveText(waveWorkerName(worker)))
+      && Array.isArray(w.requiredRoles) && w.requiredRoles.every(waveText)
+      && Array.isArray(w.receipts) && w.receipts.every((r) => waveText(r?.workerName)
+        && (r.taskId === null || waveTaskId(r.taskId)) && WAVE_STATUSES.has(r.status)
+        && (r.seq === null || waveSeq(r.seq))));
+}
+
+// Returned waves are immutable snapshots, including after reload and disk sync.
+function freezeWaveData(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeWaveData(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+const jsonBytes = (value) => utf8ByteLength(JSON.stringify(value));
+
+// Count escapes as transmitted by JSON.stringify. Iterate by code point so
+// an emoji never becomes a lone surrogate, even at a one-byte boundary.
+function fitWaveText(text, bytes) {
+  if (jsonBytes(text) - 2 <= bytes) return text;
+  if (bytes < 3) return "";
+  let end = 0, remaining = bytes - 3;
+  for (const char of text) {
+    remaining -= jsonBytes(char) - 2;
+    if (remaining < 0) break;
+    end += char.length;
+  }
+  return text.slice(0, end) + "…";
+}
+
+function waveDigest(wave, maxBytes) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 2) throw new RangeError("maxBytes must be an integer of at least 2 bytes.");
+  const { waveId, cursor } = wave;
+  const missingWorkers = new Set(wave.workers.map(waveWorkerName));
+  const missingTasks = new Set(wave.taskIds);
+  const receipts = [...wave.receipts].sort((a, b) => {
+    const x = JSON.stringify([a.workerName, a.taskId]), y = JSON.stringify([b.workerName, b.taskId]);
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+  let passed = 0, failed = 0, blocked = 0, unassigned = 0, head = cursor;
+  const issues = [], open = [];
+  for (const r of receipts) {
+    missingWorkers.delete(r.workerName);
+    if (r.taskId === null) unassigned++;
+    else missingTasks.delete(r.taskId);
+    head = Math.max(head, r.seq ?? 0);
+    if (r.status === "passed" || r.status === "done") { passed++; continue; }
+    const label = `${r.status} @${r.workerName}${r.seq === null ? "" : ` #${r.seq}`}`;
+    if (r.status === "pending" || r.status === "working") open.push(label);
+    else {
+      if (r.status === "blocked") blocked++;
+      else failed++; // Failed and killed both settle unsuccessfully.
+      issues.push(label);
+    }
+  }
+  // A missing worker and an unreported task can describe the same slot.
+  const missing = Math.max(missingWorkers.size, missingTasks.size - unassigned);
+  const total = receipts.length + missing, settled = passed + failed + blocked, pending = total - settled;
+  const status = failed ? "failed" : blocked ? "blocked" : total && !pending ? "passed"
+    : receipts.some((r) => r.status !== "pending") ? "working" : "pending";
+  for (const name of missingWorkers) open.push(`pending @${name}`);
+  if (missing > missingWorkers.size) open.push(`pending ${missing - missingWorkers.size} task(s)`);
+  const line = [`${waveId} ${settled}/${total} settled`, ...issues, ...open, `next #${head + 1}`].join(" | ");
+  const digest = { waveId, title: "", status, total, settled, passed, failed, blocked, pending, cursor, receipts: [], digestLine: "" };
+  // Very small budgets may not fit even the fixed keys. Preserve the human
+  // readable line in that case and never exceed the caller's JSON budget.
+  let available = maxBytes - jsonBytes(digest);
+  if (available < 0) {
+    const room = maxBytes - jsonBytes({ digestLine: "" });
+    return room < 0 ? {} : { digestLine: fitWaveText(line, room) };
+  }
+  digest.digestLine = fitWaveText(line, available);
+  available -= jsonBytes(digest.digestLine) - 2;
+  digest.title = fitWaveText(wave.title, available);
+  available -= jsonBytes(digest.title) - 2;
+  for (const receipt of receipts) {
+    const { workerName, taskId, status, seq } = receipt;
+    const room = available - (digest.receipts.length ? 1 : 0);
+    const item = jsonBytes(receipt) <= room ? receipt : { workerName, taskId, status, seq };
+    const bytes = jsonBytes(item);
+    if (bytes > room) break;
+    digest.receipts.push(item);
+    available = room - bytes;
+  }
+  return digest;
+}
+
 const defaultCoordinator = (ts) => buildMember({ name: "coordinator", role: "coordinator", label: "Coordinator" }, ["main"], ts);
 
 export class BoardStore extends EventEmitter {
@@ -641,6 +801,7 @@ export class BoardStore extends EventEmitter {
     this.swarmsDir = path.join(this.dataDir, "swarms");
     this.contextsDir = path.join(this.dataDir, "contexts");
     this.activeFile = path.join(this.dataDir, "active.json");
+    this.globalFile = path.join(this.dataDir, "global.json");
     this.normalizeOnLoad = normalizeOnLoad;
     this.instanceId = crypto.randomBytes(8).toString("hex");
     this.startedAt = nowIso();
@@ -715,10 +876,31 @@ export class BoardStore extends EventEmitter {
 
   #ownerFile(session) { return path.join(session.dir, "owner.json"); }
 
+  #hasOtherLiveStoreOwner(dir, instanceId) {
+    if (!instanceId) return false;
+    const target = CASE_INSENSITIVE_FS ? path.resolve(dir).toLowerCase() : path.resolve(dir);
+    for (const store of liveStores) {
+      if (store === this || store.instanceId !== instanceId) continue;
+      for (const id of store.ownedSwarms) {
+        const s = store.sessions.get(id);
+        if (!s?.dir) continue;
+        const sd = CASE_INSENSITIVE_FS ? path.resolve(s.dir).toLowerCase() : path.resolve(s.dir);
+        if (sd === target) return true;
+      }
+    }
+    return false;
+  }
+
   #ownerStateOfDir(dir) {
     const owner = readJsonSafe(path.join(dir, "owner.json"));
     if (!owner || !Number.isInteger(owner.pid)) return { state: "none", owner: null };
-    if (owner.pid === process.pid) return { state: "self", owner };
+    if (owner.pid === process.pid) {
+      if (owner.instanceId === this.instanceId) return { state: "self", owner };
+      if (typeof owner.instanceId === "string" && owner.instanceId) {
+        return { state: this.#hasOtherLiveStoreOwner(dir, owner.instanceId) ? "other" : "dead", owner };
+      }
+      return { state: "self", owner };
+    }
     return { state: isPidAlive(owner.pid) ? "other" : "dead", owner };
   }
 
@@ -729,6 +911,7 @@ export class BoardStore extends EventEmitter {
     const info = this.#ownerStateOfDir(session.dir);
     session.ownerState = info.state;
     session.ownerPid = info.owner?.pid ?? null;
+    session.ownerInstanceId = info.owner?.instanceId ?? null;
     session.ownerCheckedAt = Date.now();
     return info;
   }
@@ -763,7 +946,9 @@ export class BoardStore extends EventEmitter {
       now - session.ownerCheckedAt < OWNER_RECHECK_MS &&
       session.ownerState === "other" &&
       session.ownerPid &&
-      isPidAlive(session.ownerPid)
+      (session.ownerPid === process.pid
+        ? this.#hasOtherLiveStoreOwner(session.dir, session.ownerInstanceId)
+        : isPidAlive(session.ownerPid))
     ) {
       return false;
     }
@@ -771,6 +956,7 @@ export class BoardStore extends EventEmitter {
     session.ownerCheckedAt = now;
     session.ownerState = state;
     session.ownerPid = owner?.pid ?? null;
+    session.ownerInstanceId = owner?.instanceId ?? null;
     if (state === "other") return false;
     const record = { pid: process.pid, instanceId: this.instanceId, startedAt: this.startedAt, claimedAt: nowIso() };
     const file = this.#ownerFile(session);
@@ -783,6 +969,7 @@ export class BoardStore extends EventEmitter {
           if (again.state === "other") {
             session.ownerState = "other";
             session.ownerPid = again.owner?.pid ?? null;
+            session.ownerInstanceId = again.owner?.instanceId ?? null;
             return false;
           }
           writeJsonAtomic(file, record);
@@ -794,14 +981,16 @@ export class BoardStore extends EventEmitter {
       return false;
     }
     const verify = readJsonSafe(file);
-    if (verify?.pid !== process.pid) {
+    if (verify?.pid !== process.pid || verify?.instanceId !== this.instanceId) {
       session.ownerState = "other";
       session.ownerPid = verify?.pid ?? null;
+      session.ownerInstanceId = verify?.instanceId ?? null;
       return false;
     }
     this.ownedSwarms.add(session.swarmId);
     session.ownerState = "self";
     session.ownerPid = process.pid;
+    session.ownerInstanceId = this.instanceId;
     // Taking over from a dead/departed owner: its in-flight turns are gone, so stale working states are normalized.
     if (!created && !session.loadNormalized && this.normalizeOnLoad) {
       session.loadNormalized = true;
@@ -818,6 +1007,8 @@ export class BoardStore extends EventEmitter {
       const session = this.sessions.get(id);
       if (!session) continue;
       session.ownerState = null;
+      session.ownerPid = null;
+      session.ownerInstanceId = null;
       session.ownerCheckedAt = 0;
       const file = this.#ownerFile(session), owner = readJsonSafe(file);
       if (owner?.pid === process.pid && owner?.instanceId === this.instanceId) {
@@ -898,8 +1089,12 @@ export class BoardStore extends EventEmitter {
   }
 
   #loadFromDisk() {
+    const global = readJsonSafe(this.globalFile);
     const active = readJsonSafe(this.activeFile);
-    const savedId = typeof active?.swarmId === "string" ? active.swarmId : typeof active?.latestSwarmId === "string" ? active.latestSwarmId : null;
+    const legacyId = typeof active?.swarmId === "string" ? active.swarmId : active?.latestSwarmId;
+    // Honor an older client that selected a different swarm after our last write.
+    const savedId = global && Object.hasOwn(global, "activeSwarmId") && !(active?.updatedAt > global.updatedAt)
+      ? global.activeSwarmId : legacyId;
     if (savedId) this.activeSwarmId = savedId;
     for (const entry of fs.readdirSync(this.swarmsDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
@@ -908,19 +1103,16 @@ export class BoardStore extends EventEmitter {
       const meta = metaRes.value;
       if (!meta || typeof meta.swarmId !== "string") continue;
       const corruptFiles = new Set(), recovered = [];
-      const load = (file) => {
-        const res = loadJsonWithBackup(path.join(dir, file));
+      const load = (file, valid) => {
+        const res = loadJsonWithBackup(path.join(dir, file), valid);
         if (res.status === "corrupt") corruptFiles.add(file);
         if (res.status === "recovered") recovered.push(file);
         return res.value;
       };
       if (metaRes.status === "recovered") recovered.push("meta.json");
       const ts = meta.createdAt || nowIso(), channels = load("channels.json") || {}, members = load("members.json") || {};
-      meta.defaultModelProvider ??= null;
-      meta.maxPeerWakes ??= null;
-      meta.wakeupContext ??= "full";
-      meta.maxTurnTokens ??= null;
-      meta.maxTurnDurationMs ??= null;
+      const waves = freezeWaveData(load("waves.json", validWaveRegistry) || {});
+      hydrateMeta(meta);
       const { state: ownerState, owner: ownerRec } = this.#ownerStateOfDir(dir);
       // Never rewrite or normalize a swarm that another live process currently owns.
       const mayWrite = this.normalizeOnLoad && ownerState !== "other";
@@ -932,9 +1124,7 @@ export class BoardStore extends EventEmitter {
           m.channels = ["main", ...(Array.isArray(m.channels) ? m.channels.filter((c) => c !== "main") : [])];
           dirty = true;
         }
-        m.modelProvider ??= null;
-        m.policyBlocked ??= false;
-        m.usageTurnBaseline ??= null;
+        hydrateMember(m);
       }
       if (mayWrite && this.#normalizeStaleMembers({ members })) dirty = true;
       if (mayWrite && recovered.length) {
@@ -944,6 +1134,7 @@ export class BoardStore extends EventEmitter {
         }
         if (recovered.includes("meta.json")) try { writeJsonAtomic(path.join(dir, "meta.json"), meta); } catch {}
         if (recovered.includes("channels.json")) try { writeJsonAtomic(path.join(dir, "channels.json"), channels); } catch {}
+        if (recovered.includes("waves.json")) try { writeJsonAtomic(path.join(dir, "waves.json"), waves); } catch {}
         if (recovered.includes("members.json")) dirty = true;
       }
       if (mayWrite && dirty && !corruptFiles.has("members.json")) {
@@ -952,9 +1143,10 @@ export class BoardStore extends EventEmitter {
       const posts = readJsonlMaybeGz(path.join(dir, "board.jsonl"));
       const head = posts.reduce((max, p) => Math.max(max, Number(p.seq) || 0), 0);
       this.sessions.set(meta.swarmId, {
-        swarmId: meta.swarmId, dir, meta, channels, members, posts, head, transcripts: new Map(),
+        swarmId: meta.swarmId, dir, meta, channels, members, waves, posts, head, transcripts: new Map(),
         stateRev: Date.now(), corruptFiles, loadNormalized: mayWrite,
-        membersTimer: null, pendingMemberPatches: new Map(), ownerState, ownerPid: ownerRec?.pid ?? null, ownerCheckedAt: Date.now(),
+        membersTimer: null, pendingMemberPatches: new Map(), ownerState, ownerPid: ownerRec?.pid ?? null,
+        ownerInstanceId: ownerRec?.instanceId ?? null, ownerCheckedAt: Date.now(),
       });
     }
     if (this.activeSwarmId && !this.sessions.has(this.activeSwarmId)) this.activeSwarmId = null;
@@ -965,17 +1157,15 @@ export class BoardStore extends EventEmitter {
     const meta = read("meta.json"), channels = read("channels.json"), members = read("members.json");
     let changed = false;
     if (meta && typeof meta.swarmId === "string") {
+      hydrateMeta(meta);
       if (
         meta.updatedAt !== session.meta.updatedAt || meta.title !== session.meta.title || meta.doneAt !== session.meta.doneAt ||
-        (meta.wakeupContext ?? "full") !== (session.meta.wakeupContext ?? "full") ||
-        (meta.maxTurnTokens ?? null) !== (session.meta.maxTurnTokens ?? null) ||
-        (meta.maxTurnDurationMs ?? null) !== (session.meta.maxTurnDurationMs ?? null)
+        meta.defaultAllowInternet !== session.meta.defaultAllowInternet ||
+        meta.defaultFileAccess !== session.meta.defaultFileAccess ||
+        JSON.stringify(meta.defaultExtraDirs) !== JSON.stringify(session.meta.defaultExtraDirs) ||
+        meta.wakeupContext !== session.meta.wakeupContext || meta.maxTurnTokens !== session.meta.maxTurnTokens ||
+        meta.maxTurnDurationMs !== session.meta.maxTurnDurationMs
       ) changed = true;
-      meta.defaultModelProvider ??= null;
-      meta.maxPeerWakes ??= null;
-      meta.wakeupContext ??= "full";
-      meta.maxTurnTokens ??= null;
-      meta.maxTurnDurationMs ??= null;
       session.meta = meta;
     }
     if (channels && typeof channels === "object") {
@@ -985,12 +1175,14 @@ export class BoardStore extends EventEmitter {
     }
     if (members && typeof members === "object") {
       const next = { coordinator: session.members.coordinator, ...members };
+      for (const m of Object.values(next)) hydrateMember(m);
       // Re-apply coalesced local patches that have not been flushed yet so they are not lost.
       for (const [name, patch] of session.pendingMemberPatches || []) if (next[name]) Object.assign(next[name], patch);
       if (!changed) try { changed = JSON.stringify(next) !== JSON.stringify(session.members); } catch { changed = true; }
       session.members = next;
       if (session.corruptFiles?.has("members.json")) session.corruptFiles.delete("members.json");
     }
+    if (this.#syncWaves(session)) changed = true;
     const newPosts = readJsonlMaybeGz(path.join(session.dir, "board.jsonl")).filter((p) => Number(p.seq) > session.head).sort((a, b) => a.seq - b.seq);
     for (const post of newPosts) { session.posts.push(post); session.head = post.seq; }
     if (changed || newPosts.length) this.#bump(session);
@@ -1008,15 +1200,31 @@ export class BoardStore extends EventEmitter {
     return latest?.swarmId ?? null;
   }
 
+  #saveActiveSwarm(swarmId) {
+    const updatedAt = nowIso();
+    writeJsonAtomic(this.globalFile, { ...readJsonSafe(this.globalFile), activeSwarmId: swarmId, updatedAt });
+    this.activeSwarmId = swarmId;
+    // The selection is committed. A locked legacy mirror must not prevent
+    // the revision bump or report a failed switch after global.json changed.
+    try {
+      if (swarmId) writeJsonAtomic(this.activeFile, { swarmId, latestSwarmId: swarmId, updatedAt });
+      else fs.rmSync(this.activeFile, { force: true });
+    } catch { /* best effort for older clients */ }
+  }
+
   setActiveSwarmId(swarmId, { contextId = null, cwd = null } = {}) {
-    if (!this.sessions.has(swarmId)) throw new Error(`Swarm "${swarmId}" not found.`);
+    if (!this.sessions.has(swarmId)) throw Object.assign(new Error(`Swarm "${swarmId}" not found.`), { code: "SWARM_NOT_FOUND" });
     if (typeof contextId === "string" && contextId.trim()) {
       this.setContextSwarmId(contextId, swarmId, cwd);
     }
-    this.activeSwarmId = swarmId;
-    writeJsonAtomic(this.activeFile, { swarmId, latestSwarmId: swarmId, updatedAt: nowIso() });
+    this.#saveActiveSwarm(swarmId);
     this.globalRev++;
     return swarmId;
+  }
+
+  setActiveSwarm(swarmId) {
+    this.setActiveSwarmId(swarmId);
+    return this.listSwarms().find((swarm) => swarm.swarmId === swarmId);
   }
 
   /**
@@ -1063,10 +1271,7 @@ export class BoardStore extends EventEmitter {
       else residualPath = null;
     }
     if (this.activeSwarmId === id) {
-      const next = this.getActiveSwarmId();
-      this.activeSwarmId = next;
-      if (next) writeJsonAtomic(this.activeFile, { swarmId: next, latestSwarmId: next, updatedAt: nowIso() });
-      else try { fs.rmSync(this.activeFile, { force: true }); } catch {}
+      this.#saveActiveSwarm(this.getActiveSwarmId());
     }
     this.globalRev++;
     this.emit("swarm", { action: "deleted", swarmId: id, removed, residualPath });
@@ -1087,6 +1292,9 @@ export class BoardStore extends EventEmitter {
         defaultHarness: s.meta.defaultHarness || "codex",
         defaultModelProvider: s.meta.defaultModelProvider ?? null,
         defaultPure: Boolean(s.meta.defaultPure),
+        defaultAllowInternet: s.meta.defaultAllowInternet,
+        defaultFileAccess: s.meta.defaultFileAccess,
+        defaultExtraDirs: [...s.meta.defaultExtraDirs],
         createdAt: s.meta.createdAt, updatedAt: s.meta.updatedAt, doneAt: s.meta.doneAt,
         head: s.head, memberCount: workers.length, liveCount: live.length,
         workingCount: live.filter((m) => m.state === "working").length,
@@ -1158,6 +1366,7 @@ export class BoardStore extends EventEmitter {
 
   createOrRenameSwarm(opts = {}) {
     const { swarmId, title, cwd, contextId = null, newSwarm = false } = opts, ts = nowIso();
+    validateAccess(opts.defaultAllowInternet, opts.defaultFileAccess, opts.defaultExtraDirs);
     const currentId = !newSwarm ? (swarmId !== undefined && swarmId !== null ? swarmId : this.getActiveSwarmId(contextId)) : null;
     if (currentId !== null && currentId !== undefined && !this.sessions.has(currentId)) {
       throw Object.assign(new Error(`Swarm "${currentId}" not found.`), { code: "SWARM_NOT_FOUND" });
@@ -1172,36 +1381,147 @@ export class BoardStore extends EventEmitter {
       while (!id || this.sessions.has(id) || this.#hasCaseCollision(id)) id = `sw-${crypto.randomBytes(4).toString("hex")}`;
       const dir = path.join(this.swarmsDir, id);
       fs.mkdirSync(dir, { recursive: true });
-      const meta = {
+      const meta = hydrateMeta({
         schemaVersion: 7, swarmId: id, title: "Untitled swarm", cwd: process.cwd(),
         contextId: typeof contextId === "string" && contextId.trim() ? contextId : null,
-        defaultHarness: "codex", defaultModel: null, defaultModelProvider: null, defaultEffort: "medium", defaultPure: false, quotaTier: null,
-        maxPeerWakes: null, wakeupContext: "full", maxTurnTokens: null, maxTurnDurationMs: null,
+        defaultHarness: "codex", defaultModel: null, defaultEffort: "medium", defaultPure: false, quotaTier: null,
         createdAt: ts, updatedAt: ts, doneAt: null, planPath: null,
-      };
+      });
       const channels = { main: mainChannel(ts) }, members = { coordinator: defaultCoordinator(ts) };
       session = {
-        swarmId: id, dir, meta, channels, members, posts: [], head: 0, transcripts: new Map(),
+        swarmId: id, dir, meta, channels, members, waves: Object.freeze({}), posts: [], head: 0, transcripts: new Map(),
         stateRev: Date.now(), corruptFiles: new Set(), loadNormalized: true,
         membersTimer: null, pendingMemberPatches: new Map(), ownerState: null, ownerCheckedAt: 0,
       };
       this.#claimOwnership(session, { created: true });
       this.#save(session, "channels.json", channels);
       this.#save(session, "members.json", members);
+      this.#save(session, "waves.json", session.waves);
       this.sessions.set(id, session);
     }
     if (typeof title === "string" && title.trim()) session.meta.title = title.trim();
     if (typeof cwd === "string" && cwd.trim()) session.meta.cwd = path.resolve(cwd);
     if (typeof contextId === "string" && contextId.trim()) session.meta.contextId = contextId;
-    for (const k of ["quotaTier", "defaultHarness", "defaultModel", "defaultModelProvider", "defaultEffort", "defaultPure", "planPath", "maxPeerWakes", "wakeupContext", "maxTurnTokens", "maxTurnDurationMs"]) {
+    for (const k of ["quotaTier", "defaultHarness", "defaultModel", "defaultModelProvider", "defaultEffort", "defaultPure",
+      "defaultAllowInternet", "defaultFileAccess", "planPath", "maxPeerWakes", "wakeupContext", "maxTurnTokens", "maxTurnDurationMs"]) {
       if (opts[k] !== undefined) session.meta[k] = k === "wakeupContext" ? (opts[k] || "full") : opts[k];
     }
+    if (opts.defaultExtraDirs !== undefined) session.meta.defaultExtraDirs = [...(opts.defaultExtraDirs ?? [])];
     session.meta.updatedAt = ts;
     this.#save(session, "meta.json", session.meta);
     this.#mutated(session);
-    this.setActiveSwarmId(session.swarmId, { contextId: session.meta.contextId, cwd: session.meta.cwd });
+    if (!currentId || opts.preserveActive !== true) {
+      this.setActiveSwarmId(session.swarmId, { contextId: session.meta.contextId, cwd: session.meta.cwd });
+    }
     this.emit("swarm", { swarmId: session.swarmId, created: !currentId, meta: session.meta });
     return session;
+  }
+
+  // ---------- wave registry ----------
+
+  #syncWaves(session) {
+    const { status, value } = loadJsonWithBackup(path.join(session.dir, "waves.json"), validWaveRegistry);
+    if (status === "corrupt") {
+      session.corruptFiles.add("waves.json");
+      return false;
+    }
+    session.corruptFiles.delete("waves.json");
+    if (!value || JSON.stringify(value) === JSON.stringify(session.waves)) return false;
+    session.waves = freezeWaveData(value);
+    return true;
+  }
+
+  // A store opened before another writer registered a launch must deduplicate
+  // against the persisted registry, not overwrite it with its earlier snapshot.
+  #waveSessionForUpdate(swarmId) {
+    const session = this.resolveSwarm(swarmId);
+    this.#claim(session);
+    if (this.#syncWaves(session)) this.#bump(session);
+    return session;
+  }
+
+  #saveWave(session, wave) {
+    if (!this.ownedSwarms.has(session.swarmId)) {
+      throw Object.assign(new Error(`Cannot acquire the writer lease for swarm "${session.swarmId}".`), { code: "SWARM_NOT_OWNED" });
+    }
+    const waves = { ...session.waves, [wave.waveId]: freezeWaveData(wave) };
+    this.#save(session, "waves.json", waves);
+    session.waves = Object.freeze(waves);
+    this.#mutated(session);
+  }
+
+  registerWave(swarmId, {
+    waveId, requestId = null, title = "", taskIds = [], workers = [], requiredRoles = [], briefRef = null, cursor = null,
+  }) {
+    const session = this.#waveSessionForUpdate(swarmId);
+    if (requestId !== null) {
+      if (!waveText(requestId)) throw new Error("requestId must be a non-empty string.");
+      const existing = Object.values(session.waves).find((wave) => wave.requestId === requestId);
+      if (existing) return { wave: existing, deduplicated: true };
+    }
+    if (!waveText(waveId)) throw new Error("waveId must be a non-empty string.");
+    if (Object.hasOwn(session.waves, waveId)) {
+      throw Object.assign(new Error(`Wave "${waveId}" already exists.`), { code: "WAVE_EXISTS" });
+    }
+    if (typeof title !== "string") throw new Error("Wave title must be a string.");
+    if (!Array.isArray(taskIds) || !taskIds.every(waveTaskId)) throw new Error("Invalid wave taskIds.");
+    if (!Array.isArray(workers)) throw new Error("Wave workers must be an array.");
+    for (const worker of workers) validateName(waveWorkerName(worker));
+    if (!Array.isArray(requiredRoles) || !requiredRoles.every(waveText)) throw new Error("Invalid wave requiredRoles.");
+    if (cursor !== null && !waveSeq(cursor)) throw new Error("Wave cursor must be a non-negative integer.");
+    const wave = JSON.parse(JSON.stringify({
+      waveId, requestId, title, taskIds, workers, requiredRoles, briefRef, cursor: cursor ?? session.head,
+      createdAt: nowIso(), receipts: [],
+    }));
+    this.#saveWave(session, wave);
+    return { wave, deduplicated: false };
+  }
+
+  getWave(swarmId, waveId) {
+    const { waves } = this.resolveSwarm(swarmId);
+    return Object.hasOwn(waves, waveId) ? waves[waveId] : null;
+  }
+
+  listWaves(swarmId) {
+    return Object.values(this.resolveSwarm(swarmId).waves);
+  }
+
+  #requireWave(swarmId, waveId) {
+    const wave = this.getWave(swarmId, waveId);
+    if (!wave) throw Object.assign(new Error(`Wave "${waveId}" not found.`), { code: "WAVE_NOT_FOUND" });
+    return wave;
+  }
+
+  recordWaveReceipt(swarmId, {
+    waveId, workerName, taskId = null, status, seq = null, verdict = null, errorCode = null, summary = null,
+  }) {
+    const session = this.#waveSessionForUpdate(swarmId);
+    const wave = this.#requireWave(session.swarmId, waveId);
+    validateName(workerName);
+    if (!WAVE_STATUSES.has(status)) throw new Error(`Invalid wave receipt status "${status}".`);
+    if (seq !== null && !waveSeq(seq)) throw new Error("Receipt seq must be a non-negative integer.");
+    if (wave.workers.length && !wave.workers.some((w) => waveWorkerName(w) === workerName)) {
+      throw new Error(`Worker "@${workerName}" is not in wave "${waveId}".`);
+    }
+    if (taskId !== null && (!waveTaskId(taskId) || (wave.taskIds.length && !wave.taskIds.includes(taskId)))) {
+      throw new Error(`Invalid taskId for wave "${waveId}".`);
+    }
+    const receipts = [...wave.receipts];
+    const index = receipts.findIndex((r) => r.workerName === workerName && r.taskId === taskId);
+    const receipt = JSON.parse(JSON.stringify({ workerName, taskId, status, seq, verdict, errorCode, summary }));
+    if (index < 0) receipts.push(receipt);
+    else {
+      const prior = receipts[index];
+      if (seq !== null && prior.seq !== null && seq < prior.seq) return prior;
+      if (JSON.stringify(prior) === JSON.stringify(receipt)) return prior;
+      receipts[index] = receipt;
+    }
+    this.#saveWave(session, { ...wave, receipts });
+    return receipt;
+  }
+
+  buildWaveDigest(swarmId, waveId, { maxBytes = 1500 } = {}) {
+    return waveDigest(this.#requireWave(swarmId, waveId), maxBytes);
   }
 
   createChannel(swarmId, { channel, topic = "", fromSeq = null, creator = "coordinator" }) {
@@ -1271,7 +1591,7 @@ export class BoardStore extends EventEmitter {
     if (member.name !== "coordinator") validateName(member.name);
     if (session.members[member.name]) throw new Error(`Member "@${member.name}" already exists in this swarm.`);
     const ts = member.createdAt || nowIso();
-    const record = buildMember(member, normalizeChannels(session, member.channels), ts);
+    const record = buildMember(member, normalizeChannels(session, member.channels), ts, session.meta);
     this.#claim(session);
     session.members[record.name] = record;
     session.meta.updatedAt = ts;
@@ -1294,6 +1614,11 @@ export class BoardStore extends EventEmitter {
     const member = session.members[name];
     if (!member) throw new Error(`Member "@${name}" not found.`);
     const { name: _ignored, ...next } = patch || {};
+    if (MEMBER_ACCESS_KEYS.some((key) => Object.hasOwn(next, key))) {
+      const access = memberAccess(next, session.meta, true);
+      for (const key of MEMBER_ACCESS_KEYS) delete next[key];
+      Object.assign(next, access);
+    }
     if (next.channels !== undefined) next.channels = normalizeChannels(session, next.channels, { checkArchived: false });
     if (next.usage) {
       next.usage = { ...defaultUsage(), ...member.usage, ...next.usage };

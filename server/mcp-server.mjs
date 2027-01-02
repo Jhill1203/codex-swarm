@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   selectByteBudgetedPosts,
+  sliceUtf8Bytes,
   utf8ByteLength,
 } from "./board.mjs";
 import { sanitizeFederatedSender } from "./cross-swarm.mjs";
@@ -23,6 +25,7 @@ import {
   setCustomRules,
 } from "./rules.mjs";
 import { SwarmRuntime } from "./runtime.mjs";
+import { formatStorageSummary, resolveEffectiveDataDir } from "./storage-config.mjs";
 import {
   backfillHistoricalTelemetry,
   compactHistoricalLogs,
@@ -31,7 +34,13 @@ import {
   summarizeTelemetry,
 } from "./telemetry.mjs";
 import { PLUGIN_ROOT, PLUGIN_VERSION } from "./version.mjs";
-import { HARNESS_SCHEMA, MODEL_PROVIDER_SCHEMA } from "./worker-tools-manifest.mjs";
+import {
+  FILE_ACCESS_SCHEMA,
+  HARNESS_SCHEMA,
+  MODEL_PROVIDER_SCHEMA,
+  SWARM_ACCESS_FIELDS,
+  WORKER_ACCESS_FIELDS,
+} from "./worker-tools-manifest.mjs";
 import { captureGitSnapshot, captureGitSnapshotAsync } from "./worktree.mjs";
 
 export { PLUGIN_ROOT };
@@ -44,39 +53,46 @@ const PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "20
 
 const DEFAULT_COMPACT_POST_CHARS = 2_000;
 const DEFAULT_COMPACT_TOTAL_BYTES = 12_000;
+const MAX_FLEET_KILLED = 100;
 
 const DASHBOARD_CAPABILITIES = Object.freeze({
   resetThread: true,
   discardWorktree: true,
   modelsByHarness: true,
   providers: true,
+  accessControls: true,
+  storage: true,
+  showAllSwarms: true,
   telemetry: true,
   stateRev: true,
   ifNoneMatchRev: true,
   crossSwarm: true,
 });
 
+// Advertise the same actions accepted by dispatch, including through the legacy swarm alias.
+const SWARM_ACTIONS = ["title", "status", "storage", "set_storage", "switch", "models", "set_tier", "set_concurrency", "delete"];
+const CONTROL_ACTIONS = ["model", "interrupt", "kill", "reset_thread"];
+const OPS_ACTIONS = [
+  "channel", "launch_wave", "merge_check", "preflight_integrate", "integrate", "prune_worktrees",
+  "link_native", "unlink_native", "sync_native", "native_status", "pull_native_outbox", "batch_pull_outbox", "ack_native_outbox",
+];
 const TOOL_ALLOWED_ACTIONS = Object.freeze({
-  codex_swarm: new Set(["title", "status", "models", "set_tier", "set_concurrency", "delete"]),
-  codex_worker_control: new Set(["model", "interrupt", "kill", "reset_thread"]),
-  codex_swarm_ops: new Set([
-    "channel", "merge_check", "integrate", "prune_worktrees",
-    "link_native", "unlink_native", "sync_native", "native_status", "pull_native_outbox", "ack_native_outbox",
-  ]),
+  codex_swarm: new Set(SWARM_ACTIONS),
+  codex_worker_control: new Set(CONTROL_ACTIONS),
+  codex_swarm_ops: new Set(OPS_ACTIONS),
   codex_worker_add: new Set(["add"]),
-  swarm: new Set([
-    "title", "status", "models", "set_tier", "set_concurrency", "delete",
-    "add", "model", "interrupt", "kill", "reset_thread",
-    "channel", "merge_check", "integrate", "prune_worktrees",
-    "link_native", "unlink_native", "sync_native", "native_status", "pull_native_outbox", "ack_native_outbox",
-  ]),
+  swarm: new Set([...SWARM_ACTIONS, "add", ...CONTROL_ACTIONS, ...OPS_ACTIONS]),
 });
 
 const S = { type: "string" }, B = { type: "boolean" };
 const I = (minimum, maximum) => ({ type: "integer", minimum, ...(maximum ? { maximum } : {}) });
 const QUOTA_TIER = { type: "string", enum: Object.keys(QUOTA_TIERS) };
 const WAKEUP_CONTEXT = { type: "string", enum: ["full", "triggers"] };
+const REQUIRED_ROLES = { type: "array", items: S };
 const APP_ONLY = { ui: { visibility: ["app"] } };
+const NULLABLE_BOOL = { type: ["boolean", "null"] };
+const OPTIONAL_FILE_ACCESS = { type: ["string", "null"], enum: [...FILE_ACCESS_SCHEMA.enum, null] };
+const OPTIONAL_DIRS = { type: ["array", "null"], items: S };
 const toolDef = (name, description, properties, required, extra) => ({
   name, description, inputSchema: { type: "object", properties, ...(required ? { required } : {}) }, ...extra,
 });
@@ -84,13 +100,15 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "codex_swarm",
-    "Manage swarms, models and quotas.",
+    "Manage swarms, storage, models and quotas.",
     {
-      action: { type: "string", enum: ["title", "status", "models", "set_tier", "set_concurrency", "delete"] },
+      action: { type: "string", enum: SWARM_ACTIONS },
       swarmId: S, contextId: S, title: S, cwd: S, newSwarm: B,
+      drive: S, dataDir: S, worktreesDir: S, allowSystemDrive: B,
       defaultHarness: HARNESS_SCHEMA, harness: HARNESS_SCHEMA, defaultModel: S,
       defaultModelProvider: MODEL_PROVIDER_SCHEMA, modelProvider: MODEL_PROVIDER_SCHEMA,
       defaultEffort: S, defaultPure: B, maxPeerWakes: I(1, 50),
+      ...SWARM_ACCESS_FIELDS,
       wakeupContext: WAKEUP_CONTEXT, maxTurnTokens: I(1), maxTurnDurationMs: I(1),
       tier: S, maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B, discard: B,
       listAll: B, all: B, compact: B, verbose: B,
@@ -99,12 +117,13 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_worker_add",
-    "Spawn workers. Set harness=gemini (CLI) or modelProvider=gemini (Codex).",
+    "Spawn workers. CLI harness=grok|gemini or Codex modelProvider=xai|gemini.",
     {
       swarmId: S, contextId: S, name: S, brief: S, role: S, cwd: S,
       harness: HARNESS_SCHEMA, n: I(1, MAX_CONCURRENT_LIMIT), tasks: S, fork: S, channels: S,
       workspace: S, sandbox: S, model: S, modelProvider: MODEL_PROVIDER_SCHEMA, effort: S,
       pure: B, allowSharedCheckout: B,
+      ...WORKER_ACCESS_FIELDS,
       wakeupContext: WAKEUP_CONTEXT, maxTurnTokens: I(1), maxTurnDurationMs: I(1),
     },
     ["name", "brief"]
@@ -113,7 +132,7 @@ export const TOOLS = [
     "codex_worker_control",
     "Control workers. Switch providers with resetThread.",
     {
-      action: { type: "string", enum: ["model", "interrupt", "kill", "reset_thread"] },
+      action: { type: "string", enum: CONTROL_ACTIONS },
       swarmId: S, contextId: S, name: S, model: S, modelProvider: MODEL_PROVIDER_SCHEMA, effort: S, reason: S,
       resetThread: B, discard: B,
     },
@@ -121,17 +140,13 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_swarm_ops",
-    "Channels, worktrees and read-only native links.",
+    "Waves (workers=[{name,task,role}]), channels, worktrees and native links.",
     {
-      action: {
-        type: "string",
-        enum: [
-          "channel", "merge_check", "integrate", "prune_worktrees",
-          "link_native", "unlink_native", "sync_native", "native_status", "pull_native_outbox", "ack_native_outbox",
-        ],
-      },
+      action: { type: "string", enum: OPS_ACTIONS },
       swarmId: S, contextId: S, op: S, channel: S, name: S, topic: S, fromSeq: I(0),
-      workers: S, dryRun: B, includeUntracked: B, strategy: S, force: B,
+      workers: { type: ["array", "string"], items: { type: ["object", "string"] } },
+      requestId: S, title: S, cwd: S, briefRef: S, brief: S, defaults: { type: "object" }, requiredRoles: REQUIRED_ROLES,
+      previewId: S, dryRun: B, includeUntracked: B, strategy: S, force: B,
       conversationId: S, nativeSwarmDir: S, appDataDir: S, mirrorAll: B, useCoordinatorAgent: B,
       afterId: I(0), includeAcked: B, limit: I(1, 500), upToId: I(0), ids: { type: "array", items: I(1) },
       compact: B, full: B, includePosts: B, maxPostChars: I(1), maxTotalBytes: I(1), maxMirrorChars: I(1),
@@ -153,9 +168,10 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_swarm_wait",
-    "Wait for posts after since.",
+    "Wait for posts or a wave barrier.",
     {
       swarmId: S, contextId: S, since: I(0), mentions_only: B, timeoutSec: I(1, 145),
+      waveId: S, until: { type: "string", enum: ["settled", "quorum", "decision"] }, requiredRoles: REQUIRED_ROLES, quorumCount: I(1),
       compact: B, full: B, summary: B, maxPostChars: I(1), maxTotalBytes: I(1), offsetBytes: I(0), maxBytes: I(1),
     },
     ["since"]
@@ -195,15 +211,27 @@ export const TOOLS = [
       },
     }
   ),
-  toolDef("app_get_state", "Dashboard state (app-only).", { swarmId: S, contextId: S, swarmLimit: I(1, 200), ifNoneMatchRev: S }, null, { _meta: APP_ONLY }),
+  toolDef("app_get_state", "Dashboard state (app-only).", {
+    swarmId: S, contextId: S, limit: I(1), swarmLimit: I(1), showAllSwarms: B, ifNoneMatchRev: S,
+  }, null, { _meta: APP_ONLY }),
+  toolDef("app_get_storage_config", "Storage paths and drives (app-only).", {}, null, { _meta: APP_ONLY }),
+  toolDef("app_set_storage_config", "Choose a storage drive (app-only).", {
+    drive: S, worktreesOnly: B, allowSystemDrive: B,
+  }, ["drive"], { _meta: APP_ONLY }),
   toolDef("app_read_worker", "Worker stream, transcript, and Git (app-only).", { swarmId: S, name: S, includeGit: B }, ["name"], { _meta: APP_ONLY }),
   toolDef("app_post_message", "Post board message (app-only).", { swarmId: { type: "string", minLength: 1 }, channel: S, text: S }, ["swarmId", "text"], { _meta: APP_ONLY }),
   toolDef("app_worker_action", "Worker control action (app-only).", {
     swarmId: { type: "string", minLength: 1 },
-    action: { type: "string", enum: ["kill", "model", "interrupt", "reset_thread"] },
+    action: { type: "string", enum: ["kill", "model", "interrupt", "reset_thread", "access"] },
     name: S, model: { type: ["string", "null"] }, modelProvider: { ...MODEL_PROVIDER_SCHEMA, type: ["string", "null"] },
     effort: { type: ["string", "null"] }, discard: B, reason: S, resetThread: B,
+    allowInternet: NULLABLE_BOOL, fileAccess: OPTIONAL_FILE_ACCESS, allowFileAccess: NULLABLE_BOOL,
+    extraDirs: OPTIONAL_DIRS, writableRoots: OPTIONAL_DIRS,
   }, ["swarmId", "action", "name"], { _meta: APP_ONLY }),
+  toolDef("app_set_access_defaults", "Set access defaults for new workers (app-only).", {
+    swarmId: { type: "string", minLength: 1 },
+    defaultAllowInternet: NULLABLE_BOOL, defaultFileAccess: OPTIONAL_FILE_ACCESS, defaultExtraDirs: OPTIONAL_DIRS,
+  }, ["swarmId"], { _meta: APP_ONLY }),
   toolDef("app_set_tier", "Set quota tier (app-only).", { tier: QUOTA_TIER }, ["tier"], { _meta: APP_ONLY }),
   toolDef("app_set_concurrency", "Set concurrency cap (app-only).", {
     maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B,
@@ -221,8 +249,26 @@ export const TOOLS = [
   }, null, { _meta: APP_ONLY }),
 ];
 
-export function resolveDataDir(explicitDir) {
-  return path.resolve(explicitDir || process.env.CODEX_SWARM_DATA_DIR || path.join(PLUGIN_ROOT, ".data"));
+function resolveStartupStorage(cliDataDir) {
+  return resolveEffectiveDataDir({
+    cliDataDir, envDataDir: process.env.CODEX_SWARM_DATA_DIR || null, pluginRoot: PLUGIN_ROOT,
+  });
+}
+
+export function resolveDataDir(cliDataDir = null) {
+  return resolveStartupStorage(cliDataDir).dataDir;
+}
+
+// SwarmRuntime pins both explicit sources as cliDataDir. Retain the distinction
+// for storage output without modifying the runtime's live board or gate.
+const envDataDirRuntimes = new WeakSet();
+function createRuntime(cliDataDir = null, cliMode = false) {
+  const effective = resolveStartupStorage(cliDataDir);
+  const runtime = new SwarmRuntime(effective.dataDir, {
+    cliMode, cliDataDir, explicitDataDir: Boolean(cliDataDir || process.env.CODEX_SWARM_DATA_DIR),
+  });
+  if (effective.source === "env") envDataDirRuntimes.add(runtime);
+  return runtime;
 }
 
 function parseDataDirArg(argv) {
@@ -284,6 +330,8 @@ function providerStatus(p) {
 function formatProviderStatus(p) {
   const status = providerStatus(p);
   const summary = `${p.id}:${status}`;
+  if (p.id === "xai" && status === "invalid-url") return `${summary} (check CODEX_SWARM_XAI_BASE_URL or XAI_BASE_URL)`;
+  if (p.id === "xai" && status === "no-token") return `${summary} (set XAI_API_KEY or GROK_API_KEY)`;
   if (p.id !== "gemini") return summary;
   const overrides = "CODEX_SWARM_GEMINI_BASE_URL or GEMINI_OPENAI_BASE_URL";
   if (status === "invalid-url") return `${summary} (check ${overrides})`;
@@ -293,14 +341,57 @@ function formatProviderStatus(p) {
   return p.baseUrlOverridden ? `${summary} (custom endpoint, Responses support unverified)` : summary;
 }
 
-export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 60, ifNoneMatchRev = null } = {}) {
+function storageStatus(runtime, status = runtime.getStorageStatus()) {
+  if (envDataDirRuntimes.has(runtime)) status = { ...status, effective: { ...status.effective, source: "env" } };
+  // A save in another client can leave the live board on the old root.
+  if (status.restartRequired != null || !runtime.dataDir) return status;
+  const nextDataDir = status.effective.dataDir;
+  if (!path.relative(runtime.dataDir, nextDataDir)) return status;
+  return { ...status, activeDataDir: runtime.dataDir, nextDataDir, restartRequired: true };
+}
+
+function storageRevision(storage) {
+  // Keep paths out of the revision and ignore small fluctuations on busy disks.
+  const drives = storage.drives.map((d) => [
+    d.drive, d.isSystemDrive, d.recommended, d.totalGB, Math.floor(d.freeGB), d.freeBytes > 0,
+  ]);
+  return createHash("sha256").update(JSON.stringify([
+    storage.effective, storage.worktreesDir, storage.activeDataDir, storage.restartRequired, storage.driveSelectionRequired,
+    storage.gate?.recommendedDrive, drives,
+  ])).digest("base64url").slice(0, 16);
+}
+
+// Older runtimes expose only live rows. Their listSwarms() summaries may
+// omit members, so prefer the underlying sessions and project public fields.
+function killedFleetFromBoard(board) {
+  const rows = [];
+  for (const swarm of board.sessions?.values() ?? board.listSwarms()) {
+    const session = swarm.members ? swarm : board.resolveSwarm?.(swarm.swarmId);
+    for (const m of Object.values(session?.members ?? {})) {
+      if (m.role === "coordinator" || (!m.killed && m.state !== "killed")) continue;
+      rows.push({
+        swarmId: swarm.swarmId, swarmTitle: session.meta?.title ?? swarm.title, name: m.name,
+        state: "killed", killed: true, killedAt: m.killedAt ?? null, queued: false, retrying: false,
+        harness: m.harness || "codex", modelProvider: m.modelProvider, model: m.model, resolvedModel: m.resolvedModel,
+        effort: m.effort, sandbox: m.sandbox, fileAccess: m.fileAccess, pure: Boolean(m.pure), turns: m.turns || 0,
+        lastActivity: m.lastActivity, lastProgressAt: m.lastProgressAt, lastError: m.lastError,
+        usage: m.usage, usageReported: Boolean(m.usageReported),
+      });
+    }
+  }
+  return rows;
+}
+
+export function buildDashboardState(runtime, { swarmId, contextId, limit, swarmLimit, showAllSwarms, ifNoneMatchRev = null } = {}) {
   const quotaTier = getQuotaTierConfig(runtime.dataDir);
   const maxConcurrentConfig = getMaxConcurrentConfig(runtime.dataDir, quotaTier);
   const maxConcurrent = maxConcurrentConfig.maxConcurrent;
   const activeSwarmId = runtime.board.getActiveSwarmId();
   const sel = runtime.board.selectSwarm({ swarmId, contextId });
   const session = sel.session;
-  const limit = Number.isInteger(swarmLimit) && swarmLimit > 0 ? swarmLimit : 60;
+  const listLimit = showAllSwarms === true ? Infinity
+    : [limit, swarmLimit].find((n) => Number.isSafeInteger(n) && n > 0) ?? 60;
+  const storage = storageStatus(runtime);
   const slots = runtime.slots.stats();
   const stall = session ? runtime.getStallState(session.swarmId) : null;
   const globalRev = runtime.board.getStateRev?.() ?? 0;
@@ -321,7 +412,15 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
   const queueSig = slots.queued > 0 && Array.isArray(runtime.slots.waiters)
     ? runtime.slots.waiters.map((w) => w.reason || "").join(",")
     : "";
-  const stateRev = `v8:${globalRev}:${sessionRev}:${sel.selectionSource}:${session?.swarmId || "-"}:${sel.contextSwarmId || "-"}:${activeSwarmId || "-"}:${slots.active}/${slots.max}/${slots.queued}/${queueSig}:${quotaTier.id}:${maxConcurrent}:${limit}:${wtRev}:${nativeRev}/${nativeSig}:${modelsRev}:${providerRev}:${stall ? `${stall.dormant ? 1 : 0}/${stall.alertCount}` : "-"}`;
+  const globalFleet = runtime.getGlobalFleet({ includeKilled: true });
+  const killed = globalFleet.fleetKilled ?? runtime.getGlobalFleetKilled?.() ?? killedFleetFromBoard(runtime.board);
+  const fleetKilledCount = globalFleet.fleetKilledCount ?? killed.length;
+  const stateRev = [
+    "v8", globalRev, sessionRev, sel.selectionSource, session?.swarmId || "-", sel.contextSwarmId || "-", activeSwarmId || "-",
+    `${slots.active}/${slots.max}/${slots.queued}/${queueSig}`, quotaTier.id, maxConcurrent, listLimit,
+    wtRev, `${nativeRev}/${nativeSig}`, modelsRev, providerRev, stall ? `${stall.dormant ? 1 : 0}/${stall.alertCount}` : "-",
+    storageRevision(storage), fleetKilledCount,
+  ].join(":");
 
   if (ifNoneMatchRev !== undefined && ifNoneMatchRev !== null && String(ifNoneMatchRev) === stateRev) {
     return {
@@ -336,9 +435,10 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
   const includedIds = new Set([session?.swarmId, sel.contextSwarmId].filter(Boolean));
   const swarms = [];
   for (const s of allSwarms) {
-    if (includedIds.has(s.swarmId) || swarms.length < limit) swarms.push(s);
+    if (includedIds.has(s.swarmId) || swarms.length < listLimit) swarms.push(s);
   }
-  const { fleet, alerts } = runtime.getGlobalFleet();
+  const fleetKilled = [...killed].sort((a, b) => (b.killedAt || "").localeCompare(a.killedAt || ""))
+    .slice(0, MAX_FLEET_KILLED);
 
   const rawWt = session ? runtime.getWorktreeOverview(session.swarmId) : null;
   const worktreeOverview = rawWt ? {
@@ -380,6 +480,7 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
     serverVersion: SERVER_VERSION,
     stateRev,
     capabilities: DASHBOARD_CAPABILITIES,
+    storage,
     generatedAt: new Date().toISOString(),
     slots,
     maxConcurrent,
@@ -388,8 +489,10 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
     quotaTiers: listQuotaTiers(),
     harnesses: runtime.getHarnesses(),
     providers,
-    fleet,
-    recentAlerts: alerts,
+    fleet: globalFleet.fleet.filter((m) => !m.killed && m.state !== "killed"),
+    fleetKilled,
+    fleetKilledCount,
+    recentAlerts: globalFleet.alerts,
     activeSwarmId,
     selectedSwarmId: session?.swarmId ?? null,
     selectionSource: sel.selectionSource,
@@ -484,11 +587,9 @@ function validateBoardLimits(args) {
   }
 }
 
-/**
- * Measure the same formatted strings we send. JSON array framing covers the
- * escaped newlines between posts as well as all escapes inside each line.
- */
-function renderBoardMessagesText(res, args, { direction, emptyText }) {
+// Wave waits send actual message objects. Text-only reads measure formatted
+// lines instead, with JSON array framing covering the escaped line breaks.
+function selectBoardPage(res, args, { direction, structured = false }) {
   const { messages } = res;
   const windowed = args.offsetBytes > 0 || args.maxBytes != null;
   const summary = Boolean(args.summary) && !windowed;
@@ -498,10 +599,16 @@ function renderBoardMessagesText(res, args, { direction, emptyText }) {
   const maxPostChars = summary ? (args.maxPostChars ?? 120)
     : full || windowed ? null : (args.maxPostChars ?? (args.compact ? DEFAULT_COMPACT_POST_CHARS : null));
   const format = summary ? formatPostSummaryLine : formatPostLine;
-  const source = summary ? messages.map((p) => ({ ...p, sourceBytes: utf8ByteLength(p.text) })) : messages;
-  const budgeted = summary || windowed || maxPostChars != null || maxTotalBytes != null
+  const projected = summary || windowed || maxPostChars != null || maxTotalBytes != null;
+  // A large wake-target list can exhaust a wave preview's budget before
+  // even one character fits. Keep routing details on unabridged reads.
+  let source = structured && projected && !full
+    ? messages.map(({ mentions: _m, routing: _r, ...post }) => post)
+    : messages;
+  if (summary) source = source.map((p) => ({ ...p, sourceBytes: utf8ByteLength(p.text) }));
+  const budgeted = projected
     ? selectByteBudgetedPosts(source, {
-      maxTotalBytes, maxPostChars, summary, full, direction, serializeItem: format,
+      maxTotalBytes, maxPostChars, summary, full, direction, serializeItem: structured ? null : format,
       offsetBytes: windowed ? args.offsetBytes : 0,
       maxBytes: windowed ? args.maxBytes : null,
     })
@@ -517,10 +624,17 @@ function renderBoardMessagesText(res, args, { direction, emptyText }) {
     if (direction === "forward" && nextSince != null) meta.push(`nextSince=#${nextSince}`);
   }
   if (beforeSeq != null) meta.push(`beforeSeq=#${beforeSeq}`);
+  return {
+    posts, format, maxTotalBytes, nextSince, beforeSeq, truncatedCount, droppedCount: droppedSeqs.length,
+    note: meta.length ? ` [${meta.join(", ")}]` : "",
+  };
+}
 
+function renderBoardMessagesText(res, args, { direction, emptyText }) {
+  const { posts, format, maxTotalBytes, nextSince, beforeSeq, note } = selectBoardPage(res, args, { direction });
   let body = posts.length ? posts.map(format).join("\n") : emptyText;
   if (!posts.length && maxTotalBytes != null && utf8ByteLength(JSON.stringify(body)) > maxTotalBytes) body = "";
-  return { body, emptyText, count: posts.length, note: meta.length ? ` [${meta.join(", ")}]` : "", nextSince, beforeSeq };
+  return { body, emptyText, count: posts.length, note, nextSince, beforeSeq };
 }
 
 /** Only commit a successfully rendered, unfiltered page. Never rewind a concurrent read. */
@@ -606,6 +720,69 @@ function formatMergeCheckText(report) {
   return lines.join("\n");
 }
 
+function formatPreflightText(report) {
+  const { status, workerCount, dirtyCount, overlapCount, conflictCount, retainedCount, manualReviewCount, previewId } = report;
+  const counts = `workers=${workerCount} dirty=${dirtyCount} overlaps=${overlapCount} conflicts=${conflictCount} retained=${retainedCount} manualReview=${manualReviewCount}`;
+  const first = report.exceptions?.[0];
+  const detail = previewId ? `previewId=${previewId}` : first ? `${first.worker}: ${first.reason}` : "";
+  return `preflight_integrate: status=${status} | ${counts}${detail ? ` | ${detail}` : ""}`;
+}
+
+// Count the entire text field, including its JSON quotes, escaped header and
+// line breaks. Iterate code points only when the compact reply needs clipping.
+function fitWaveText(text, budget) {
+  if (text.length <= budget && utf8ByteLength(JSON.stringify(text)) <= budget) return text;
+  let remaining = budget - utf8ByteLength(JSON.stringify("…"));
+  if (remaining < 0) return "";
+  let end = 0;
+  for (const char of text) {
+    remaining -= utf8ByteLength(JSON.stringify(char)) - 2;
+    if (remaining < 0) break;
+    end += char.length;
+  }
+  return text.slice(0, end) + "…";
+}
+
+function waveReply(res, args = null) {
+  // digestLine is deterministic, starts with the wave ID and lists issues
+  // before pending workers. Keep the barrier result even on very large waves.
+  const header = res.barrierMet === undefined
+    ? `launch_wave swarmId=${res.swarmId} cursor=${res.cursor} deduplicated=${res.deduplicated}`
+    : `swarmId=${res.swarmId} head=#${res.head} barrierMet=${res.barrierMet} reason=${res.reason} timedOut=${res.timedOut}`;
+  const { digestLine, passed, failed, blocked, pending } = res.digest;
+  let text = `${header} | passed=${passed} failed=${failed} blocked=${blocked} pending=${pending}\n${digestLine}`;
+  const rawBytes = utf8ByteLength(JSON.stringify(res));
+  if (!args) return withMetricMeta(sliceUtf8Bytes(text, 0, 1500).text, res, rawBytes);
+
+  const page = selectBoardPage(res, args, { direction: "forward", structured: true });
+  const budget = Math.min(page.maxTotalBytes ?? 1500, 1500);
+  // The compact text may show fewer rows than the structured page. Reserve
+  // room for its own cursor so text-only clients never skip unseen posts.
+  const cursorNote = (seq) => ` [nextSince=#${seq}]`;
+  const noteBytes = Math.max(utf8ByteLength(page.note), page.posts.length > 1 ? utf8ByteLength(cursorNote(page.nextSince)) : 0);
+  // The two JSON quotes around the body pay for the escaped joining newline.
+  // Refit from the original rows so the text continuation is never clipped
+  // or measured relative to a preview that already contains a refetch call.
+  const bodyBytes = budget - utf8ByteLength(JSON.stringify(text)) - noteBytes;
+  if (page.posts.length && bodyBytes >= 2) {
+    const messages = res.messages.slice(0, page.posts.length);
+    try {
+      const preview = renderBoardMessagesText({ messages }, { ...args, maxTotalBytes: bodyBytes }, {
+        direction: "forward", emptyText: "",
+      });
+      const note = preview.count < page.posts.length ? cursorNote(preview.nextSince) : page.note;
+      text += `${note}\n${preview.body}`;
+    } catch (err) {
+      // A valid structured page may leave too little room after the barrier.
+      if (!(err instanceof RangeError)) throw err;
+    }
+  }
+  return withMetricMeta(fitWaveText(text, budget), {
+    ...res, messages: page.posts, nextSince: page.nextSince, hasMore: page.droppedCount > 0,
+    truncatedCount: page.truncatedCount, droppedCount: page.droppedCount,
+  }, rawBytes);
+}
+
 function formatIntegrateText(report) {
   if (!report || typeof report !== "object") return String(report ?? "");
   const integrated = Array.isArray(report.integrated) ? report.integrated : [];
@@ -669,12 +846,45 @@ function withMetricMeta(text, structuredContent, rawBytes, renderedBytes = utf8B
   return out;
 }
 
+function storageReply(runtime, settings) {
+  const res = settings ? storageStatus(runtime, runtime.setStorageConfig(settings)) : storageStatus(runtime);
+  const lines = [settings ? `dataDir=${res.nextDataDir}. ${res.message}` : formatStorageSummary(res)];
+  if (res.restartRequired) lines.push(`Restart required. Active dataDir=${res.activeDataDir}.`);
+  return { text: lines.join("\n"), structuredContent: res };
+}
+
+function dashboardStorageSettings(runtime, { drive, worktreesOnly = false, allowSystemDrive }) {
+  if (typeof drive !== "string" || !drive.trim()) throw new Error("drive is required for app_set_storage_config.");
+  if (typeof worktreesOnly !== "boolean") throw new Error("worktreesOnly must be a boolean.");
+  if (!worktreesOnly) return { drive, allowSystemDrive };
+
+  // A save replaces the config. Preserve the saved board choice (including
+  // any pending restart) without persisting a temporary CLI or env override.
+  const { config, drives } = runtime.getStorageStatus();
+  const target = drives.find((d) => d.drive === drive);
+  if (!target?.suggestedWorktreesDir) throw new Error(`Drive ${drive} is unavailable. Refresh drives and choose again.`);
+  return {
+    drive: config?.drive, dataDir: config?.dataDir, worktreesDir: target.suggestedWorktreesDir,
+    allowSystemDrive: allowSystemDrive ?? config?.allowSystemDrive,
+  };
+}
+
 async function handleSwarmTool(runtime, args, toolName = "swarm") {
   const allowed = TOOL_ALLOWED_ACTIONS[toolName];
   if (allowed && !allowed.has(args.action)) {
     throw new Error(`Unsupported ${toolName} action "${args.action}" (allowed: ${[...allowed].join(", ")}).`);
   }
   switch (args.action) {
+    case "storage": return storageReply(runtime);
+    case "set_storage": {
+      const { drive, dataDir, worktreesDir, allowSystemDrive } = args;
+      return storageReply(runtime, { drive, dataDir, worktreesDir, allowSystemDrive });
+    }
+    case "switch": {
+      if (typeof args.swarmId !== "string" || !args.swarmId.trim()) throw new Error("swarmId is required for action='switch'.");
+      const res = runtime.switchSwarm(args.swarmId);
+      return { text: `Active swarm "${res.title}" (${res.swarmId}) | head=#${res.head}`, structuredContent: res };
+    }
     case "title": {
       const meta = runtime.setTitle({ ...args, quotaTier: args.quotaTier ?? args.tier });
       return `Swarm "${meta.title}" (${meta.swarmId})\ncwd: ${meta.cwd}\ndefaultHarness: ${meta.defaultHarness || "codex"}${meta.defaultModelProvider ? `\ndefaultModelProvider: ${meta.defaultModelProvider}` : ""}${meta.defaultModel ? `\ndefaultModel: ${meta.defaultModel}` : ""}${meta.defaultPure ? "\ndefaultPure: true (zero-memory)" : ""}${meta.wakeupContext && meta.wakeupContext !== "full" ? `\nwakeupContext: ${meta.wakeupContext}` : ""}${meta.maxPeerWakes ? `\nmaxPeerWakes: ${meta.maxPeerWakes}` : ""}${meta.contextId ? `\ncontextId: ${meta.contextId}` : ""}`;
@@ -758,12 +968,22 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
         structuredContent: res,
       };
     }
+    case "launch_wave": return waveReply(await runtime.launchWave(args));
     case "merge_check": {
       const report = await runtime.runMergeCheckAsync(args.swarmId, args);
       const text = formatMergeCheckText(report);
       return withMetricMeta(text, report, utf8ByteLength(JSON.stringify(report, null, 2)));
     }
+    case "preflight_integrate": {
+      const report = await runtime.preflightIntegrate(args.swarmId, args);
+      return withMetricMeta(formatPreflightText(report), report, utf8ByteLength(JSON.stringify(report, null, 2)));
+    }
     case "integrate": {
+      // A failed preflight returns null. Never turn that into an unchecked apply.
+      if (args.previewId !== undefined && (typeof args.previewId !== "string" || !args.previewId.trim())) {
+        throw Object.assign(new Error("Use a previewId from a successful preflight_integrate."), { code: "STALE_MERGE_PREVIEW" });
+      }
+      // Leave omitted options unset so previewId can supply the checked strategy and file selection.
       const report = await runtime.runIntegrateAsync(args.swarmId, args);
       const text = formatIntegrateText(report);
       return withMetricMeta(text, report, utf8ByteLength(JSON.stringify(report, null, 2)));
@@ -828,18 +1048,13 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
       return withMetricMeta(text, res, res.rawBytes ?? utf8ByteLength(text), res.renderedBytes ?? utf8ByteLength(text));
     }
     case "pull_native_outbox": {
-      const parsedIds = Array.isArray(args.ids)
-        ? args.ids.map(Number)
-        : typeof args.ids === "string"
-          ? parseStringList(args.ids, false).map(Number)
-          : undefined;
       const res = runtime.pullNativeOutbox(args.swarmId, {
         afterId: args.afterId ?? 0,
         includeAcked: Boolean(args.includeAcked),
         limit: args.limit ?? 50,
         compact: args.compact,
         full: Boolean(args.full),
-        ids: parsedIds,
+        ids: parseOutboxIds(args.ids),
         maxPostChars: args.maxPostChars,
         maxTotalBytes: args.maxTotalBytes,
         contextId: args.contextId ?? null,
@@ -849,19 +1064,21 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
       const text = `Native outbox (${res.swarmId}): ${res.entries.length} entry(s) returned (${res.totalPending} pending total, headId=${res.headId}${nextNote}${refetchNote}).`;
       return withMetricMeta(text, res, res.rawBytes ?? utf8ByteLength(text), res.renderedBytes ?? utf8ByteLength(text));
     }
+    case "batch_pull_outbox": {
+      const res = runtime.batchPullNativeOutbox(args.swarmId, args);
+      const header = `${res.digest} nextAfterId=${res.nextAfterId} confirmAckIds=[${res.confirmAckIds.join(",")}] refetchIds=[${res.refetchIds.join(",")}]`;
+      const relays = res.entries.filter((entry) => !entry.truncated).map(({ id, relayText }) => `#${id} ${relayText}`);
+      const text = [header, ...relays].join("\n");
+      return withMetricMeta(text, res, res.rawBytes ?? utf8ByteLength(text), res.renderedBytes);
+    }
     case "ack_native_outbox": {
-      const parsedIds = Array.isArray(args.ids)
-        ? args.ids.map(Number)
-        : typeof args.ids === "string"
-          ? parseStringList(args.ids, false).map(Number)
-          : undefined;
-      const res = runtime.ackNativeOutbox(args.swarmId, {
-        upToId: args.upToId,
-        ids: parsedIds,
-        contextId: args.contextId ?? null,
-      });
+      const ids = parseOutboxIds(args.ids, "INVALID_ACK_ID");
+      const opts = { upToId: args.upToId, contextId: args.contextId ?? null };
+      const res = ids === undefined
+        ? runtime.ackNativeOutbox(args.swarmId, opts)
+        : runtime.ackNativeOutboxSparse(args.swarmId, { ...opts, ids });
       return {
-        text: `Acknowledged native outbox (${res.swarmId}): upToId=${res.ackedOutboxUpToId}, pending=${res.pendingOutboxCount}.`,
+        text: `Acknowledged native outbox (${res.swarmId}): ${ids ? `ids=[${ids.join(",")}], ` : ""}upToId=${res.ackedOutboxUpToId}, pending=${res.pendingOutboxCount}.`,
         structuredContent: res,
       };
     }
@@ -915,6 +1132,23 @@ function parseStringList(val, splitNewlines = false) {
   return trimmed.split(splitNewlines ? /\r?\n/ : /[\s,]+/).map((s) => s.trim()).filter(Boolean);
 }
 
+function parseOutboxIds(ids, code = "INVALID_OUTBOX_IDS") {
+  if (ids == null) return undefined;
+  const list = parseStringList(ids);
+  const parsed = Array.isArray(list) && list.map((id) => typeof id === "string" ? Number(id) : id);
+  if (!parsed || parsed.some((id) => !Number.isSafeInteger(id) || id < 1)) {
+    throw Object.assign(new Error("ids must be a list of positive integers."), { code });
+  }
+  return parsed;
+}
+
+function parseWaveWorkers(value) {
+  let workers;
+  try { workers = JSON.parse(value); } catch {}
+  if (!Array.isArray(workers)) throw new Error("launch_wave workers must be a JSON array of worker specs.");
+  return workers;
+}
+
 const rulesOptionsFor = (runtime) => (runtime?.rulesFile ? { rulesFile: runtime.rulesFile } : {});
 
 function formatCustomRulesResult(action, res) {
@@ -936,14 +1170,28 @@ function formatCustomRulesResult(action, res) {
   return formatRulesSummary(res);
 }
 
+// Dashboard edits are patches. Keep false, null and [] distinct from omission,
+// and never let a defaults edit rename, move or activate the selected swarm.
+function accessPatch(args, defaults = false) {
+  const fields = defaults ? SWARM_ACCESS_FIELDS : WORKER_ACCESS_FIELDS;
+  const patch = {};
+  for (const key of Object.keys(fields)) {
+    if (args[key] !== undefined) patch[key] = args[key];
+  }
+  if (!Object.keys(patch).length) throw new Error("Specify at least one access setting.");
+  return patch;
+}
+
 export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait = false } = {}) {
   const merged = rawArgs?.options && typeof rawArgs.options === "object" ? { ...rawArgs.options, ...rawArgs } : { ...rawArgs };
   if (typeof merged.tasks === "string") merged.tasks = parseStringList(merged.tasks, true);
   if (typeof merged.channels === "string") merged.channels = parseStringList(merged.channels, false);
-  if (typeof merged.workers === "string") merged.workers = parseStringList(merged.workers, false);
+  if (typeof merged.workers === "string") {
+    merged.workers = merged.action === "launch_wave" ? parseWaveWorkers(merged.workers) : parseStringList(merged.workers);
+  }
   const args = merged;
 
-  if (["app_post_message", "app_worker_action", "app_delete_swarm"].includes(name) &&
+  if (["app_post_message", "app_worker_action", "app_set_access_defaults", "app_delete_swarm"].includes(name) &&
       (typeof args.swarmId !== "string" || !args.swarmId.trim())) {
     throw new Error(`swarmId is required for ${name}.`);
   }
@@ -998,6 +1246,7 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       const res = await runtime.waitForBoard(args.swarmId, {
         ...args, updateCursor: false, maxTimeoutSec: allowLongWait ? 3600 : 145,
       });
+      if (args.waveId != null) return waveReply(res, args);
       const working = res.status.members.filter((m) => m.role !== "coordinator" && m.state === "working").map((m) => m.name);
       const rendered = renderBoardMessagesText(res, args, { direction: "forward", emptyText: "(no new matching posts)" });
       const rawHeader = `codex_swarm_wait ${res.timedOut ? "TIMED OUT" : `WOKE (${res.messages.length} new)`} | swarm=${res.swarmId} head=#${res.head} | working=[${working.join(",")}]`;
@@ -1058,6 +1307,8 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       if (state.unchanged) return { text: `State unchanged (${state.stateRev})`, structuredContent: state };
       return { text: `State (${state.slots.active}/${state.slots.max} slots)`, structuredContent: state };
     }
+    case "app_get_storage_config": return storageReply(runtime);
+    case "app_set_storage_config": return storageReply(runtime, dashboardStorageSettings(runtime, args));
     case "app_read_worker": {
       const detail = await buildWorkerDetailAsync(runtime, { swarmId: args.swarmId, name: args.name, includeGit: args.includeGit });
       return { text: `Worker @${detail.member.name} [${detail.member.state}]`, structuredContent: detail };
@@ -1067,12 +1318,27 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       return { text: `Posted #${res.post.seq}`, structuredContent: res };
     }
     case "app_worker_action": {
+      if (args.action === "access") {
+        const res = await runtime.setWorkerAccess(args.swarmId, "coordinator", { name: args.name, ...accessPatch(args) });
+        return { text: `Access settings saved for @${args.name}`, structuredContent: res };
+      }
       const res = args.action === "kill" ? await runtime.killWorkers(args.swarmId, "coordinator", { name: args.name, discard: Boolean(args.discard) })
         : args.action === "interrupt" ? await runtime.interruptWorker(args.swarmId, "coordinator", { name: args.name })
           : args.action === "model" ? runtime.switchModel(args.swarmId, "coordinator", { ...args, resetThread: Boolean(args.resetThread) })
             : args.action === "reset_thread" ? await runtime.resetThread(args.swarmId, "coordinator", args)
               : (() => { throw new Error(`Unsupported app_worker_action "${args.action}".`); })();
       return { text: `${args.action} @${args.name} ok`, structuredContent: res };
+    }
+    case "app_set_access_defaults": {
+      const { swarmId } = args;
+      const { title } = runtime.board.resolveSwarm(swarmId).meta;
+      const { defaultAllowInternet, defaultFileAccess, defaultExtraDirs } = runtime.setTitle({
+        swarmId, title, preserveActive: true, ...accessPatch(args, true),
+      });
+      return {
+        text: "Access defaults saved for new workers.",
+        structuredContent: { swarmId, defaultAllowInternet, defaultFileAccess, defaultExtraDirs },
+      };
     }
     case "app_set_tier": {
       const res = runtime.setTier(args.tier);
@@ -1124,6 +1390,23 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
   }
 }
 
+function toolErrorResult(err) {
+  const message = err?.message || String(err);
+  if (err?.code === "STORAGE_DRIVE_SELECTION_REQUIRED") {
+    // The runtime gate already lists free GB, a recommended set_storage call
+    // and the explicit system-drive override. Keep the same choices on CLI.
+    const gate = err.storageGate;
+    const text = `${err.code}: ${gate?.message || message}\nYou can also choose Storage Drive in the Dashboard UI.`;
+    return { content: [{ type: "text", text }], isError: true, structuredContent: { code: err.code, gate } };
+  }
+  if (err?.waveId || ["SWARM_NOT_FOUND", "WAVE_NOT_FOUND", "STALE_MERGE_PREVIEW"].includes(err?.code)) {
+    const { code = "WAVE_LAUNCH_FAILED", swarmId, waveId } = err;
+    const ids = waveId ? ` swarmId=${swarmId} waveId=${waveId}` : "";
+    return { content: [{ type: "text", text: `${code}${ids}: ${message}` }], isError: true, structuredContent: { code, swarmId, waveId } };
+  }
+  return { content: [{ type: "text", text: `Error: ${message}` }], isError: true };
+}
+
 async function executeToolTracked(runtime, name, rawArgs = {}, opts = {}) {
   const start = Date.now();
   const skipTelemetryTool = name === "codex_telemetry" || name === "swarm_telemetry" || name === "app_get_telemetry";
@@ -1169,7 +1452,7 @@ async function executeToolTracked(runtime, name, rawArgs = {}, opts = {}) {
     if (!skipTelemetryTool) {
       const errMsg = err?.message || String(err);
       let wireBytes = null;
-      try { wireBytes = Buffer.byteLength(JSON.stringify({ content: [{ type: "text", text: `Error: ${errMsg}` }], isError: true }), "utf8"); } catch {}
+      try { wireBytes = Buffer.byteLength(JSON.stringify(toolErrorResult(err)), "utf8"); } catch {}
       recordOpTelemetry(runtime.dataDir, {
         tool: name,
         durationMs,
@@ -1189,8 +1472,8 @@ async function executeToolTracked(runtime, name, rawArgs = {}, opts = {}) {
 
 // --- Zero-Dependency MCP Stdio Server (NDJSON & Content-Length framing) ---
 
-export function startMcpServer(dataDir) {
-  const runtime = new SwarmRuntime(dataDir);
+export function startMcpServer(cliDataDir) {
+  const runtime = createRuntime(cliDataDir);
   let useContentLength = false, buf = Buffer.alloc(0), pending = 0, stdinEnded = false, closing = false;
 
   const send = (obj) => {
@@ -1232,7 +1515,7 @@ export function startMcpServer(dataDir) {
           if (raw && typeof raw === "object" && raw.structuredContent !== undefined) result.structuredContent = raw.structuredContent;
           return send({ jsonrpc: "2.0", id, result });
         } catch (err) {
-          return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `Error: ${err?.message || String(err)}` }], isError: true } });
+          return send({ jsonrpc: "2.0", id, result: toolErrorResult(err) });
         }
       }
       send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
@@ -1274,7 +1557,7 @@ export function startMcpServer(dataDir) {
   return runtime;
 }
 
-async function runCli(dataDir, argv) {
+async function runCli(cliDataDir, argv) {
   const cmd = argv[0];
   if (!cmd || cmd === "--help" || cmd === "-h") {
     console.log(
@@ -1304,7 +1587,7 @@ async function runCli(dataDir, argv) {
     parsed = ["auto", "tier", "default", "reset", "null"].includes(val) ? { reset: true } : { maxConcurrent: Number.parseInt(val, 10) };
   } else if (rest[0]) parsed = JSON.parse(rest.join(" "));
 
-  const runtime = new SwarmRuntime(dataDir, { cliMode: true });
+  const runtime = createRuntime(cliDataDir, true);
   try {
     let toolName = cmd;
     let toolArgs = parsed;
@@ -1316,7 +1599,7 @@ async function runCli(dataDir, argv) {
     else if (cmd === "rules") { toolName = "codex_rules"; toolArgs = { action: "get", ...parsed }; }
     const out = await executeToolTracked(runtime, toolName, toolArgs, { allowLongWait: true });
     const isJsonCliOp = (toolName === "codex_swarm_ops" || toolName === "swarm")
-      && ["merge_check", "integrate", "prune_worktrees"].includes(toolArgs?.action);
+      && ["merge_check", "preflight_integrate", "integrate", "prune_worktrees"].includes(toolArgs?.action ?? toolArgs?.options?.action);
     if (isJsonCliOp && out && typeof out === "object" && out.structuredContent !== undefined) {
       console.log(JSON.stringify(out.structuredContent, null, 2));
     } else {
@@ -1334,9 +1617,9 @@ const isMain = (() => {
 })();
 if (isMain) {
   const rawArgs = process.argv.slice(2);
-  const dataDir = resolveDataDir(parseDataDirArg(rawArgs));
+  const cliDataDir = parseDataDirArg(rawArgs);
   const cliIdx = rawArgs.indexOf("--cli");
   if (cliIdx !== -1) {
-    runCli(dataDir, rawArgs.slice(cliIdx + 1)).catch((err) => { console.error(`Error: ${err?.message || String(err)}`); process.exit(1); });
-  } else startMcpServer(dataDir);
+    runCli(cliDataDir, rawArgs.slice(cliIdx + 1)).catch((err) => { console.error(toolErrorResult(err).content[0].text); process.exit(1); });
+  } else startMcpServer(cliDataDir);
 }
