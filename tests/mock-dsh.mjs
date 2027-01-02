@@ -84,6 +84,15 @@ emit({ type: "session", sessionId, cwd: process.cwd() });
 emit({ type: "status", phase: "turn_start", turn: 1 });
 emit({ type: "status", phase: "step_start", turn: 1, step: 1 });
 
+// Emit overlapping tool events only. Never execute the supplied commands.
+const commands = [...prompt.matchAll(/\[\[CMD:([^\]]+)\]\]/g)];
+for (const [i, m] of commands.entries()) {
+  emit({ type: "tool_call", callId: `cmd-${i}`, tool: "bash", input: { command: m[1] } });
+}
+for (let i = commands.length - 1; i >= 0; i--) {
+  emit({ type: "tool_result", callId: `cmd-${i}`, status: "completed", result: "ok" });
+}
+
 // Directive: [[SLOW:ms]]
 const slowMatch = prompt.match(/\[\[SLOW:(\d+)\]\]/);
 if (slowMatch) {
@@ -128,7 +137,10 @@ emit({
   phase: "step_end",
   turn: 1,
   step: 1,
-  usage: { inputTokens: 150, cacheReadTokens: 60, outputTokens: 40, reasoningTokens: 12, totalTokens: 190 },
+  usage: {
+    inputTokens: 150, cacheReadTokens: 60, outputTokens: 40, reasoningTokens: 12, totalTokens: 190,
+    cacheWriteTokens: Number(/\[\[CACHE_WRITE:(\d+)\]\]/.exec(prompt)?.[1] || 0),
+  },
 });
 emit({ type: "status", phase: "turn_end", turn: 1, reason: { kind: "completed" } });
 emit({ type: "final", sessionId, reason: { kind: "completed" }, text: finalText }, noTrailingNewline);

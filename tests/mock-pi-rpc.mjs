@@ -123,6 +123,15 @@ rl.on("line", async (line) => {
     emit({ type: "agent_start" });
     emit({ type: "turn_start" });
 
+    // Emit overlapping tool events only. Never execute the supplied commands.
+    const commands = [...text.matchAll(/\[\[CMD:([^\]]+)\]\]/g)];
+    for (const [i, m] of commands.entries()) {
+      emit({ type: "tool_execution_start", toolCallId: `cmd-${i}`, toolName: "bash", args: { command: m[1] } });
+    }
+    for (let i = commands.length - 1; i >= 0; i--) {
+      emit({ type: "tool_execution_end", toolCallId: `cmd-${i}`, toolName: "bash", isError: false, result: "ok" });
+    }
+
     for (const m of text.matchAll(/\[\[WRITE:([^=\]]+)=([^\]]*)\]\]/g)) {
       const target = path.resolve(process.cwd(), m[1].trim());
       fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -163,7 +172,8 @@ rl.on("line", async (line) => {
     const finalText = activeSteers.length ? `${baseReply} [steered:${activeSteers.join("|")}]` : baseReply;
 
     emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: finalText } });
-    const usage = { input: 90, cacheRead: 30, cacheWrite: 0, output: 25, totalTokens: 145 };
+    const cacheWrite = Number(/\[\[CACHE_WRITE:(\d+)\]\]/.exec(text)?.[1] || 0);
+    const usage = { input: 90, cacheRead: 30, cacheWrite, output: 25, totalTokens: 145 + cacheWrite };
     const msg = { role: "assistant", content: [{ type: "text", text: finalText }], stopReason: "stop", usage };
     emit({ type: "message_end", message: msg });
     emit({ type: "turn_end", message: msg });

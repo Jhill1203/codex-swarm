@@ -204,6 +204,7 @@ const HANDLERS = {
     ok(id, {});
   },
   "turn/start": (id, p) => {
+    logRpc("turn/start", p);
     const t = getThread(id, p.threadId);
     if (!t) return;
     if (p.sandboxPolicy != null && typeof p.sandboxPolicy !== "object") return fail(id, -32600, `Invalid request: invalid type: string "${p.sandboxPolicy}", expected internally tagged enum SandboxPolicyDeserialize`);

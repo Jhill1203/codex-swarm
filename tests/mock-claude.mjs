@@ -88,6 +88,19 @@ rl.on("line", async (line) => {
   }
   busy = true;
 
+  // Emit overlapping tool events only. Never execute the supplied commands.
+  const commands = [...text.matchAll(/\[\[CMD:([^\]]+)\]\]/g)];
+  for (const [i, m] of commands.entries()) {
+    emit({ type: "assistant", message: { content: [
+      { type: "tool_use", id: `cmd-${i}`, name: "Bash", input: { command: m[1] } },
+    ] } });
+  }
+  for (let i = commands.length - 1; i >= 0; i--) {
+    emit({ type: "user", message: { content: [
+      { type: "tool_result", tool_use_id: `cmd-${i}`, content: "ok" },
+    ] } });
+  }
+
   // Directive: [[WRITE:relpath=content]]
   for (const m of text.matchAll(/\[\[WRITE:([^=\]]+)=([^\]]*)\]\]/g)) {
     const target = path.resolve(process.cwd(), m[1].trim());
