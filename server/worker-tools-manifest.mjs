@@ -1,10 +1,11 @@
 /**
  * Single canonical, deterministic manifest for worker board/swarm tool schemas.
- * Generates the Codex app-server dynamicTools adapter, the Claude/DSH stdio MCP
+ * Generates the Codex app-server dynamicTools adapter, the Claude/DSH/Gemini stdio MCP
  * bridge adapter (bridge-mcp.mjs), and the Pi/OMP extension adapter (pi-board-ext.mjs)
  * from one source of truth with stable tool/key ordering to protect prompt-cache hit rates.
  */
 import { HARNESSES } from "./drivers/index.mjs";
+import { PROVIDERS } from "./providers.mjs";
 import { MAX_CONCURRENT_LIMIT } from "./quota-tiers.mjs";
 
 const S = Object.freeze({ type: "string" });
@@ -24,6 +25,13 @@ const SANDBOX_ENUM = Object.freeze(["read-only", "workspace-write", "danger-full
 const WORKSPACE_ENUM = Object.freeze(["inherit", "worktree", "share"]);
 const SWARM_ACTION_ENUM = Object.freeze(["status", "models", "add", "model", "channel", "kill", "reset_thread"]);
 const CHANNEL_OP_ENUM = Object.freeze(["create", "subscribe", "unsubscribe", "list", "archive"]);
+
+// Pi and OMP also accept user-defined providers. Only the harness list is closed.
+export const HARNESS_SCHEMA = Object.freeze({ type: "string", enum: HARNESSES });
+export const MODEL_PROVIDER_SCHEMA = Object.freeze({
+  type: "string",
+  description: `Codex accepts ${Object.values(PROVIDERS).flatMap(({ id, aliases }) => [id, ...aliases]).join("|")}`,
+});
 
 /**
  * Canonical, deterministic, compact worker tool specifications.
@@ -69,7 +77,7 @@ export const WORKER_TOOL_SPECS = deepFreeze([
   {
     name: "swarm",
     label: "Swarm",
-    description: "Status/models/channels, or add/model/kill/reset_thread helpers.",
+    description: "Manage helpers, models and channels. Use harness=gemini for Gemini CLI or modelProvider=gemini for the Gemini API on Codex.",
     inputSchema: {
       type: "object",
       properties: {
@@ -77,9 +85,9 @@ export const WORKER_TOOL_SPECS = deepFreeze([
         name: S,
         brief: S,
         fork: S,
-        harness: { type: "string", enum: [...HARNESSES] },
+        harness: HARNESS_SCHEMA,
         model: S,
-        modelProvider: S,
+        modelProvider: MODEL_PROVIDER_SCHEMA,
         role: S,
         channel: S,
         topic: S,

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   AppServerClient,
+  assertThreadProvider,
   classifyTurnError,
   isRoutingGroupModel,
   listLocalModels,
@@ -25,10 +26,7 @@ import {
   validateName,
 } from "./board.mjs";
 import { CrossSwarmBridge, parseCrossSwarmMentions, readNativeSwarmSnapshot } from "./cross-swarm.mjs";
-import { ClaudeDriver } from "./drivers/claude-driver.mjs";
-import { DshDriver } from "./drivers/dsh-driver.mjs";
-import { detectHarnesses, HARNESS_META, HARNESSES, normalizeEffortForHarness, normalizeHarness } from "./drivers/index.mjs";
-import { PiRpcDriver } from "./drivers/pi-rpc-driver.mjs";
+import { createDriver, detectHarnesses, HARNESS_META, HARNESSES, normalizeEffortForHarness, normalizeHarness } from "./drivers/index.mjs";
 import {
   getMaxConcurrentConfig,
   getQuotaTierConfig,
@@ -39,12 +37,14 @@ import {
 import {
   buildCodexProviderOptions,
   clampProviderEffort,
+  geminiRedactor,
   getProviderStatus,
   isKnownProvider,
   listProviderPresets,
   normalizeProviderId,
   parseProviderModel,
   redactSecrets,
+  requireProviderReady,
   resolveProviderEnv,
 } from "./providers.mjs";
 import { getCustomRules } from "./rules.mjs";
@@ -78,7 +78,7 @@ const INTERACTIVE_CMD_RE = /\bpython3?\b[^\n]*\s-i\b|for\s+\w+\s+in\s+sys\.stdin
 const RESUME_RETRY_PROMPT =
   "[System Auto-Retry] Your previous Codex turn was interrupted by a transient upstream error. " +
   "Continue from current workspace state and finish your assignment without repeating completed work.";
-const PROVIDER_DEFAULT_MODEL = Object.freeze({ hf: "openai/gpt-oss-120b" });
+const PROVIDER_DEFAULT_MODEL = Object.freeze({ hf: "openai/gpt-oss-120b", gemini: "gemini-4-neon" });
 const MAX_DELTA_ITEMS = 16;
 const MAX_DELTA_CHARS = 128 * 1024;
 const WT_OVERVIEW_TTL_MS = 15_000;
@@ -118,6 +118,13 @@ const subUsage = (a, b) => {
   return Object.fromEntries(USAGE_KEYS.map((k) => [k, Math.max(0, x[k] - y[k])]));
 };
 const usageIsZero = (u) => !u || USAGE_KEYS.every((k) => !u[k]);
+function finalTurnAnswer(active, reported = "") {
+  const answer = reported || active.finalAnswer || active.lastAgentText || [...active.deltas].map(
+    ([id, text]) => text + (active.deltaStreams?.get(id)?.flush() || ""),
+  ).join("");
+  return active.scrub ? active.scrub(answer) : answer;
+}
+
 function activeUsageDelta(active) {
   const usage = active?.turnUsage;
   const baseline = active?.baselineBefore;
@@ -271,6 +278,7 @@ function backendFor(harness, pure) {
   if (harness === "pi") return pure ? "pi-pure" : "pi-rpc";
   if (harness === "omp") return pure ? "omp-pure" : "omp-rpc";
   if (harness === "dsh") return pure ? "dsh-pure" : "dsh-headless";
+  if (harness === "gemini") return pure ? "gemini-pure" : "gemini-stream";
   return pure ? "exec" : "app-server";
 }
 
@@ -287,9 +295,11 @@ ${ws}
 - Start immediately; skip redundant startup rituals. Never run interactive stdin loops, REPLs, python3 -i, for line in sys.stdin, stty, or pagers; use one-shot commands only.
 - Deliver a complete, evidence-backed final answer citing exact file paths, commands run, and results.`;
   }
-  const toolHint = (harness === "claude" || harness === "dsh")
-    ? "MCP tools: `mcp__swarm__post_message` (`post_message`), `mcp__swarm__read_board` (`read_board`), `mcp__swarm__swarm` (`swarm`)."
-    : "Tools: `post_message`, `read_board`, `swarm` (status, models, channels, adding/killing/modelling your own helpers).";
+  const toolHint = harness === "gemini"
+    ? "Use the codex-swarm-board MCP server for post_message, read_board and swarm."
+    : (harness === "claude" || harness === "dsh")
+      ? "MCP tools: `mcp__swarm__post_message` (`post_message`), `mcp__swarm__read_board` (`read_board`), `mcp__swarm__swarm` (`swarm`)."
+      : "Tools: `post_message`, `read_board`, `swarm` (status, models, channels, adding/killing/modelling your own helpers).";
   const roHint = m.sandbox === "read-only" && harness !== "codex" && harness !== "dsh"
     ? "\n- Read-only mode: Bash and file-editing tools are disabled; use your native file reading/search tools (Read/Glob/Grep) directly and do NOT call Bash."
     : "";
@@ -316,27 +326,22 @@ export class SwarmRuntime {
     this.board = new BoardStore(this.dataDir, { normalizeOnLoad: !this.cliMode });
     this.slots = new CrossProcessSlotPool(this.dataDir);
     this.crossSwarm = opts.crossSwarm || new CrossSwarmBridge({ appDataDir: opts.appDataDir });
-    this.appServer = opts.appServer || new AppServerClient({
-      codexBin: opts.codexBin, codexHome: opts.codexHome, onToolCall: (p) => this._handleDynamicToolCall(p),
-      envProvider: () => this._providerSpawnEnv(),
-    });
-    if (opts.appServer && !opts.appServer.onToolCall) this.appServer.onToolCall = (p) => this._handleDynamicToolCall(p);
+    const clientOptions = { codexBin: opts.codexBin, codexHome: opts.codexHome, onToolCall: (p) => this._handleDynamicToolCall(p) };
+    this.appServer = opts.appServer || new AppServerClient({ ...clientOptions, envProvider: () => this._providerSpawnEnv() });
+    // A warm process cannot shed inherited credentials. Keep Gemini on a
+    // separate lazy client so moving one worker never recycles a peer's turn.
+    this.geminiAppServer = opts.geminiAppServer || opts.appServer || new AppServerClient({ ...clientOptions, modelProvider: "gemini" });
+    this._appServers = new Set([this.appServer, this.geminiAppServer]);
+    for (const client of this._appServers) client.onToolCall ??= clientOptions.onToolCall;
     this.bridge = new BoardBridge({
       onToolCall: (req) => this._handleWorkerToolCall(req.swarmId, req.workerName, req.tool, req.arguments),
     });
-    this.drivers = {
-      claude: opts.claudeDriver || new ClaudeDriver({ claudeBin: opts.claudeBin }),
-      pi: opts.piDriver || new PiRpcDriver("pi", { piBin: opts.piBin }),
-      omp: opts.ompDriver || new PiRpcDriver("omp", { ompBin: opts.ompBin }),
-      dsh: opts.dshDriver || new DshDriver({ dshBin: opts.dshBin }),
-    };
-    this.binOverrides = {
-      codexBin: opts.codexBin || null,
-      claudeBin: opts.claudeBin || null,
-      piBin: opts.piBin || null,
-      ompBin: opts.ompBin || null,
-      dshBin: opts.dshBin || null,
-    };
+    this.drivers = {};
+    this.binOverrides = {};
+    for (const h of HARNESSES) {
+      this.binOverrides[`${h}Bin`] = opts[`${h}Bin`] || null;
+      if (h !== "codex") this.drivers[h] = opts[`${h}Driver`] || createDriver(h, this.binOverrides);
+    }
     Object.assign(this, {
       threadIndex: new Map(), workers: new Map(), coordWaiters: new Map(),
       stallState: new Map(), stallTimers: new Map(), closed: false, _cachedModels: null,
@@ -353,13 +358,18 @@ export class SwarmRuntime {
     const key = workerKey(swarmId, name);
     let ws = this.workers.get(key);
     if (!ws) this.workers.set(key, (ws = {
-      active: null, wakeups: new Set(), initialPrompt: null, initialBriefSeq: 0, undelivered: null, lockRetry: null, queuedAt: null,
+      active: null, starting: null, wakeups: new Set(), initialPrompt: null, initialBriefSeq: 0, undelivered: null, lockRetry: null, queuedAt: null,
+      stopping: null, stopPure: null, killing: false, teardownError: null,
       loop: null, abort: null, modelReset: false, pureConsumed: false, breakerNotified: false, lastInterruptedSeq: 0,
     }));
     return ws;
   }
 
-  /** Secret env merged into the persistent app-server at spawn (only providers with resolvable credentials). */
+  _appServerFor(provider) {
+    return provider === "gemini" ? this.geminiAppServer : this.appServer;
+  }
+
+  /** Non-Gemini providers sharing the default app-server. */
   _providerSpawnEnv() {
     const env = {};
     for (const id of ["hf", "local"]) {
@@ -381,7 +391,7 @@ export class SwarmRuntime {
     const parsed = hasModel ? parseProviderModel(rawModel, explicitProvider ?? undefined) : { provider: null, model: undefined };
     let provider = parsed.provider ?? (explicitProvider !== undefined ? normalizeProviderId(explicitProvider) : normalizeProviderId(inheritProvider));
     provider = provider || null;
-    assert(!provider || isKnownProvider(provider), `Unknown modelProvider "${provider}" (supported: hf, ollama, lmstudio, local).`);
+    assert(!provider || isKnownProvider(provider), `Unknown modelProvider "${provider}" (supported: hf, gemini, ollama, lmstudio, local).`);
     let model = parsed.model;
     if (hasModel && model && !provider) model = this._normModel(model);
     if (hasModel && !model) model = null;
@@ -413,11 +423,15 @@ export class SwarmRuntime {
       if (post.kind !== "brief") this._routePost(swarmId, post);
       if (post.agent === "coordinator" || isCloseoutPost(post)) this._maybeCompressOnDone(swarmId);
     });
-    // App-server events are correlated by (procGeneration, threadId, turnId) and only ever touch
+    for (const client of this._appServers) this._bindAppServerEvents(client);
+  }
+
+  _bindAppServerEvents(client) {
+    // App-server events are correlated by (client, procGeneration, threadId, turnId) and only ever touch
     // persistent Codex app-server actives (never pure exec or external-harness turns).
     const activeFor = (p, meta, turnId = p?.turnId) => {
       const a = this._activeFor(p?.threadId);
-      if (!a || a.kind !== "appserver") return null;
+      if (!a || a.kind !== "appserver" || a.client !== client) return null;
       if (meta?.procGeneration != null && a.procGeneration != null && meta.procGeneration !== a.procGeneration) return null;
       if (turnId && a.turnId && turnId !== a.turnId) return null;
       return a;
@@ -451,34 +465,47 @@ export class SwarmRuntime {
       "turn/completed": (p, meta) => {
         const turnId = p?.turn?.id || p?.turnId || null;
         const a = this._activeFor(p?.threadId);
-        if (!a || a.kind !== "appserver") return;
+        if (!turnId || !a || a.kind !== "appserver" || a.client !== client) return;
         if (meta?.procGeneration != null && a.procGeneration != null && meta.procGeneration !== a.procGeneration) return;
         const observedEffort = p?.turn?.effort ?? p?.turn?.reasoningEffort ?? null;
         const payload = { status: p?.turn?.status || "completed", error: p?.turn?.error || null, ...(observedEffort ? { observedEffort } : {}) };
-        if (!a.turnId && turnId) { a.earlyCompletions.set(turnId, payload); return; } // turn/start response not yet seen
-        if (turnId && a.turnId && turnId !== a.turnId) return; // stale completion from an older turn
+        if (!a.turnId) { a.earlyCompletions.set(turnId, payload); return; } // turn/start response not yet seen
+        if (turnId !== a.turnId) return; // stale completion from an older turn
         a.finish(payload);
       },
-      exit: ({ reason, procGeneration } = {}) => {
-        const error = { message: `codex app-server disconnected (${reason})`, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } };
+      exit: ({ reason, procGeneration, teardownError } = {}) => {
+        const error = teardownError || { message: `codex app-server disconnected (${reason})`, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } };
         for (const ws of this.workers.values()) {
           const a = ws.active;
-          if (!a || a.kind !== "appserver") continue;
+          if (!a || a.kind !== "appserver" || a.client !== client) continue;
           if (procGeneration != null && a.procGeneration != null && a.procGeneration !== procGeneration) continue;
           a.finish({ status: "failed", error });
         }
       },
     };
-    for (const [ev, fn] of Object.entries(listeners)) this.appServer.on(ev, fn);
+    for (const [ev, fn] of Object.entries(listeners)) client.on(ev, fn);
   }
 
   _appendDelta(a, id, delta, now = nowIso()) {
+    const m = this._memberOf(a);
+    if (!a.scrub && (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)) {
+      a.scrub = geminiRedactor(process.env);
+    }
+    if (a.scrub) {
+      a.deltaStreams ??= new Map();
+      let stream = a.deltaStreams.get(id);
+      if (!stream) a.deltaStreams.set(id, stream = a.scrub.stream());
+      delta = stream.push(delta);
+    }
     let next = (a.deltas.get(id) || "") + delta;
     if (next.length > MAX_DELTA_CHARS) next = next.slice(-MAX_DELTA_CHARS);
     a.deltas.delete(id); a.deltas.set(id, next); a.lastItemId = id;
-    while (a.deltas.size > MAX_DELTA_ITEMS) a.deltas.delete(a.deltas.keys().next().value);
+    while (a.deltas.size > MAX_DELTA_ITEMS) {
+      const oldest = a.deltas.keys().next().value;
+      a.deltaStreams?.delete(oldest);
+      a.deltas.delete(oldest);
+    }
     const line = next.trim().split(/\r?\n/).at(-1)?.slice(0, 110);
-    const m = this._memberOf(a);
     if (m) {
       if (line) m.lastActivity = line;
       m.lastProgressAt = now;
@@ -592,15 +619,12 @@ export class SwarmRuntime {
       : (!existing || createNew || harnessChanged)
         ? defaultEffortForHarness(effectiveDefaultHarness)
         : undefined;
-    const model = defaultModel !== undefined
-      ? (effectiveDefaultHarness === "codex" ? this._normModel(defaultModel) : (defaultModel ? String(defaultModel).trim() : null))
-      : undefined;
     // Provider: `hf/...` prefix on defaultModel wins; else explicit defaultModelProvider; a new defaultModel without
     // prefix/explicit provider keeps the existing provider only for non-codex harnesses (codex resets to default).
-    let nextModel = model;
-    let nextProvider;
+    let nextModel = harnessChanged ? null : undefined;
+    let nextProvider = harnessChanged ? null : undefined;
     if (defaultModel !== undefined || defaultModelProvider !== undefined) {
-      const inherit = createNew ? null : (existing?.meta?.defaultModelProvider ?? null);
+      const inherit = createNew || harnessChanged ? null : (existing?.meta?.defaultModelProvider ?? null);
       const r = this._resolveModelProvider(effectiveDefaultHarness, defaultModel, defaultModelProvider,
         { inheritProvider: defaultModel !== undefined && effectiveDefaultHarness === "codex" ? null : inherit });
       if (defaultModel !== undefined) nextModel = r.model;
@@ -648,7 +672,7 @@ export class SwarmRuntime {
   }
 
   async listModels({ all = false, harness = null, modelProvider = null, fresh = false } = {}) {
-    const harnesses = this.getHarnesses();
+    const harnesses = this.getHarnesses({ fresh });
     if (harness) {
       const h = normalizeHarness(harness);
       const remember = (res) => {
@@ -659,9 +683,7 @@ export class SwarmRuntime {
         }
         return res;
       };
-      if (h === "claude") return { ...remember(this.drivers.claude.listModels({ all })), harnesses };
-      if (h === "dsh") return { ...remember(this.drivers.dsh.listModels({ all })), harnesses };
-      if (h === "pi" || h === "omp") return { ...remember(await this.drivers[h].listModels({ all, ...(modelProvider ? { modelProvider } : {}) })), harnesses };
+      if (h !== "codex") return { ...remember(await this.drivers[h].listModels({ all, ...(modelProvider ? { modelProvider } : {}) })), harnesses };
     }
     const res = await this.appServer.listModels({ all, modelProvider, fresh });
     if (!all && !modelProvider && Array.isArray(res?.models) && res.models.length) {
@@ -792,7 +814,9 @@ export class SwarmRuntime {
   /** Dashboard model catalog grouped by harness (cached; never spawns blocking probes on the poll path). */
   getModelsByHarness() {
     const now = Date.now();
-    if (this._modelsByHarnessCache && now - this._modelsByHarnessCache.at < 30_000) return this._modelsByHarnessCache.value;
+    const ready = new Set(getProviderStatus().filter((p) => p.configured).map((p) => p.id));
+    const availability = [...ready].join(",");
+    if (this._modelsByHarnessCache?.availability === availability && now - this._modelsByHarnessCache.at < 30_000) return this._modelsByHarnessCache.value;
     const norm = (harness, list) => (Array.isArray(list) ? list : []).map((m) => {
       const slug = m?.slug || m?.id || m?.model;
       if (!slug) return null;
@@ -804,20 +828,18 @@ export class SwarmRuntime {
         ...(m.available === false ? { available: false } : {}),
       };
     }).filter(Boolean);
-    let hfReady = false;
-    try { hfReady = resolveProviderEnv("hf").tokenPresent; } catch {}
-    const codex = norm("codex", this.getCachedModels());
+    const codex = norm("codex", this.getCachedModels()).filter((m) => !m.preset);
     const seen = new Set(codex.map((m) => m.slug));
     for (const p of listProviderPresets()) {
       if (seen.has(p.slug)) continue;
       codex.push({
         slug: p.slug, displayName: p.displayName, description: p.description, isDefault: false, isGroup: false,
         reasoningLevels: p.supportedReasoningEfforts || [], harness: "codex", modelProvider: p.modelProvider, preset: true,
-        ...(hfReady ? {} : { available: false }),
+        ...(ready.has(p.modelProvider) ? {} : { available: false }),
       });
     }
     const value = { codex };
-    for (const h of ["claude", "dsh"]) {
+    for (const h of ["claude", "dsh", "gemini"]) {
       try { value[h] = norm(h, this._harnessModels.get(h)?.models || this.drivers[h]?.listModels?.({ all: false })?.models); } catch { value[h] = []; }
     }
     for (const h of ["pi", "omp"]) {
@@ -825,7 +847,7 @@ export class SwarmRuntime {
       if (cached) value[h] = norm(h, cached.models);
       this._maybeProbeHarnessModels(h);
     }
-    this._modelsByHarnessCache = { at: now, value };
+    this._modelsByHarnessCache = { at: now, availability, value };
     return value;
   }
 
@@ -1025,7 +1047,7 @@ export class SwarmRuntime {
     const forkSource = fork ? session.members[fork] : null;
     if (fork) {
       assert(fork !== "coordinator", "Cannot fork coordinator (only worker sessions can be forked). Reference #seq posts instead.");
-      assert(effectiveHarness !== "dsh", 'Harness "dsh" does not support session fork; add a fresh worker and reference #seq posts instead.');
+      assert(!["dsh", "gemini"].includes(effectiveHarness), `Harness "${effectiveHarness}" does not support session fork; add a fresh worker and reference #seq posts instead.`);
       assert(forkSource && !forkSource.killed && forkSource.threadId, `Fork source "@${fork}" must be a live worker with an active session.`);
       assert((forkSource.harness || "codex") === effectiveHarness, `Cannot fork ${forkSource.harness || "codex"} worker "@${fork}" into harness "${effectiveHarness}".`);
       assert(!forkSource.pure, `Cannot fork pure zero-memory worker "@${fork}" (--ephemeral has no persistent rollout).`);
@@ -1065,7 +1087,8 @@ export class SwarmRuntime {
       assert(resolvedModel, `model is required when using modelProvider "${modelProvider}".`);
     }
     if (forkSource && effectiveHarness === "codex") {
-      assert((forkSource.modelProvider || null) === (modelProvider || null),
+      assert((forkSource.modelProvider || null) === (modelProvider || null)
+        && (forkSource.threadModelProvider === undefined || forkSource.threadModelProvider === (modelProvider || null)),
         `Cannot fork @${fork} (provider ${forkSource.modelProvider || "openai"}) into provider ${modelProvider || "openai"}: cross-provider thread reuse is not allowed. Add a fresh worker instead.`);
     }
     if (pure && effectiveHarness === "codex" && !modelProvider) {
@@ -1101,6 +1124,7 @@ export class SwarmRuntime {
     return {
       session, caller, specs, wsMode, baseCwd, serializeDir, autoWorktree, checkoutRoot, postChannel, extraCh, role,
       effectiveHarness, forkSource, resolvedModel, modelProvider, resolvedEffort, effectiveSandbox, pure, allowSharedCheckout,
+      forkParentThreadId: forkSource?.threadId || null,
       wakeupContext, maxTurnTokens, maxTurnDurationMs,
     };
   }
@@ -1136,6 +1160,12 @@ export class SwarmRuntime {
         wakeupContext: wakeupContext ?? null, maxTurnTokens, maxTurnDurationMs,
       });
       const ws = this._ws(session.swarmId, rec.name);
+      if (forkSource && effectiveHarness === "codex") {
+        // Pin the source selected before asynchronous workspace preparation.
+        this.board.updateMember(session.swarmId, rec.name, {
+          forkParentThreadId: plan.forkParentThreadId, forkParentProvider: modelProvider || null,
+        });
+      }
       ws.initialBriefSeq = briefPosts[i].seq;
       ws.initialPrompt = `Your assignment (board #${briefPosts[i].seq} in #${postChannel}):\n\n${s.brief}`;
       ws.queuedAt = nowIso();
@@ -1148,6 +1178,14 @@ export class SwarmRuntime {
     return { swarmId: session.swarmId, channel: postChannel, autoWorktree, members: created, briefSeqs: briefPosts.map((p) => p.seq) };
   }
 
+  _assertModelIdle(session, m, action) {
+    const ws = this.workers.get(workerKey(session.swarmId, m.name));
+    if (ws?.teardownError) throw ws.teardownError;
+    const busy = m.retrying ? "retrying" : ws?.starting && !ws.active ? "starting"
+      : ws?.active || m.state === "working" ? "working" : null;
+    assert(!busy, `Cannot ${action} @${m.name} while it is ${busy}. Interrupt it first.`);
+  }
+
   switchModel(swarmId, caller, { name, model, modelProvider, effort, reason, resetThread = false, contextId = null }) {
     const session = this.board.resolveSwarm(swarmId, { contextId });
     assert(effort == null || effort === "" || EFFORT_LEVELS.has(effort), `Invalid effort "${effort}".`);
@@ -1156,7 +1194,7 @@ export class SwarmRuntime {
     const targets = this._resolveTargets(session, caller, targetName, { allowSelf: true });
     for (const m of targets) {
       assert(!m.pure, `Worker @${m.name} is pure zero-memory (--ephemeral) and cannot hot-swap/resume. Add a new worker instead.`);
-      assert((m.state !== "working" && !m.retrying) || m.name === caller, `Cannot switch model of @${m.name} while it is ${m.retrying ? "retrying" : "working"}.`);
+      this._assertModelIdle(session, m, "switch model of");
     }
     const hasModel = model !== undefined;
     // Resolve per-target provider first so a cross-provider swap is rejected before any member is mutated.
@@ -1178,15 +1216,17 @@ export class SwarmRuntime {
           modelChanged = true;
         }
       }
-      if (providerChanged && h === "codex" && m.threadId) {
+      const hasHistory = h === "codex" && Boolean(m.threadId || m.forkParent);
+      if (providerChanged && hasHistory) {
         assert(resetThread,
           `Switching @${m.name} from provider ${m.modelProvider || "openai"} to ${nextProvider || "openai"} cannot reuse its existing thread. Pass resetThread=true or use action="reset_thread" with model/modelProvider.`);
       }
-      return { m, h, nextProvider, providerChanged, normalized, modelChanged, hadThread: Boolean(m.threadId) };
+      if (h === "codex") requireProviderReady(nextProvider);
+      return { m, h, nextProvider, providerChanged, normalized, modelChanged, dropThread: hasHistory && resetThread };
     });
     let lastNormalized;
     const skippedNoop = [];
-    for (const { m, h, nextProvider, providerChanged, normalized, modelChanged } of plans) {
+    for (const { m, h, nextProvider, providerChanged, normalized, modelChanged, dropThread } of plans) {
       lastNormalized = normalized;
       const hadError = Boolean(m.lastError), ws = this._ws(session.swarmId, m.name);
       const nextModel = modelChanged ? normalized : m.model;
@@ -1202,7 +1242,10 @@ export class SwarmRuntime {
         skippedNoop.push(m.name);
         continue;
       }
-      if (providerChanged && h === "codex" && m.threadId) this._dropThread(session, m, { reason: reason || "provider switch" });
+      if (dropThread) {
+        this._dropThread(session, m, { reason: reason || (providerChanged ? "provider switch" : "model reset") });
+        ws.modelReset = false;
+      }
       const patch = {
         lastError: null, ...(modelChanged ? { model: normalized } : {}), ...(effort !== undefined ? { effort: effort || null } : {}),
         ...(providerChanged ? { modelProvider: nextProvider, resolvedModel: null } : {}),
@@ -1210,8 +1253,15 @@ export class SwarmRuntime {
       this.board.updateMember(session.swarmId, m.name, patch);
       // Avoid unnecessary cold thread/resume or process restart when effective (model, modelProvider) is unchanged on Codex
       // (Codex applies effort per turn/start) or when already dropped on cross-provider reset.
-      const needsModelReset = !(providerChanged && h === "codex") && (!sameModelAndProvider || (h !== "codex" && !sameEffort) || hadError || resetThread);
-      if (needsModelReset) ws.modelReset = true;
+      const needsModelReset = !dropThread && !(providerChanged && h === "codex") && (!sameModelAndProvider || (h !== "codex" && !sameEffort) || hadError || resetThread);
+      if (needsModelReset) {
+        ws.modelReset = true;
+        // A native Gemini model change starts a new session. Forget the old
+        // id now, including across restarts or an unsuccessful first launch.
+        if (h === "gemini" && m.threadId && m.state !== "working") {
+          this._dropThread(session, m, { reason: reason || "Gemini model change" });
+        }
+      }
       if (m.name !== caller && !m.policyBlocked && (hadError || ws.wakeups.size > 0)) {
         const nextM = modelChanged ? normalized : m.model;
         const nextE = effort !== undefined ? (effort || null) : m.effort;
@@ -1224,7 +1274,7 @@ export class SwarmRuntime {
     return {
       swarmId: session.swarmId, updated: targets.map((m) => m.name), model: plans.some((p) => p.modelChanged) ? lastNormalized : undefined,
       modelProvider: plans.length ? plans.at(-1).nextProvider : undefined, effort: effort !== undefined ? (effort || null) : undefined,
-      threadReset: plans.filter((p) => p.providerChanged && p.h === "codex" && p.hadThread).map((p) => p.m.name),
+      threadReset: plans.filter((p) => p.dropThread).map((p) => p.m.name),
       ...(skippedNoop.length ? { skippedNoop } : {}),
     };
   }
@@ -1236,8 +1286,9 @@ export class SwarmRuntime {
     if (old) {
       this.threadIndex.delete(old);
       const hasForkChildren = Object.values(session.members).some((c) => c.forkParent === m.name && !c.killed && !c.threadId);
-      if (h === "codex" && !m.pure && !hasForkChildren && (this.appServer.ready || this.appServer.loadedThreads.has(old))) {
-        void this.appServer.deleteThread(old).catch(() => {});
+      const client = this._appServerFor(m.threadModelProvider ?? m.modelProvider);
+      if (h === "codex" && !m.pure && !hasForkChildren && (client.ready || client.loadedThreads.has(old))) {
+        void client.deleteThread(old).catch(() => {});
       }
     }
     if (h !== "codex" && this.drivers[h]) {
@@ -1249,6 +1300,7 @@ export class SwarmRuntime {
     }
     this.board.updateMember(session.swarmId, m.name, {
       threadId: null, threadPendingDelete: false, threadModelProvider: null, forkParent: null,
+      forkParentThreadId: null, forkParentProvider: null,
       usageTurnBaseline: { threadId: null, total: null },
     });
     this.board.appendTranscript(session.swarmId, m.name, { type: "reset_thread", previousThreadId: old ? `${String(old).slice(0, 8)}…` : null, reason });
@@ -1267,7 +1319,7 @@ export class SwarmRuntime {
     const targets = this._resolveTargets(session, caller, name, { allowSelf: false });
     for (const m of targets) {
       assert(!m.pure, `Worker @${m.name} is pure zero-memory (one-shot, no thread to reset). Add a new worker instead.`);
-      assert(m.state !== "working" && !m.retrying, `Cannot reset @${m.name} while it is ${m.retrying ? "retrying" : "working"}; interrupt it first.`);
+      this._assertModelIdle(session, m, "reset");
     }
     const plans = targets.map((m) => {
       const h = m.harness || "codex";
@@ -1284,6 +1336,7 @@ export class SwarmRuntime {
           assert(nextModel, `model is required when using modelProvider "${nextProvider}".`);
         }
       }
+      if (h === "codex") requireProviderReady(nextProvider);
       return { m, nextModel, nextProvider };
     });
     for (const { m, nextModel, nextProvider } of plans) {
@@ -1311,6 +1364,38 @@ export class SwarmRuntime {
     };
   }
 
+  async _stopCodexTurn(active) {
+    const { name, swarmId, threadId } = active;
+    const client = active.client || this._appServerFor(active.modelProvider);
+    await active.startSettled;
+    if (!active.finished && active.turnId) {
+      const reply = await client.interruptTurn({ threadId, turnId: active.turnId });
+      if (reply === false || reply?.success === false) throw new Error(`Codex refused to interrupt @${name}.`);
+      // A successful interrupt RPC only acknowledges the request. The worker
+      // can still have an open command and write to the checkout.
+      let timer;
+      try {
+        await Promise.race([
+          active.done,
+          new Promise((resolve) => { timer = setTimeout(resolve, 3000); }),
+        ]);
+      } finally { clearTimeout(timer); }
+    }
+    if (active.finished) {
+      const result = await active.done;
+      if (result?.error?.code === "WORKER_TEARDOWN_FAILED") throw result.error;
+      return;
+    }
+    // No confirmed end (or a timed-out start whose turn id is unknown).
+    // Never recycle a shared app-server out from under another live worker.
+    if (this._hasOtherActiveCodexTurn(swarmId, name, client) || typeof client.close !== "function") {
+      throw new Error(`Cannot verify the end of @${name}'s Codex turn while the client is shared or unavailable.`);
+    }
+    const closed = await client.close({ permanent: false });
+    if (closed === false || closed?.success === false) throw new Error("Codex client teardown could not be verified.");
+    active.finish({ status: "interrupted", error: null });
+  }
+
   async _interruptActive(swarmId, m, { dropQueued = false } = {}) {
     const key = workerKey(swarmId, m.name);
     const ws = this.workers.get(key);
@@ -1325,15 +1410,40 @@ export class SwarmRuntime {
       ws.queuedAt = null;
     }
     const active = ws?.active;
-    if (active?.finished) return false;
+    if (active?.finished) {
+      if (ws.stopping) await ws.stopping;
+      return false;
+    }
     ws?.abort?.abort();
     if (!active) return false;
     const h = m.harness || "codex";
-    if (h === "codex") {
-      if (!m.pure && active.turnId && m.threadId) await this.appServer.interruptTurn({ threadId: m.threadId, turnId: active.turnId }).catch(() => {});
-      else active.finish({ status: "interrupted", error: null });
+    if (h === "codex" && m.pure && ws.stopPure) {
+      await ws.stopPure();
+    } else if (active.kind === "appserver") {
+      if (!ws.stopping) {
+        ws.stopping = this._stopCodexTurn(active).catch((error) => {
+          ws.teardownError = error;
+          if (!ws.killing && !m.killed && !this.closed) this.board.updateMember(swarmId, m.name, {
+            lastError: { code: "WORKER_TEARDOWN_FAILED", message: redactSecrets(error.message), retryable: false, at: nowIso() },
+            lastActivity: "Codex cleanup failed. Writer lease retained. Retry kill.",
+          });
+          throw error;
+        }).finally(() => { ws.stopping = null; });
+      }
+      // An ordinary interrupt can be requested by the pending start's caller.
+      // The dispatch still holds the slot until the actual turn has stopped.
+      if (!active.turnId && !ws.killing) void ws.stopping.catch(() => {});
+      else await ws.stopping;
     } else if (this.drivers[h]) {
-      await Promise.resolve(this.drivers[h].interrupt(key)).catch(() => {});
+      if (!ws.stopping) {
+        ws.stopping = Promise.resolve().then(() => this.drivers[h].interrupt(key)).then((stopped) => {
+          if (h === "gemini" && stopped === false) throw new Error("Gemini process tree termination could not be verified.");
+        }).catch((error) => {
+          ws.teardownError = error;
+          throw error;
+        }).finally(() => { ws.stopping = null; });
+      }
+      await ws.stopping;
     } else {
       active.finish({ status: "interrupted", error: null });
     }
@@ -1363,23 +1473,44 @@ export class SwarmRuntime {
       const key = workerKey(session.swarmId, m.name), ws = this.workers.get(key);
       const safeDiscard = this._worktreeSafeToDiscard(m);
       const loopPromise = ws?.loop || null;
-      this.board.updateMember(session.swarmId, m.name, { killed: true, state: "killed", killedAt: nowIso(), retrying: false, nextRetryAt: null, queueReason: null });
-      if (ws) ws.modelReset = false;
-      await this._interruptActive(session.swarmId, m, { dropQueued: true });
-      ws?.active?.finish({ status: "interrupted", error: null });
-      this.bridge.revokeWorker(session.swarmId, m.name);
       const h = m.harness || "codex";
-      let cleanupPromise = null;
-      if (h !== "codex" && this.drivers[h]) {
-        try { cleanupPromise = this.drivers[h].cleanupWorker(key, { sessionDir: session.dir, workerName: m.name }) || null; } catch {}
+      this.board.updateMember(session.swarmId, m.name, { killed: true, state: "killed", killedAt: nowIso(), retrying: false, nextRetryAt: null, queueReason: null });
+      if (ws) { ws.killing = true; ws.modelReset = false; }
+      this.bridge.revokeWorker(session.swarmId, m.name);
+      try {
+        await this._interruptActive(session.swarmId, m, { dropQueued: true });
+        if (ws?.active && ws.active.kind !== "appserver") ws.active.finish({ status: "interrupted", error: null });
+        if (h !== "codex" && this.drivers[h]) {
+          const stopped = await this.drivers[h].cleanupWorker?.(key, { sessionDir: session.dir, workerName: m.name });
+          if (stopped === false) throw new Error(`Unable to verify process tree termination for @${m.name}.`);
+        }
+        if (ws?.stopPure) await ws.stopPure();
+        if (h === "codex" || h === "gemini" || m.pure) await loopPromise;
+        if (h === "codex" && !m.pure && ws?.teardownError) {
+          const stopped = await this._appServerFor(m.modelProvider).finishTeardown?.();
+          if (stopped === false) throw new Error("Codex client teardown could not be verified.");
+        }
+        await this._tryDeleteThreadTree(session.swarmId, m);
+        if (ws) ws.stopPure = null;
+        if (ws) ws.teardownError = null;
+      } catch (error) {
+        // Keep the slot and make the worker addressable for a cleanup retry.
+        if (ws) ws.teardownError = error;
+        this.board.updateMember(session.swarmId, m.name, {
+          killed: false, killedAt: null, state: ws?.active ? "working" : "waiting",
+          lastError: { code: "WORKER_TEARDOWN_FAILED", message: redactSecrets(error.message), retryable: false, at: nowIso() },
+          lastActivity: "Worker cleanup failed. Writer lease retained. Retry kill.",
+        });
+        throw error;
+      } finally {
+        if (ws) ws.killing = false;
       }
       this.slots.release(key);
       if (m.workspace?.mode === "worktree") {
         // Wait briefly for child processes / turn loop to release CWD handles before removing worktrees on Windows.
-        const waits = [cleanupPromise, loopPromise].filter(Boolean);
-        if (waits.length) {
+        if (loopPromise) {
           await Promise.race([
-            Promise.allSettled(waits),
+            Promise.allSettled([loopPromise]),
             new Promise((resolve) => { const t = setTimeout(resolve, 2_500); t.unref?.(); }),
           ]);
         }
@@ -1395,7 +1526,6 @@ export class SwarmRuntime {
           retainedWorktrees.push({ name: m.name, worktreeRoot: m.workspace.worktreeRoot || null, branch: m.workspace.branch || null, reason: `remove_failed: ${err.message}`, dirty: null, commitsAhead: null });
         }
       }
-      await this._tryDeleteThreadTree(session.swarmId, m);
       if (!skipCompress) this._compressTranscriptLater(session.swarmId, m.name);
       killed.push(m.name);
       for (const o of Object.values(session.members)) if (!o.killed && o.addedBy === m.name) orphans.add(o.name);
@@ -1456,8 +1586,10 @@ export class SwarmRuntime {
       return void this.board.updateMember(swarmId, member.name, { threadPendingDelete: true });
     }
     const tid = member.threadId;
-    if ((member.harness || "codex") === "codex" && (this.appServer.ready || this.appServer.loadedThreads.has(tid))) {
-      await this.appServer.deleteThread(tid).catch(() => {});
+    const client = this._appServerFor(member.threadModelProvider ?? member.modelProvider);
+    if ((member.harness || "codex") === "codex" && (client.ready || client.loadedThreads?.has(tid))) {
+      const reply = await client.deleteThread(tid);
+      if (reply === false || reply?.success === false || reply?.deleted === false) throw new Error("Codex thread deletion could not be verified.");
     }
     this.threadIndex.delete(tid);
     this.board.updateMember(swarmId, member.name, { threadId: null, threadPendingDelete: false });
@@ -1617,7 +1749,7 @@ export class SwarmRuntime {
         };
         try {
           const receipt = h === "codex"
-            ? this.appServer.steerTurn({ threadId: w.threadId, expectedTurnId: steerTurnId, text: steerText })
+            ? this._appServerFor(steerActive.modelProvider).steerTurn({ threadId: w.threadId, expectedTurnId: steerTurnId, text: steerText })
             : driver.steer(workerKey(swarmId, w.name), steerText);
           void Promise.resolve(receipt).then(
             (ok) => (h === "codex" || ok ? markRead() : enqueue()), enqueue
@@ -1651,11 +1783,11 @@ export class SwarmRuntime {
 
   _scheduleWorker(swarmId, name) {
     const ws = this._ws(swarmId, name);
-    if (this.closed || ws.loop) return;
+    if (this.closed || ws.loop || ws.teardownError || ws.killing) return;
     ws.loop = (async () => {
       while (!this.closed) {
         const session = this.board.sessions.get(swarmId), m = session?.members[name];
-        if (!m || m.killed || (!ws.initialPrompt && !ws.wakeups.size)) return;
+        if (!m || m.killed || ws.teardownError || ws.killing || (!ws.initialPrompt && !ws.wakeups.size)) return;
         const outcome = await this._executeTurnWithRetry(swarmId, name, ws);
         if (outcome === "lock_backoff") {
           await abortableSleep(2_000, null);
@@ -1666,11 +1798,11 @@ export class SwarmRuntime {
     })().finally(() => { ws.loop = null; if (!this.closed && this.isWorkerQueued(swarmId, name)) this._scheduleWorker(swarmId, name); });
   }
 
-  _hasOtherActiveCodexTurn(swarmId, excludeName) {
+  _hasOtherActiveCodexTurn(swarmId, excludeName, client) {
     const excludeKey = workerKey(swarmId, excludeName);
     for (const [k, ws] of this.workers.entries()) {
       if (k === excludeKey) continue;
-      if (ws.active?.kind === "appserver") return true;
+      if (ws.starting?.client === client || (ws.active?.kind === "appserver" && ws.active.client === client)) return true;
     }
     return false;
   }
@@ -1878,6 +2010,11 @@ export class SwarmRuntime {
         try {
           if (canceled()) return "aborted";
           const m = current();
+          // Admission may be queued. From here through completion the selected
+          // provider and its process must stay reserved, including thread/start.
+          const h = m.harness || "codex";
+          const provider = m.modelProvider || null;
+          ws.starting = { provider, client: h === "codex" && !m.pure ? this._appServerFor(provider) : null };
           memberSnapshot = m;
           if (!dispatch) {
             dispatch = this._takeWorkerPrompt(session, m, ws);
@@ -1924,7 +2061,6 @@ export class SwarmRuntime {
             if (Object.keys(patch).length) this.board.updateMember(swarmId, name, patch, { immediate: false });
           };
 
-          const h = m.harness || "codex";
           requestedEffort = m.effort || defaultEffortForHarness(h);
           const opts = { onAccepted, maxTurnTokens: m.maxTurnTokens ?? session.meta.maxTurnTokens ?? null };
           if (h !== "codex") out = await this._runExternalHarnessTurn(session, m, ws, prompt, opts);
@@ -1949,8 +2085,26 @@ export class SwarmRuntime {
           interactiveHangSuspected ||= Boolean(out?.interactiveHangSuspected || active?.interactiveHangSuspected);
           hadProgress ||= Boolean(out?.progressItems || active?.progressItems);
           turnUsageDelta = addUsage(turnUsageDelta, out?.usageDelta ?? activeUsageDelta(active));
+          if (ws.stopping) {
+            try { await ws.stopping; } catch (error) { ws.teardownError = error; }
+          }
+          if (out?.error?.code === "WORKER_TEARDOWN_FAILED") {
+            ws.teardownError = Object.assign(new Error(out.error.message), { code: out.error.code });
+          }
+          if (!ws.teardownError) ws.stopPure = null;
           ws.active = null;
-          this.slots.release(key);
+          ws.starting = null;
+          if (!this.closed && !ws.killing && !ws.teardownError) this.slots.release(key);
+        }
+
+        if (ws.teardownError) {
+          const message = redactSecrets(ws.teardownError.message);
+          terminal = { outcome: "failed", terminalReason: "teardown_failed", errorKind: "teardown_failed", errorMessage: message };
+          if (current() && !current().killed) this.board.updateMember(swarmId, name, {
+            ...idlePatch, lastError: { code: "WORKER_TEARDOWN_FAILED", message, retryable: false, at: nowIso() },
+            lastActivity: "Worker cleanup failed. Writer lease retained. Retry kill.",
+          });
+          return "aborted";
         }
 
         // In particular, an interrupt followed by a rejected thread/start
@@ -2101,6 +2255,7 @@ export class SwarmRuntime {
     const active = {
       kind: "external",
       swarmId, name, harness, threadId: member.threadId || null, turnId: `${harness}-${Date.now()}`,
+      scrub: harness === "gemini" ? geminiRedactor(process.env, bridgeToken) : null,
       maxTurnTokens: opts.maxTurnTokens ?? null, tokenWarned: false, guardrailTriggered: null,
       postedDuringTurn: false, progressItems: 0, commandCount: 0, startupRitualCount: 0,
       interactiveHangSuspected: false, activeCommands: new Map(), startedAt, lastProgressAt: startedAt,
@@ -2109,6 +2264,25 @@ export class SwarmRuntime {
       finish: () => { ws.abort?.abort(); },
     };
     ws.active = active;
+    const bindSession = (threadId, model) => {
+      if (!member.pure) {
+        if (active.threadId && active.threadId !== threadId) this.threadIndex.delete(active.threadId);
+        this.threadIndex.set(threadId, { swarmId, name });
+      }
+      active.threadId = threadId;
+      this.board.updateMember(swarmId, name, { threadId, ...(model ? { resolvedModel: model } : {}) });
+    };
+    let sessionConfirmed = harness !== "gemini";
+    let pendingSession = null;
+    const accept = () => {
+      if (ws.active !== active || isCanceled()) return;
+      if (!sessionConfirmed) {
+        sessionConfirmed = true;
+        if (pendingSession) bindSession(pendingSession.threadId, pendingSession.model);
+        pendingSession = null;
+      }
+      opts.onAccepted?.();
+    };
     this.board.updateMember(swarmId, name, {
       state: "working", retrying: false, nextRetryAt: null, queueReason: null,
       turns: (member.turns || 0) + 1,
@@ -2135,23 +2309,19 @@ export class SwarmRuntime {
       bridgeToken,
       extraEnv,
       signal: ws.abort?.signal,
-      onAccepted: opts.onAccepted,
+      onAccepted: accept,
       onEvent: (ev) => {
         if (ws.active !== active) return;
         // Pi/OMP can announce the session during get_state, before sending the
         // prompt. Only a turn acknowledgement or actual output proves delivery.
         if (ev.type === "turnStarted" || ev.type === "turnAccepted" || ev.type === "item"
-          || (ev.type === "delta" && ev.delta) || (ev.type === "usage" && !usageIsZero(normUsage(ev.usage)))) {
-          opts.onAccepted?.();
+          || (ev.type === "delta" && ev.delta) || (ev.type === "usage" && (harness !== "gemini" || !ev.terminal) && !usageIsZero(normUsage(ev.usage)))) {
+          accept();
         }
         if (ev.type === "threadStarted" && ev.threadId) {
-          active.threadId = ev.threadId;
-          if (!member.pure) this.threadIndex.set(ev.threadId, { swarmId, name });
-          this.board.updateMember(swarmId, name, {
-            threadId: ev.threadId,
-            ...(ev.model ? { resolvedModel: ev.model } : {}),
-          });
-        } else if (ev.type === "resolvedModel" && ev.model) {
+          if (sessionConfirmed) bindSession(ev.threadId, ev.model);
+          else pendingSession = ev;
+        } else if (ev.type === "resolvedModel" && ev.model && sessionConfirmed) {
           this.board.updateMember(swarmId, name, { resolvedModel: ev.model });
         } else if (ev.type === "delta" && typeof ev.delta === "string") {
           const now = nowIso();
@@ -2165,15 +2335,12 @@ export class SwarmRuntime {
       },
     });
 
-    if (res.threadId && res.threadId !== active.threadId) {
-      active.threadId = res.threadId;
-      if (!member.pure) this.threadIndex.set(res.threadId, { swarmId, name });
-      this.board.updateMember(swarmId, name, { threadId: res.threadId });
-    }
-    if (res.resolvedModel) {
+    if (res.accepted === true || res.status === "completed") accept();
+    if (sessionConfirmed && res.threadId && res.threadId !== active.threadId) {
+      bindSession(res.threadId, res.resolvedModel);
+    } else if (sessionConfirmed && res.resolvedModel && res.resolvedModel !== member.resolvedModel) {
       this.board.updateMember(swarmId, name, { resolvedModel: res.resolvedModel });
     }
-    if (res.accepted === true || res.status === "completed") opts.onAccepted?.();
     if (res.usage) this._applyTurnUsage(active, res.usage, { terminal: true });
     const usageDelta = active.turnUsage || normUsage(res.usage);
     return {
@@ -2190,7 +2357,7 @@ export class SwarmRuntime {
       sentEffort: res.sentEffort ?? normSentEffort ?? null,
       observedEffort: res.observedEffort ?? null,
       guardrailTriggered: active.guardrailTriggered || null,
-      finalAnswer: res.finalAnswer || active.finalAnswer || active.lastAgentText || [...active.deltas.values()].join(""),
+      finalAnswer: finalTurnAnswer(active, res.finalAnswer),
     };
   }
 
@@ -2201,9 +2368,9 @@ export class SwarmRuntime {
     }
     const instructions = buildWorkerInstructions(session, member, { rulesFile: this.rulesFile });
     const fullPrompt = `${instructions}\n\n${text}`;
-    const lastMessageFile = path.join(session.dir, "pure", `${name}-t${(member.turns || 0) + 1}.last.md`);
     const checkoutId = getGitCheckoutIdentity(cwd);
     const provider = member.modelProvider || null;
+    requireProviderReady(provider);
     const providerEnv = provider ? resolveProviderEnv(provider).env : null;
     const reqEffort = member.effort || DEFAULT_EFFORT;
     const resolvedEffort = resolveCodexEffort(reqEffort, member.model || null, {
@@ -2239,9 +2406,9 @@ export class SwarmRuntime {
       providerEnv,
       effort,
       prompt: fullPrompt,
-      lastMessageFile,
       skipGitRepoCheck: !checkoutId.isGit,
       signal: ws.abort?.signal,
+      onSpawn: (stop) => { ws.stopPure = stop; },
       onEvent: (ev) => {
         if (ev.type === "turnStarted" || ev.type === "item" || ev.type === "usage") opts.onAccepted?.();
         if (ev.type === "threadStarted" && ev.threadId) {
@@ -2276,66 +2443,88 @@ export class SwarmRuntime {
       const curM = this.board.sessions.get(swarmId)?.members[name];
       return Boolean(this.closed || ws.abort?.signal?.aborted || !curM || curM.killed);
     };
-    const abortEarly = async () => {
-      const curM = this.board.sessions.get(swarmId)?.members[name];
-      if (curM?.killed && curM.threadId) await this._tryDeleteThreadTree(swarmId, curM);
-      return { status: "interrupted", error: null, postedDuringTurn: false, progressItems: 0, finalAnswer: "" };
-    };
+    const abortEarly = () => ({ status: "interrupted", error: null, postedDuringTurn: false, progressItems: 0, finalAnswer: "" });
     if (isCanceled()) return abortEarly();
 
-    const provider = member.modelProvider || null;
+    const provider = ws.starting ? ws.starting.provider : member.modelProvider || null;
+    const client = ws.starting?.client || this._appServerFor(provider);
+    const originalThread = member.threadId || null;
+    const fork = !originalThread && member.forkParent ? {
+      name: member.forkParent, threadId: member.forkParentThreadId, provider: member.forkParentProvider,
+    } : null;
+    const assertTarget = (expectedThread, result = null) => {
+      const cur = this.board.sessions.get(swarmId)?.members[name];
+      assert(cur && (cur.modelProvider || null) === provider && (cur.threadId || null) === expectedThread
+        && this._appServerFor(provider) === client && client.acceptsProvider?.(provider) !== false,
+        `Worker @${name} changed thread or provider client during startup. Reset the thread before retrying.`);
+      if (result) assertThreadProvider(provider, result);
+      if (fork) {
+        const parent = session.members[fork.name];
+        assert(cur.forkParent === fork.name && fork.threadId && parent && !parent.killed && !parent.pure
+          && (parent.harness || "codex") === "codex" && parent.threadId === fork.threadId
+          && fork.provider === provider && (parent.modelProvider || null) === provider
+          && (parent.threadModelProvider === undefined || parent.threadModelProvider === provider),
+          `Fork source @${fork.name} changed thread or provider. Use resetThread=true or action="reset_thread" for @${name}.`);
+      }
+    };
+    requireProviderReady(provider);
     const provOpts = provider ? buildCodexProviderOptions(provider) : null;
-    if (provOpts?.childEnv && Object.keys(provOpts.childEnv).length && typeof this.appServer.ensureEnv === "function") {
-      await this.appServer.ensureEnv(provOpts.childEnv, { canRestart: !this._hasOtherActiveCodexTurn(swarmId, name) });
+    if (typeof client.ensureEnv === "function") {
+      await client.ensureEnv(provOpts?.childEnv || {}, { modelProvider: provider, canRestart: !this._hasOtherActiveCodexTurn(swarmId, name, client) });
       if (isCanceled()) return abortEarly();
     }
-    let threadId = member.threadId;
+    assertTarget(originalThread);
+    let threadId = originalThread;
     if (threadId && member.threadModelProvider !== undefined && (member.threadModelProvider || null) !== (provider || null)) {
       throw new Error(`Worker @${name} thread belongs to provider ${member.threadModelProvider || "openai"}, cannot reuse with provider ${provider || "openai"}. Use action="reset_thread" first.`);
     }
-    const genBeforeOpen = this.appServer.procGeneration ?? null;
+    const genBeforeOpen = client.procGeneration ?? null;
     let procGeneration = genBeforeOpen;
     if (!threadId) {
       const instructions = buildWorkerInstructions(session, member, { rulesFile: this.rulesFile });
-      const opened = member.forkParent
-        ? await this.appServer.forkThread({
-            threadId: session.members[member.forkParent].threadId, cwd, sandbox: member.sandbox,
+      const opened = fork
+        ? await client.forkThread({
+            threadId: fork.threadId, cwd, sandbox: member.sandbox,
             model: member.model, modelProvider: provOpts?.modelProvider || null, config: provOpts?.config || null,
             developerInstructions: instructions,
           })
-        : await this.appServer.startThread({
+        : await client.startThread({
             cwd, sandbox: member.sandbox, model: member.model,
             modelProvider: provOpts?.modelProvider || null, config: provOpts?.config || null,
             developerInstructions: instructions, dynamicTools: WORKER_DYNAMIC_TOOLS,
           });
+      assertTarget(null, opened);
+      assert(opened.threadId && opened.threadId !== fork?.threadId, "Codex did not return a new worker thread.");
       threadId = opened.threadId;
-      procGeneration = opened.procGeneration ?? this.appServer.procGeneration ?? null;
+      procGeneration = opened.procGeneration ?? client.procGeneration ?? null;
+      if (client.procGeneration != null && procGeneration != null && client.procGeneration !== procGeneration) {
+        throw new Error("codex app-server restarted during thread startup; retrying.");
+      }
       this.threadIndex.set(threadId, { swarmId, name });
       this.board.updateMember(swarmId, name, {
         threadId, threadModelProvider: provider || null, resolvedModel: opened.model || member.model || null,
       });
       if (isCanceled()) return abortEarly();
-      if (this.appServer.procGeneration != null && procGeneration != null && this.appServer.procGeneration !== procGeneration) {
-        throw new Error("codex app-server restarted during thread startup; retrying.");
-      }
-    } else if (!this.appServer.loadedThreads.has(threadId) || ws.modelReset) {
+    } else if (!client.loadedThreads.has(threadId) || ws.modelReset) {
       const swapModel = ws.modelReset
         ? (member.model || (provider ? (PROVIDER_DEFAULT_MODEL[provider] || null) : (this._localModels().defaultModel || null)))
         : member.model;
-      const resumed = await this.appServer.resumeThread({
+      const resumed = await client.resumeThread({
         threadId, cwd, sandbox: member.sandbox, model: swapModel,
         modelProvider: provOpts?.modelProvider || null, config: provOpts?.config || null,
         forceModelSwap: ws.modelReset,
       });
-      procGeneration = resumed.procGeneration ?? this.appServer.procGeneration ?? null;
+      assertTarget(threadId, resumed);
+      assert(!resumed.threadId || resumed.threadId === threadId, "Codex resumed a different worker thread.");
+      procGeneration = resumed.procGeneration ?? client.procGeneration ?? null;
+      if (client.procGeneration != null && procGeneration != null && client.procGeneration !== procGeneration) {
+        throw new Error("codex app-server restarted during thread resume; retrying.");
+      }
       ws.modelReset = false;
       if (resumed.model) this.board.updateMember(swarmId, name, { resolvedModel: resumed.model });
       if (isCanceled()) return abortEarly();
-      if (this.appServer.procGeneration != null && procGeneration != null && this.appServer.procGeneration !== procGeneration) {
-        throw new Error("codex app-server restarted during thread resume; retrying.");
-      }
     } else {
-      procGeneration = this.appServer.procGeneration ?? procGeneration;
+      procGeneration = client.procGeneration ?? procGeneration;
     }
 
     const cur = this.board.sessions.get(swarmId)?.members[name];
@@ -2344,12 +2533,14 @@ export class SwarmRuntime {
     const baselineBefore = cur.usageTurnBaseline?.threadId === threadId && cur.usageTurnBaseline?.total
       ? normUsage(cur.usageTurnBaseline.total)
       : (!cur.usageTurnBaseline && cur.threadId === threadId && cur.usageReported ? normUsage(cur.usage) : null);
-    let resolveDone;
+    let resolveDone, resolveStart;
     const donePromise = new Promise((r) => { resolveDone = r; });
+    const startSettled = new Promise((r) => { resolveStart = r; });
     const startedAt = nowIso();
     const active = {
-      kind: "appserver",
-      procGeneration: procGeneration ?? this.appServer.procGeneration ?? null,
+      kind: "appserver", modelProvider: provider, client, startSettled, done: donePromise,
+      scrub: provider === "gemini" ? geminiRedactor(process.env) : null,
+      procGeneration: procGeneration ?? client.procGeneration ?? null,
       swarmId, name, threadId, turnId: null, earlyCompletions: new Map(),
       baselineBefore, maxTurnTokens: opts.maxTurnTokens ?? null, tokenWarned: false, guardrailTriggered: null,
       postedDuringTurn: false, progressItems: 0,
@@ -2367,42 +2558,34 @@ export class SwarmRuntime {
     // Resolve effort once per provider and clamp custom providers LAST.
     const reqEffort = cur.effort || DEFAULT_EFFORT;
     const resolvedEffort = resolveCodexEffort(reqEffort, cur.model || null, {
-      codexHome: this.appServer.codexHome || null,
+      codexHome: client.codexHome || null,
       modelProvider: provider,
     });
     const effort = provider ? clampProviderEffort(resolvedEffort, provider) : resolvedEffort;
 
-    let started;
+    let started = {};
     try {
-      started = await this.appServer.startTurn({
+      assertTarget(threadId);
+      started = await client.startTurn({
         threadId, text, model: cur.model || null, modelProvider: provider, effort,
         sandboxPolicy: toSandboxPolicy(cur.sandbox, cwd),
       });
     } catch (err) {
-      if (isCanceled()) {
-        return { status: "interrupted", error: null, postedDuringTurn: active.postedDuringTurn, progressItems: active.progressItems, finalAnswer: "", sentEffort: effort };
-      }
-      throw err;
+      if (!isCanceled()) throw err;
+      // An RPC timeout does not prove that the server rejected turn/start.
+      // The pending stop verifies client teardown when no turn ID was bound.
+    } finally {
+      active.turnId = started?.turnId || null;
+      resolveStart();
     }
-
-    active.turnId = started.turnId;
     const early = active.earlyCompletions.get(active.turnId);
     active.earlyCompletions.clear();
-    const genChangedAfterStart = this.appServer.procGeneration != null && active.procGeneration != null && this.appServer.procGeneration !== active.procGeneration;
-    if (isCanceled() || genChangedAfterStart) {
-      if (active.turnId && !early && !genChangedAfterStart) {
-        await this.appServer.interruptTurn({ threadId, turnId: active.turnId }).catch(() => {});
-      }
-      if (!active.finished) {
-        if (genChangedAfterStart && !isCanceled()) {
-          active.finish({ status: "failed", error: { message: "codex app-server restarted during turn/start", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } });
-        } else {
-          active.finish({ status: "interrupted", error: null });
-        }
-      }
-    } else if (!active.finished) {
+    const genChangedAfterStart = client.procGeneration != null && active.procGeneration != null && client.procGeneration !== active.procGeneration;
+    if (early) active.finish(early);
+    if (genChangedAfterStart && !isCanceled()) {
+      active.finish({ status: "failed", error: { message: "codex app-server restarted during turn/start", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } });
+    } else if (!isCanceled() && (!active.finished || early)) {
       assert(active.turnId, "turn/start returned no turn id.");
-      if (early) active.finish(early);
       opts.onAccepted?.();
     }
 
@@ -2422,7 +2605,7 @@ export class SwarmRuntime {
       sentEffort: started.sentEffort ?? effort ?? null,
       observedEffort: completed.observedEffort ?? started.observedEffort ?? null,
       guardrailTriggered: active.guardrailTriggered || null,
-      finalAnswer: active.finalAnswer || active.lastAgentText || [...active.deltas.values()].join(""),
+      finalAnswer: finalTurnAnswer(active),
     };
   }
 
@@ -2437,10 +2620,12 @@ export class SwarmRuntime {
     if (phase === "completed" && item.type !== "userMessage") active.progressItems++;
     let nextActivity = null;
     if (item.type === "agentMessage" && phase === "completed" && typeof item.text === "string") {
+      if (active.scrub) item = { ...item, text: active.scrub(item.text) };
       active.lastAgentText = item.text;
       if (item.phase === "final_answer") active.finalAnswer = item.text;
       const deltaKey = item.id || "_default";
       active.deltas.delete(deltaKey);
+      active.deltaStreams?.delete(deltaKey);
       if (active.lastItemId === deltaKey) active.lastItemId = null;
       log({ type: "agentMessage", text: item.text, phase: item.phase || null });
       nextActivity = item.text.trim().split(/\r?\n/)[0].slice(0, 110);
@@ -2899,16 +3084,26 @@ export class SwarmRuntime {
     this.closed = true;
     for (const t of this.stallTimers.values()) clearInterval(t);
     this.stallTimers.clear();
-    for (const ws of this.workers.values()) { ws.abort?.abort(); ws.active?.finish({ status: "interrupted", error: null }); }
+    for (const ws of this.workers.values()) {
+      ws.abort?.abort();
+      if (ws.active && ws.active.kind !== "appserver") ws.active.finish({ status: "interrupted", error: null });
+    }
     for (const waiters of this.coordWaiters.values()) for (const fn of [...waiters]) fn();
     this.coordWaiters.clear();
-    this.slots.releaseAllLocal();
     try { this.board.flushAll?.(); } catch {}
-    await Promise.allSettled([
+    const stopped = await Promise.allSettled([
       this.bridge.close(),
-      this.appServer.close(),
+      ...[...this.workers.values()].filter((ws) => ws.stopPure).map((ws) => ws.stopPure()),
+      ...[...this._appServers].map((client) => client.close()),
       ...Object.values(this.drivers).map((d) => d.close()),
     ]);
+    const failed = stopped.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+    if (stopped.some((result) => result.value === false || result.value?.success === false)) throw new Error("Worker client shutdown could not be verified.");
+    for (const ws of this.workers.values()) {
+      if (ws.active?.kind === "appserver") ws.active.finish({ status: "interrupted", error: null });
+    }
+    this.slots.releaseAllLocal();
     try { this.board.flushAll?.(); } catch {}
     try {
       if (typeof this.board.close === "function") this.board.close();

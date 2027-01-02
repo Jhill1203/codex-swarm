@@ -12,11 +12,17 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const WIRE_API = "responses";
+const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
+export const GEMINI_MODELS = Object.freeze([
+  "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen",
+  "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite",
+  "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite",
+]);
 export const PROVIDER_SUPPORTED_EFFORTS = Object.freeze(["low", "medium", "high"]);
 const PROVIDER_EFFORT_SET = new Set(PROVIDER_SUPPORTED_EFFORTS);
 
 /**
- * Clamp a reasoning effort for custom Codex model providers (`hf`, `ollama`, `lmstudio`, `local`).
+ * Clamp a reasoning effort for custom Codex model providers.
  * When `providerId` is explicitly supplied and resolves to null (default OpenAI provider), returns
  * `effort` unchanged; otherwise clamps unsupported efforts (e.g. `xhigh`/`max`/`ultra`/`persistent`)
  * to `"high"`.
@@ -42,6 +48,63 @@ function codedError(code, message) {
   return err;
 }
 
+// The endpoint is public configuration and appears in both RPC and argv.
+// Reject credential-bearing overrides before either path serializes them.
+export function validateProviderUrl(raw) {
+  if (typeof raw !== "string" || !/^https?:\/\/[^/\\?#\s]/i.test(raw) || /[\\#\s]/.test(raw)) return null;
+  let url;
+  try { url = new URL(raw); } catch { return null; }
+  if (!url.hostname || url.username || url.password) return null;
+  if ([...url.searchParams.keys()].some((key) => /^(?:(?:api[_-]?)?key|(?:access[_-]?)?token)$/i.test(key))) return null;
+  for (const name of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "LOCAL_LLM_API_KEY"]) {
+    const value = envValue(name);
+    if (value?.length >= 8 && (raw.includes(value) || raw.includes(encodeURIComponent(value)))) return null;
+  }
+  return raw;
+}
+
+function isGeminiChatEndpoint(baseUrl) {
+  if (!baseUrl) return false;
+  const url = new URL(baseUrl);
+  return url.hostname.replace(/\.$/, "") === "generativelanguage.googleapis.com"
+    && url.pathname.replace(/\/+$/, "") === "/v1beta/openai";
+}
+
+/** Redact the credentials of this specific child even after the parent rotates its keys. */
+export function geminiRedactor(env, bridgeToken = null) {
+  const secrets = [...new Set([env.GEMINI_API_KEY, env.GOOGLE_API_KEY, bridgeToken].filter(Boolean))];
+  secrets.sort((a, b) => b.length - a.length);
+  const scrub = (value) => {
+    if (typeof value !== "string") return value;
+    for (const secret of secrets) value = value.replaceAll(secret, "[REDACTED]");
+    return value;
+  };
+  // Never publish a suffix that can become a credential on the next write.
+  // Keep that suffix private to the stream, even for one-character deltas.
+  scrub.stream = () => {
+    let pending = "";
+    return {
+      push(chunk) {
+        const safe = scrub(pending + chunk);
+        let keep = 0;
+        for (const secret of secrets) {
+          for (let n = Math.min(secret.length - 1, safe.length); n > keep; n--) {
+            if (safe.endsWith(secret.slice(0, n))) { keep = n; break; }
+          }
+        }
+        pending = safe.slice(safe.length - keep);
+        return safe.slice(0, safe.length - keep);
+      },
+      flush() {
+        const tail = pending;
+        pending = "";
+        return tail;
+      },
+    };
+  };
+  return scrub;
+}
+
 // Built-in providers. Dynamic fields are getters so env is read at call time.
 export const PROVIDERS = Object.freeze({
   hf: Object.freeze({
@@ -52,6 +115,19 @@ export const PROVIDERS = Object.freeze({
     defaultBaseUrl: "https://router.huggingface.co/v1",
     get baseUrl() { return envValue("HF_BASE_URL") || "https://router.huggingface.co/v1"; },
     get envKey() { return "HF_TOKEN"; },
+    tokenRequired: true,
+    wireApi: WIRE_API,
+    kind: "remote",
+    optIn: false,
+  }),
+  gemini: Object.freeze({
+    id: "gemini",
+    name: "Google Gemini",
+    aliases: Object.freeze(["google"]),
+    baseUrlEnv: "CODEX_SWARM_GEMINI_BASE_URL",
+    defaultBaseUrl: GEMINI_BASE_URL,
+    get baseUrl() { return validateProviderUrl(envValue(this.baseUrlEnv) || envValue("GEMINI_OPENAI_BASE_URL") || GEMINI_BASE_URL); },
+    get envKey() { return "GEMINI_API_KEY"; },
     tokenRequired: true,
     wireApi: WIRE_API,
     kind: "remote",
@@ -129,14 +205,23 @@ export function isKnownProvider(id) {
   return !!n && Object.prototype.hasOwnProperty.call(PROVIDERS, n);
 }
 
+/** Without an explicit provider, Codex can report a user-configured default. */
+export function matchesThreadProvider(requested, reported) {
+  const expected = normalizeProviderId(requested);
+  const actual = normalizeProviderId(reported);
+  return actual === expected || (!expected && !isKnownProvider(actual));
+}
+
 /** Resolved descriptor `{ id, name, baseUrl, envKey, wireApi, kind, optIn }` or null. */
 export function getProvider(id) {
   if (!isKnownProvider(id)) return null;
   const p = PROVIDERS[normalizeProviderId(id)];
+  const baseUrl = validateProviderUrl(p.baseUrl);
+  if (!baseUrl) throw codedError("INVALID_PROVIDER_URL", `${p.name} requires an HTTP(S) base URL without credentials. Supply the API key via the environment.`);
   return {
     id: p.id,
     name: p.name,
-    baseUrl: p.baseUrl,
+    baseUrl,
     envKey: p.envKey,
     wireApi: p.wireApi,
     kind: p.kind,
@@ -160,6 +245,12 @@ function readHfTokenFile() {
 
 // Internal: { value, source } without exposing anything else.
 function lookupToken(id) {
+  if (id === "gemini") {
+    for (const key of ["GEMINI_API_KEY", "GOOGLE_API_KEY"]) {
+      const value = envValue(key);
+      if (value) return { value, source: `env:${key}` };
+    }
+  }
   if (id === "hf") {
     const a = envValue("HF_TOKEN");
     if (a) return { value: a, source: "env:HF_TOKEN" };
@@ -186,8 +277,20 @@ export function resolveProviderEnv(id) {
   if (!isKnownProvider(n)) throw codedError("UNKNOWN_PROVIDER", `Unknown model provider: ${n}`);
   const { value, source } = lookupToken(n);
   if (!value) return { env: {}, tokenPresent: false, source: null };
-  const key = n === "hf" ? "HF_TOKEN" : "LOCAL_LLM_API_KEY";
+  const key = PROVIDERS[n].envKey;
   return { env: { [key]: value }, tokenPresent: true, source };
+}
+
+/** Validate before discarding any previous thread, and again at dispatch. */
+export function requireProviderReady(id) {
+  const n = normalizeProviderId(id);
+  if (!n) return;
+  const provider = getProvider(n);
+  if (!provider) throw codedError("UNKNOWN_PROVIDER", `Unknown model provider: ${n}`);
+  if (PROVIDERS[n].tokenRequired && !lookupToken(n).value) {
+    const keys = n === "gemini" ? "GEMINI_API_KEY or GOOGLE_API_KEY" : "HF_TOKEN or HUGGINGFACE_HUB_TOKEN";
+    throw codedError("MISSING_PROVIDER_TOKEN", `${provider.name} requires credentials. Set ${keys} before using this provider.`);
+  }
 }
 
 // Longest prefixes first so `huggingface/` is not shadowed by anything shorter.
@@ -195,6 +298,8 @@ const MODEL_PREFIXES = [
   ["huggingface/", "hf"],
   ["huggingface:", "hf"],
   ["lmstudio/", "lmstudio"],
+  ["gemini/", "gemini"],
+  ["google/", "gemini"],
   ["ollama/", "ollama"],
   ["local/", "local"],
   ["hf/", "hf"],
@@ -271,20 +376,29 @@ export function getProviderStatus() {
   return Object.values(PROVIDERS).map((p) => {
     const { source } = lookupToken(p.id);
     const tokenPresent = !!source;
-    const baseUrlOverridden = !!envValue(p.baseUrlEnv);
+    const baseUrlOverridden = !!envValue(p.baseUrlEnv) || (p.id === "gemini" && !!envValue("GEMINI_OPENAI_BASE_URL"));
+    const baseUrl = validateProviderUrl(p.baseUrl);
     return {
       id: p.id,
       name: p.name,
       kind: p.kind,
       optIn: p.optIn,
-      baseUrl: p.baseUrl,
+      baseUrl,
       baseUrlOverridden,
+      // A custom URL is a user-supplied gateway, not a successful API probe.
+      ...(p.id === "gemini" ? { requiresResponsesGateway: isGeminiChatEndpoint(baseUrl) } : {}),
       envKey: p.envKey,
-      configured: p.kind === "remote" ? tokenPresent : true,
+      configured: Boolean(baseUrl) && (!p.tokenRequired || tokenPresent),
+      status: !baseUrl ? "invalid-url" : p.tokenRequired ? (tokenPresent ? "ready" : "no-token") : "opt-in",
       tokenPresent,
       tokenSource: source,
     };
   });
+}
+
+/** Keyed equivalent of getProviderStatus(), analogous to detectHarnesses(). */
+export function detectProviders() {
+  return Object.fromEntries(getProviderStatus().map((row) => [row.id, row]));
 }
 
 const HF_PRESET_MODELS = [
@@ -300,37 +414,41 @@ const HF_PRESET_MODELS = [
  * names, so they are only exposed via getProviderStatus().
  */
 export function listProviderPresets() {
-  return HF_PRESET_MODELS.map(([model, displayName, description]) => {
-    const slug = `hf/${model}`;
+  const preset = (modelProvider, model, displayName, description) => {
+    const slug = `${modelProvider}/${model}`;
     return {
       id: slug,
       slug,
       model,
-      modelProvider: "hf",
+      modelProvider,
       displayName,
       harness: "codex",
       description,
-      supportedReasoningEfforts: ["low", "medium", "high"],
+      supportedReasoningEfforts: [...PROVIDER_SUPPORTED_EFFORTS],
       isDefault: false,
       preset: true,
     };
-  });
+  };
+  return [
+    ...HF_PRESET_MODELS.map((row) => preset("hf", ...row)),
+    ...GEMINI_MODELS.map((model) => preset("gemini", model, `${model} (Google Gemini)`, "Google Gemini via the Codex provider.")),
+  ];
 }
 
 const HF_TOKEN_PATTERN = /hf_[A-Za-z0-9]{20,}/g;
 
-/** Replace HF-looking tokens and currently resolved provider secrets with [REDACTED]. */
+/** Replace recognizable tokens and currently resolved provider secrets with [REDACTED]. */
 export function redactSecrets(text) {
   if (typeof text !== "string" || !text) return text;
-  let out = text.replace(HF_TOKEN_PATTERN, "[REDACTED]");
+  let out = text.replace(HF_TOKEN_PATTERN, "[REDACTED]").replace(/AIza[A-Za-z0-9_-]{35}/g, "[REDACTED]");
   const secretValues = new Set();
   for (const id of ["hf", "local"]) {
     try { const v = lookupToken(id).value; if (v && v.length >= 4) secretValues.add(v); } catch {}
   }
-  for (const envKey of ["HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "LOCAL_LLM_API_KEY"]) {
+  for (const envKey of ["HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "LOCAL_LLM_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]) {
     const v = envValue(envKey);
     if (v && v.length >= 4) secretValues.add(v);
   }
-  for (const value of secretValues) out = out.split(value).join("[REDACTED]");
+  for (const value of [...secretValues].sort((a, b) => b.length - a.length)) out = out.split(value).join("[REDACTED]");
   return out;
 }

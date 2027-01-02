@@ -3,8 +3,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
+import { ClaudeDriver } from "./claude-driver.mjs";
+import { DshDriver } from "./dsh-driver.mjs";
+import { GeminiDriver } from "./gemini-driver.mjs";
+import { PiRpcDriver } from "./pi-rpc-driver.mjs";
 
-export const HARNESSES = Object.freeze(["codex", "claude", "pi", "omp", "dsh"]);
+export const HARNESS_IDS = Object.freeze(["codex", "claude", "pi", "omp", "dsh", "gemini"]);
+export const HARNESSES = HARNESS_IDS;
 
 export const HARNESS_META = Object.freeze({
   codex: { id: "codex", label: "Codex", bin: "codex", envBin: "CODEX_BIN", supportsSteer: true },
@@ -12,6 +18,7 @@ export const HARNESS_META = Object.freeze({
   pi: { id: "pi", label: "Pi", bin: "pi", envBin: "PI_BIN", supportsSteer: true },
   omp: { id: "omp", label: "OMP", bin: "omp", envBin: "OMP_BIN", supportsSteer: true },
   dsh: { id: "dsh", label: "DSH", bin: "dsh", envBin: "DSH_BIN", supportsSteer: false },
+  gemini: { id: "gemini", label: "Gemini", bin: "gemini", envBin: "CODEX_SWARM_GEMINI_BIN", supportsSteer: false },
 });
 
 const HARNESS_ALIASES = Object.freeze({
@@ -30,15 +37,27 @@ const HARNESS_ALIASES = Object.freeze({
   dsh: "dsh",
   deepseek: "dsh",
   "deepseek-harness": "dsh",
+  gemini: "gemini",
+  "gemini-cli": "gemini",
 });
 
 export function normalizeHarness(raw, fallback = "codex") {
   if (raw === undefined || raw === null || raw === "") return fallback;
   if (typeof raw !== "string") throw new Error(`Invalid harness "${raw}". Expected one of: ${HARNESSES.join(", ")}.`);
   const key = raw.trim().toLowerCase();
-  const resolved = HARNESS_ALIASES[key];
+  const resolved = Object.hasOwn(HARNESS_ALIASES, key) ? HARNESS_ALIASES[key] : null;
   if (!resolved) throw new Error(`Invalid harness "${raw}". Expected one of: ${HARNESSES.join(", ")}.`);
   return resolved;
+}
+
+/** External harnesses only. Codex uses AppServerClient or runPureExecTurn. */
+export function createDriver(harness, opts = {}) {
+  const id = normalizeHarness(harness);
+  if (id === "claude") return new ClaudeDriver(opts);
+  if (id === "dsh") return new DshDriver(opts);
+  if (id === "gemini") return new GeminiDriver(opts);
+  if (id === "pi" || id === "omp") return new PiRpcDriver(id, opts);
+  throw new Error("Codex is managed by the runtime, not an external driver.");
 }
 
 export function normalizeEffortForHarness(harness, effort) {
@@ -375,17 +394,19 @@ export function spawnWillUseShell(planOrBin) {
  */
 export function spawnResolved(planOrBin, args = [], opts = {}) {
   const plan = toPlan(planOrBin);
-  const o = { windowsHide: true, ...opts };
+  const { windowsJob, ...options } = opts;
+  const launch = isWin() && windowsJob ? spawnWindowsJob : spawn;
+  const o = { windowsHide: true, ...options };
   const target = plan.path || plan.requested || plan.name;
   const argv = (args || []).map(String);
   if (!plan.path || !isWin()) {
-    if (plan.kind === "node-script" && plan.path) return spawn(process.execPath, [plan.path, ...argv], o);
-    return spawn(target, argv, o);
+    if (plan.kind === "node-script" && plan.path) return launch(process.execPath, [plan.path, ...argv], o);
+    return launch(target, argv, o);
   }
-  if (plan.kind === "node-script") return spawn(process.execPath, [plan.path, ...argv], o);
+  if (plan.kind === "node-script") return launch(process.execPath, [plan.path, ...argv], o);
   if (plan.kind === "cmd") {
     const entry = resolveNpmShimEntry(plan.path);
-    if (entry) return spawn(process.execPath, [entry, ...argv], o);
+    if (entry) return launch(process.execPath, [entry, ...argv], o);
     const bad = argv.find((a) => !isCmdSafeArg(a));
     if (bad !== undefined) {
       const err = new Error(`Refusing to pass an argument containing quotes, %, or newlines through cmd.exe to ${plan.path}; install a native .exe build instead.`);
@@ -393,9 +414,215 @@ export function spawnResolved(planOrBin, args = [], opts = {}) {
       throw err;
     }
     const line = `"${[quoteCmdArg(plan.path), ...argv.map(quoteCmdArg)].join(" ")}"`;
-    return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/v:off", "/c", line], { ...o, windowsVerbatimArguments: true });
+    return launch(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/v:off", "/c", line], { ...o, windowsVerbatimArguments: true });
   }
-  return spawn(target, argv, o);
+  return launch(target, argv, o);
+}
+
+// The launcher waits for an IPC message. Its executable cannot run, fork, or
+// detach until Windows has assigned the launcher to our non-breakaway Job.
+const WINDOWS_JOB_LAUNCHER = [
+  'const { spawn } = require("node:child_process");',
+  'process.once("message", ({ command, args, verbatim }) => {',
+  '  process.disconnect();',
+  '  const target = spawn(command, args, { stdio: "inherit", windowsHide: true, windowsVerbatimArguments: verbatim });',
+  '  target.once("error", (e) => { console.error("Worker launch failed (" + e.code + ")."); process.exitCode = 1; });',
+  '  target.once("exit", (code) => { process.exitCode = code ?? 1; });',
+  '});',
+].join("\n");
+
+const workerJobs = new WeakMap();
+let kernel32;
+
+function createWindowsJob() {
+  const ffi = process.getBuiltinModule?.("node:ffi");
+  if (!ffi || !["x64", "arm64"].includes(process.arch)) return createPowerShellJob();
+  const ptr = "pointer", uint = "uint32", bool = "int32";
+  kernel32 ??= ffi.dlopen("kernel32.dll", {
+    CreateJobObjectW: { arguments: [ptr, ptr], return: ptr },
+    SetInformationJobObject: { arguments: [ptr, uint, ptr, uint], return: bool },
+    AssignProcessToJobObject: { arguments: [ptr, ptr], return: bool },
+    TerminateJobObject: { arguments: [ptr, uint], return: bool },
+    QueryInformationJobObject: { arguments: [ptr, uint, ptr, uint, ptr], return: bool },
+    OpenProcess: { arguments: [uint, bool, uint], return: ptr },
+    CloseHandle: { arguments: [ptr], return: bool },
+  });
+  const api = kernel32.functions;
+  const handle = api.CreateJobObjectW(0n, 0n);
+  if (!handle) throw new Error("Could not create a Windows worker Job.");
+  // 64-bit JOBOBJECT_EXTENDED_LIMIT_INFORMATION. The first two fields are
+  // LARGE_INTEGER time limits followed by the DWORD LimitFlags.
+  const limits = Buffer.alloc(144);
+  limits.writeUInt32LE(0x2000, 16); // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+  if (!api.SetInformationJobObject(handle, 9, limits, limits.length)) {
+    api.CloseHandle(handle);
+    throw new Error("Could not configure the Windows worker Job.");
+  }
+  let closed = false;
+  const accounting = Buffer.alloc(48); // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+  const count = () => {
+    if (!api.QueryInformationJobObject(handle, 1, accounting, accounting.length, 0n)) return null;
+    return accounting.readUInt32LE(40); // ActiveProcesses
+  };
+  return {
+    assign(pid) {
+      const target = api.OpenProcess(0x0101, 0, pid); // PROCESS_SET_QUOTA | PROCESS_TERMINATE
+      if (!target) throw new Error("Could not open the Windows worker launcher.");
+      try {
+        if (!api.AssignProcessToJobObject(handle, target)) throw new Error("Could not assign the Windows worker Job.");
+      } finally { api.CloseHandle(target); }
+    },
+    async stop(timeoutMs) {
+      if (closed) return true;
+      const deadline = Date.now() + timeoutMs;
+      let active = count();
+      if (active === null) return false;
+      if (active && !api.TerminateJobObject(handle, 1)) return false;
+      while (active) {
+        if (Date.now() >= deadline) return false;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        active = count();
+        if (active === null) return false;
+      }
+      closed = Boolean(api.CloseHandle(handle));
+      return closed;
+    },
+  };
+}
+
+// Older Node releases have no node:ffi. Keep the same launch barrier and
+// verification protocol with a private Windows PowerShell 5.1 Job owner.
+// Its stdin carries only a PID and timeouts, never a command or credentials.
+const JOB_OWNER_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SwarmJob {
+  [DllImport("kernel32.dll")] public static extern IntPtr CreateJobObjectW(IntPtr sa, IntPtr name);
+  [DllImport("kernel32.dll")] public static extern bool SetInformationJobObject(IntPtr job, int type, byte[] info, int len);
+  [DllImport("kernel32.dll")] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll")] public static extern bool TerminateJobObject(IntPtr job, uint code);
+  [DllImport("kernel32.dll")] public static extern bool QueryInformationJobObject(IntPtr job, int type, [Out] byte[] info, int len, IntPtr size);
+  [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(int access, bool inherit, int id);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+}
+'@
+$zero = [IntPtr]::Zero
+$job = [SwarmJob]::CreateJobObjectW($zero, $zero)
+if ($job -eq $zero) { exit 1 }
+$size = if ([IntPtr]::Size -eq 8) { 144 } else { 112 }
+$limits = [byte[]]::new($size)
+$limits[17] = 32
+if (![SwarmJob]::SetInformationJobObject($job, 9, $limits, $size)) { exit 1 }
+$worker = [SwarmJob]::OpenProcess(257, $false, [int][Console]::ReadLine())
+if ($worker -eq $zero) { exit 1 }
+try {
+  if (![SwarmJob]::AssignProcessToJobObject($job, $worker)) { exit 1 }
+} finally { [void][SwarmJob]::CloseHandle($worker) }
+[Console]::WriteLine('ready')
+$stats = [byte[]]::new(48)
+while ($null -ne ($line = [Console]::ReadLine())) {
+  $time = [Diagnostics.Stopwatch]::StartNew()
+  [void][SwarmJob]::TerminateJobObject($job, 1)
+  do {
+    if (![SwarmJob]::QueryInformationJobObject($job, 1, $stats, 48, $zero)) { break }
+    if ([BitConverter]::ToUInt32($stats, 40) -eq 0) {
+      if ([SwarmJob]::CloseHandle($job)) { [Console]::WriteLine('stopped'); exit 0 }
+      break
+    }
+    [Threading.Thread]::Sleep(15)
+  } while ($time.ElapsedMilliseconds -lt [int]$line)
+  [Console]::WriteLine('failed')
+}
+`;
+
+function createPowerShellJob() {
+  let host, ready, lines;
+  const receive = async (request, timeout) => {
+    if (!host?.stdin.writable) return null;
+    host.stdin.write(String(request) + "\n");
+    let timer;
+    try {
+      const result = await Promise.race([
+        lines.next(),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeout); }),
+      ]);
+      if (!result) host.stdin.end();
+      return result?.value;
+    } finally { clearTimeout(timer); }
+  };
+  return {
+    assign(pid) {
+      const shell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const systemKeys = ["SystemRoot", "WINDIR", "SystemDrive", "PATH", "ProgramData", "USERPROFILE", "TEMP", "TMP"];
+      host = spawn(shell, ["-NoProfile", "-NonInteractive", "-Command", JOB_OWNER_SCRIPT], {
+        windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
+        env: Object.fromEntries(systemKeys.map((key) => [key, process.env[key]])),
+      });
+      host.on("error", () => host.stdout.destroy());
+      host.stdin.on("error", () => {});
+      lines = createInterface({ input: host.stdout })[Symbol.asyncIterator]();
+      ready = receive(pid, 30_000).then((reply) => {
+        if (reply !== "ready") throw new Error("Could not assign the Windows worker Job using PowerShell.");
+      });
+      return ready;
+    },
+    async stop(timeoutMs) {
+      if (!ready) return true;
+      try { await ready; } catch { return true; } // launch gate never opened
+      return await receive(timeoutMs, timeoutMs + 1000) === "stopped";
+    },
+  };
+}
+
+function spawnWindowsJob(command, args, options) {
+  const job = createWindowsJob();
+  const { windowsVerbatimArguments: verbatim = false, ...opts } = options;
+  let launcher;
+  try {
+    launcher = spawn(process.execPath, ["-e", WINDOWS_JOB_LAUNCHER], { ...opts, stdio: ["pipe", "pipe", "pipe", "ipc"] });
+  } catch (error) {
+    // No launch message was sent. The gated process cannot start a worker.
+    void job.stop(1000);
+    throw error;
+  }
+  let pending;
+  const stop = (timeoutMs = 15_000) => pending ??= job.stop(timeoutMs).catch(() => false).then((ok) => {
+    if (!ok) pending = null; // keep the handle available for a cleanup retry
+    return ok;
+  });
+  workerJobs.set(launcher, stop);
+  // A normal root exit may also leave detached descendants holding pipes.
+  launcher.once("exit", () => { void stop(); });
+  launcher.once("error", () => { void stop(); });
+  if (launcher.pid) {
+    const release = () => {
+      // Cancellation can arrive while the PowerShell owner is assigning the
+      // Job. Leave the gate closed when a stop has already been requested.
+      if (pending || !launcher.connected) return;
+      launcher.send({ command, args, verbatim }, (error) => {
+        if (error && launcher.connected) launcher.disconnect();
+      });
+    };
+    const denied = (error) => {
+      if (launcher.connected) launcher.disconnect();
+      launcher.emit("error", error);
+    };
+    try {
+      const assigned = job.assign(launcher.pid);
+      if (assigned) assigned.then(release, denied);
+      else release();
+    } catch (error) {
+      queueMicrotask(() => denied(error));
+    }
+  }
+  return launcher;
+}
+
+/** Wait for the owned Job even if the CLI and its immediate parent exited. */
+export function finishWorkerJob(child) {
+  return workerJobs.get(child)?.() ?? Promise.resolve(true);
 }
 
 function isAlive(child) {
@@ -411,14 +638,77 @@ function taskkillExe() {
   return "taskkill";
 }
 
-/**
- * Gracefully stop a child, then force-kill its whole tree. Resolves true once the child has exited.
- * POSIX: signal (default SIGINT) -> SIGKILL after graceMs.
- * Windows: close stdin + wait graceMs -> bounded `taskkill /PID <pid> /T /F` only while still alive.
- */
-export function killProcessTree(child, { graceMs = 1500, signal = "SIGINT", hardMs = 5000 } = {}) {
+function pidGone(pid) {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return error.code === "ESRCH"; }
+}
+
+function runTreeTool(exe, args, deadline) {
   return new Promise((resolve) => {
-    if (!child || !isAlive(child)) return resolve(true);
+    const timeout = deadline - Date.now();
+    if (timeout <= 0) return resolve(null);
+    const tool = spawn(exe, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout });
+    let output = "";
+    tool.stdout.setEncoding("utf8");
+    tool.stdout.on("data", (chunk) => { output += chunk; });
+    tool.once("error", () => resolve(null));
+    tool.once("close", (code) => resolve({ code, output }));
+  });
+}
+
+// A parent may exit between spawn(taskkill) and its process snapshot. Windows
+// keeps ParentProcessId on surviving children. Query only our former parent's
+// direct children and never target a recycled parent PID.
+async function orphanedChildren(pid, deadline) {
+  if (!pidGone(pid)) return null;
+  const shell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const query = `$ErrorActionPreference='Stop'; ([System.Management.ManagementObjectSearcher]::new('SELECT ProcessId FROM Win32_Process WHERE ParentProcessId=${pid}')).Get() | ForEach-Object { $_.ProcessId }`;
+  const result = await runTreeTool(shell, ["-NoProfile", "-NonInteractive", "-Command", query], deadline);
+  if (result?.code !== 0 || !pidGone(pid)) return null;
+  const children = result.output.trim().split(/\s+/).filter(Boolean).map(Number);
+  return children.every((id) => Number.isSafeInteger(id) && id > 0 && id !== process.pid) ? children : null;
+}
+
+async function stopWindowsTree(child, hardMs) {
+  const deadline = Date.now() + hardMs;
+  const reported = new Set([child.pid]);
+  const stop = async (pid, exited = false) => {
+    // Start /T immediately, before closing stdin can make the root disappear.
+    // Await taskkill itself even if the ChildProcess has already emitted exit.
+    if (!exited) {
+      const result = await runTreeTool(taskkillExe(), ["/PID", String(pid), "/T", "/F"], deadline);
+      if (!result || result.code === null) return false;
+      for (const line of result.output.split(/\r?\n/)) {
+        const match = /\bPID\s+(\d+)/i.exec(line);
+        if (match) reported.add(Number(match[1]));
+      }
+      if (result.code === 0) return true;
+    }
+    const survivors = await orphanedChildren(pid, deadline);
+    if (!survivors) return false;
+    for (const id of survivors) {
+      reported.add(id);
+      if (!await stop(id)) return false;
+    }
+    return true;
+  };
+  if (!await stop(child.pid, !isAlive(child))) return false;
+  while (isAlive(child) || ![...reported].every(pidGone)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return true;
+}
+
+/** Resolve true only after termination has been verified. */
+export function killProcessTree(child, { graceMs = 1500, signal = "SIGINT", hardMs = isWin() ? 15_000 : 5000 } = {}) {
+  const stopJob = workerJobs.get(child);
+  if (stopJob) return stopJob(hardMs);
+  if (!child?.pid) return Promise.resolve(true);
+  if (!Number.isSafeInteger(child.pid) || child.pid <= 0 || child.pid === process.pid) return Promise.resolve(false);
+  if (isWin()) return stopWindowsTree(child, Math.max(0, graceMs) + hardMs).catch(() => false);
+  return new Promise((resolve) => {
+    if (!isAlive(child)) return resolve(true);
     let done = false;
     const timers = [];
     const finish = (ok) => {
@@ -440,30 +730,9 @@ export function killProcessTree(child, { graceMs = 1500, signal = "SIGINT", hard
     };
     const force = () => {
       if (done || !isAlive(child)) return finish(true);
-      if (isWin() && child.pid) {
-        try {
-          const tk = spawn(taskkillExe(), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-          tk.on("error", () => { try { child.kill("SIGKILL"); } catch {} });
-          const guard = timer(() => { try { tk.kill(); } catch {} }, 4000);
-          tk.on("exit", () => {
-            clearTimeout(guard);
-            if (isAlive(child)) { try { child.kill("SIGKILL"); } catch {} }
-          });
-        } catch {
-          try { child.kill("SIGKILL"); } catch {}
-        }
-      } else {
-        try { child.kill("SIGKILL"); } catch {}
-      }
+      try { child.kill("SIGKILL"); } catch {}
     };
-    if (isWin()) {
-      try {
-        if (child.stdin && child.stdin.listenerCount("error") === 0) child.stdin.on("error", () => {});
-        child.stdin?.end();
-      } catch {}
-    } else {
-      try { child.kill(signal); } catch {}
-    }
+    try { child.kill(signal); } catch {}
     timer(force, Math.max(0, graceMs));
     timer(() => finish(!isAlive(child)), Math.max(0, graceMs) + hardMs);
   });
@@ -546,39 +815,46 @@ const FOREIGN_PROVIDER_ENV = Object.freeze([
   "OPENAI_API_KEY", "OPENAI_ORG_ID", "OPENAI_ORGANIZATION", "OPENAI_PROJECT",
   "DEEPSEEK_API_KEY", "HF_TOKEN", "HUGGINGFACE_API_KEY", "HUGGINGFACE_HUB_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACEHUB_API_TOKEN",
   "LOCAL_LLM_API_KEY",
-  "GEMINI_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY",
+  "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY",
   "CEREBRAS_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY", "PERPLEXITY_API_KEY", "COHERE_API_KEY",
 ]);
 
-function deleteEnvKey(env, key) {
-  if (!isWin()) {
-    delete env[key];
-    return;
-  }
-  const lower = key.toLowerCase();
-  for (const k of Object.keys(env)) {
-    if (k.toLowerCase() === lower) delete env[k];
-  }
+// Windows' process.env is case-insensitive but an object copy is not. Give
+// both the inherited and override keys one spelling before using either.
+function canonicalEnvKey(key) {
+  if (!isWin()) return key;
+  const upper = key.toUpperCase();
+  if (upper === "PROGRAMDATA") return "ProgramData";
+  if (upper === "SYSTEMROOT") return "SystemRoot";
+  if (upper === "COMSPEC") return "ComSpec";
+  return upper;
 }
 
 /**
  * Child environment. Preserves all OS/Windows vars (PATH, SystemRoot, APPDATA, USERPROFILE, etc.).
- * Claude children never inherit unrelated provider secrets; the swarm bridge credentials are only
- * present when explicitly supplied through extraEnv.
+ * Swarm bridge credentials are only present when explicitly supplied through extraEnv.
  */
 export function scopedChildEnv(harness, extraEnv = null) {
-  const env = { ...process.env };
-  deleteEnvKey(env, "SWARM_BRIDGE_SOCK");
-  deleteEnvKey(env, "SWARM_BRIDGE_TOKEN");
+  const env = Object.fromEntries(Object.entries(process.env).map(([k, v]) => [canonicalEnvKey(k), v]));
+  delete env.SWARM_BRIDGE_SOCK;
+  delete env.SWARM_BRIDGE_TOKEN;
   if (harness === "claude") {
-    for (const k of FOREIGN_PROVIDER_ENV) deleteEnvKey(env, k);
+    for (const key of FOREIGN_PROVIDER_ENV) delete env[key];
   }
   if (extraEnv && typeof extraEnv === "object") {
     for (const [k, v] of Object.entries(extraEnv)) {
       if (typeof k !== "string" || !k) continue;
-      deleteEnvKey(env, k);
-      if (v !== undefined && v !== null) env[k] = String(v);
+      const key = canonicalEnvKey(k);
+      if (v === undefined || v === null) delete env[key];
+      else env[key] = String(v);
     }
+  }
+  if (harness === "gemini") {
+    // Apply after the merge so a caller's extra provider env cannot reintroduce unrelated credentials.
+    for (const key of FOREIGN_PROVIDER_ENV) {
+      if (key !== "GEMINI_API_KEY" && key !== "GOOGLE_API_KEY") delete env[key];
+    }
+    for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_SYSTEM_MD"]) delete env[key];
   }
   return env;
 }

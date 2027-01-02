@@ -31,6 +31,7 @@ import {
   summarizeTelemetry,
 } from "./telemetry.mjs";
 import { PLUGIN_ROOT, PLUGIN_VERSION } from "./version.mjs";
+import { HARNESS_SCHEMA, MODEL_PROVIDER_SCHEMA } from "./worker-tools-manifest.mjs";
 import { captureGitSnapshot, captureGitSnapshotAsync } from "./worktree.mjs";
 
 export { PLUGIN_ROOT };
@@ -83,11 +84,12 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "codex_swarm",
-    "Manage swarm session, status, models, quota/concurrency, or delete.",
+    "Manage swarms, models and quotas.",
     {
       action: { type: "string", enum: ["title", "status", "models", "set_tier", "set_concurrency", "delete"] },
       swarmId: S, contextId: S, title: S, cwd: S, newSwarm: B,
-      defaultHarness: S, harness: S, defaultModel: S, defaultModelProvider: S, modelProvider: S,
+      defaultHarness: HARNESS_SCHEMA, harness: HARNESS_SCHEMA, defaultModel: S,
+      defaultModelProvider: MODEL_PROVIDER_SCHEMA, modelProvider: MODEL_PROVIDER_SCHEMA,
       defaultEffort: S, defaultPure: B, maxPeerWakes: I(1, 50),
       wakeupContext: WAKEUP_CONTEXT, maxTurnTokens: I(1), maxTurnDurationMs: I(1),
       tier: S, maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B, discard: B,
@@ -97,11 +99,11 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_worker_add",
-    "Spawn worker(s), task slices, or forks across harnesses.",
+    "Spawn workers. Set harness=gemini (CLI) or modelProvider=gemini (Codex).",
     {
       swarmId: S, contextId: S, name: S, brief: S, role: S, cwd: S,
-      harness: S, n: I(1, MAX_CONCURRENT_LIMIT), tasks: S, fork: S, channels: S,
-      workspace: S, sandbox: S, model: S, modelProvider: S, effort: S,
+      harness: HARNESS_SCHEMA, n: I(1, MAX_CONCURRENT_LIMIT), tasks: S, fork: S, channels: S,
+      workspace: S, sandbox: S, model: S, modelProvider: MODEL_PROVIDER_SCHEMA, effort: S,
       pure: B, allowSharedCheckout: B,
       wakeupContext: WAKEUP_CONTEXT, maxTurnTokens: I(1), maxTurnDurationMs: I(1),
     },
@@ -109,17 +111,17 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_worker_control",
-    "Switch model/provider, reset_thread, interrupt, or kill worker(s).",
+    "Control workers. Switch providers with resetThread.",
     {
       action: { type: "string", enum: ["model", "interrupt", "kill", "reset_thread"] },
-      swarmId: S, contextId: S, name: S, model: S, modelProvider: S, effort: S, reason: S,
+      swarmId: S, contextId: S, name: S, model: S, modelProvider: MODEL_PROVIDER_SCHEMA, effort: S, reason: S,
       resetThread: B, discard: B,
     },
     ["action", "name"]
   ),
   toolDef(
     "codex_swarm_ops",
-    "Channels, Git worktrees, or read-only Antigravity native federation.",
+    "Channels, worktrees and read-only native links.",
     {
       action: {
         type: "string",
@@ -143,7 +145,7 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_read_board",
-    "Read board posts oldest-first or live member status.",
+    "Read posts or member status.",
     {
       swarmId: S, contextId: S, since: I(0), beforeSeq: I(1), seqs: { type: "array", items: I(1) }, limit: I(1, 200), channel: S, status: B,
       compact: B, full: B, summary: B, maxPostChars: I(1), maxTotalBytes: I(1), offsetBytes: I(0), maxBytes: I(1),
@@ -151,7 +153,7 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_swarm_wait",
-    "Sleep until matching board post arrives after since.",
+    "Wait for posts after since.",
     {
       swarmId: S, contextId: S, since: I(0), mentions_only: B, timeoutSec: I(1, 145),
       compact: B, full: B, summary: B, maxPostChars: I(1), maxTotalBytes: I(1), offsetBytes: I(0), maxBytes: I(1),
@@ -160,7 +162,7 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_telemetry",
-    "Summarize telemetry, compact logs, or backfill turns.",
+    "Manage telemetry.",
     {
       action: { type: "string", enum: ["summary", "compact", "backfill"] },
       days: I(0, 365), dryRun: B, minBytes: I(1024), format: { type: "string", enum: ["text", "json"] },
@@ -168,7 +170,7 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_rules",
-    "Manage custom rules in rules/AGENTS.local.md.",
+    "Manage custom rules.",
     {
       action: { type: "string", enum: ["get", "add", "set", "remove", "reset"] },
       rule: S, title: S, scope: { type: "string", enum: ["coordinator", "worker"] },
@@ -178,7 +180,7 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_swarm_dashboard",
-    "Open Codex Swarm live dashboard.",
+    "Open live dashboard.",
     { swarmId: S, contextId: S, swarmLimit: I(1, 200) }, null,
     {
       title: "Codex Swarm",
@@ -199,7 +201,7 @@ export const TOOLS = [
   toolDef("app_worker_action", "Worker control action (app-only).", {
     swarmId: { type: "string", minLength: 1 },
     action: { type: "string", enum: ["kill", "model", "interrupt", "reset_thread"] },
-    name: S, model: { type: ["string", "null"] }, modelProvider: { type: ["string", "null"] },
+    name: S, model: { type: ["string", "null"] }, modelProvider: { ...MODEL_PROVIDER_SCHEMA, type: ["string", "null"] },
     effort: { type: ["string", "null"] }, discard: B, reason: S, resetThread: B,
   }, ["swarmId", "action", "name"], { _meta: APP_ONLY }),
   toolDef("app_set_tier", "Set quota tier (app-only).", { tier: QUOTA_TIER }, ["tier"], { _meta: APP_ONLY }),
@@ -275,6 +277,22 @@ function computeUsageSummary(members) {
   };
 }
 
+function providerStatus(p) {
+  return p.status || (!p.configured ? "no-token" : p.kind === "remote" ? "ready" : "opt-in");
+}
+
+function formatProviderStatus(p) {
+  const status = providerStatus(p);
+  const summary = `${p.id}:${status}`;
+  if (p.id !== "gemini") return summary;
+  const overrides = "CODEX_SWARM_GEMINI_BASE_URL or GEMINI_OPENAI_BASE_URL";
+  if (status === "invalid-url") return `${summary} (check ${overrides})`;
+  if (p.requiresResponsesGateway) {
+    return `${summary} (Google's default uses Chat Completions. Codex needs a Responses-compatible gateway via ${overrides}.)`;
+  }
+  return p.baseUrlOverridden ? `${summary} (custom endpoint, Responses support unverified)` : summary;
+}
+
 export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 60, ifNoneMatchRev = null } = {}) {
   const quotaTier = getQuotaTierConfig(runtime.dataDir);
   const maxConcurrentConfig = getMaxConcurrentConfig(runtime.dataDir, quotaTier);
@@ -294,10 +312,16 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
     ? `l:${nativeSwarm.head}:${nativeSwarm.liveCount}:${nativeSwarm.workingCount}:${nativeSwarm.pendingOutbox}:${nativeSwarm.inboundCursorSeq}`
     : `u:${nativeSwarm?.pendingOutbox || 0}`;
   const modelsRev = runtime.getModelsRev?.() ?? 0;
+  // A configuration change can invalidate a pending model selection without a board event.
+  // Only public status flags belong in a revision returned to the client.
+  const providers = runtime.getProviders();
+  const providerRev = providers.map((p) =>
+    `${p.id}=${providerStatus(p)}/${Number(!!p.baseUrlOverridden)}/${Number(!!p.requiresResponsesGateway)}`
+  ).join(",");
   const queueSig = slots.queued > 0 && Array.isArray(runtime.slots.waiters)
     ? runtime.slots.waiters.map((w) => w.reason || "").join(",")
     : "";
-  const stateRev = `v8:${globalRev}:${sessionRev}:${sel.selectionSource}:${session?.swarmId || "-"}:${sel.contextSwarmId || "-"}:${activeSwarmId || "-"}:${slots.active}/${slots.max}/${slots.queued}/${queueSig}:${quotaTier.id}:${maxConcurrent}:${limit}:${wtRev}:${nativeRev}/${nativeSig}:${modelsRev}:${stall ? `${stall.dormant ? 1 : 0}/${stall.alertCount}` : "-"}`;
+  const stateRev = `v8:${globalRev}:${sessionRev}:${sel.selectionSource}:${session?.swarmId || "-"}:${sel.contextSwarmId || "-"}:${activeSwarmId || "-"}:${slots.active}/${slots.max}/${slots.queued}/${queueSig}:${quotaTier.id}:${maxConcurrent}:${limit}:${wtRev}:${nativeRev}/${nativeSig}:${modelsRev}:${providerRev}:${stall ? `${stall.dormant ? 1 : 0}/${stall.alertCount}` : "-"}`;
 
   if (ifNoneMatchRev !== undefined && ifNoneMatchRev !== null && String(ifNoneMatchRev) === stateRev) {
     return {
@@ -363,7 +387,7 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
     quotaTier,
     quotaTiers: listQuotaTiers(),
     harnesses: runtime.getHarnesses(),
-    providers: runtime.getProviders(),
+    providers,
     fleet,
     recentAlerts: alerts,
     activeSwarmId,
@@ -675,7 +699,7 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
         ? Object.values(res.harnesses).map((h) => `${h.id}:${h.available ? "ready" : "missing"}`).join(", ")
         : "";
       const pSummary = Array.isArray(res.providers) && res.providers.length
-        ? res.providers.map((p) => `${p.id}:${p.configured ? (p.kind === "remote" ? "ready" : "opt-in") : "no-token"}`).join(", ")
+        ? res.providers.map(formatProviderStatus).join(", ")
         : "";
       const lines = [
         ...(hSummary ? [`Harnesses: ${hSummary}`] : []),

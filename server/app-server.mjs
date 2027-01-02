@@ -1,12 +1,15 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
-import { spawnResolved } from "./drivers/index.mjs";
-import { buildCodexPureProviderArgs, clampProviderEffort, listProviderPresets, normalizeProviderId, redactSecrets, resolveProviderEnv } from "./providers.mjs";
+import { finishWorkerJob, killProcessTree, scopedChildEnv, spawnResolved } from "./drivers/index.mjs";
+import {
+  buildCodexPureProviderArgs, clampProviderEffort, geminiRedactor, getProviderStatus,
+  listProviderPresets, matchesThreadProvider, normalizeProviderId, redactSecrets, resolveProviderEnv,
+} from "./providers.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
 
 const HOME = os.homedir();
@@ -126,11 +129,17 @@ export function resolveCodexBin({ fresh = false } = {}) {
 }
 
 /** Child env for codex processes, honoring an explicit CODEX_HOME and per-provider secret env (never logged). */
-export function codexChildEnv({ codexHome = null, providerEnv = null } = {}) {
-  return childEnv({
+export function codexChildEnv({ codexHome = null, providerEnv = null, modelProvider = null } = {}) {
+  const extra = {
     ...(codexHome ? { CODEX_HOME: codexHome } : {}),
     ...(providerEnv && typeof providerEnv === "object" ? providerEnv : {}),
-  });
+  };
+  if (normalizeProviderId(modelProvider) === "gemini" || extra.GEMINI_API_KEY || extra.GOOGLE_API_KEY) {
+    return scopedChildEnv("gemini", { PATH: childEnv().PATH, ...resolveProviderEnv("gemini").env, ...extra });
+  }
+  const env = childEnv(extra);
+  for (const key of Object.keys(env)) if (/^(?:GEMINI|GOOGLE)_API_KEY$/i.test(key)) delete env[key];
+  return env;
 }
 
 export function isRoutingGroupModel(model) {
@@ -253,6 +262,7 @@ function classifyTurnErrorInner(turnError) {
   let info = turnError && typeof turnError === "object" ? turnError.codexErrorInfo : null;
   if (info == null && turnError && typeof turnError === "object") info = turnError.rpcError?.data?.codexErrorInfo ?? null;
 
+  if (info === "safetyPolicy") return { retryable: false, kind: "policy_blocked", code: info, message };
   // Safety/cyber policy refusals are deterministic for a given thread: never retry, require reset_thread.
   if ((typeof info === "string" && POLICY_CODES.has(info)) ||
       (info && typeof info === "object" && Object.keys(info).some((k) => POLICY_CODES.has(k))) ||
@@ -304,7 +314,7 @@ export function resolveCodexEffort(effort, model, { codexHome, modelProvider = n
   if (!desired) return effort;
   const provider = normalizeProviderId(modelProvider);
   if (provider) {
-    // Custom providers (hf / ollama / lmstudio / local) bypass the local OpenAI catalog
+    // Custom providers bypass the local OpenAI catalog
     // so slug collisions can never convert "high" back to "max"; provider clamp applies LAST.
     return clampProviderEffort(desired, provider);
   }
@@ -327,11 +337,26 @@ export function resolveCodexEffort(effort, model, { codexHome, modelProvider = n
   return supported[0];
 }
 
+// An abort signal, a kill request and close() can all arrive together. Share
+// one tree stop and keep the handle available for retry if verification fails.
+function codexTreeStop(child) {
+  let pending;
+  return () => pending ??= killProcessTree(child, { signal: "SIGTERM" }).then((stopped) => {
+    if (stopped) return;
+    pending = null;
+    const error = new Error("Could not verify Codex process tree termination. Retry cleanup before reusing the workspace.");
+    error.code = "WORKER_TEARDOWN_FAILED";
+    throw error;
+  });
+}
+
 export function buildPureExecArgs({
-  cwd, sandbox = "read-only", model = null, effort = null, lastMessageFile, skipGitRepoCheck = false, addDirs = [],
+  cwd, sandbox = "read-only", model = null, effort = null, skipGitRepoCheck = false, addDirs = [],
   modelProvider = null, providerArgs = null, codexHome = null,
 }) {
-  const args = ["exec", ...PURE_CODEX_FLAGS, "--json", "-o", lastMessageFile, "-C", cwd];
+  // The final agent_message is already in JSONL. An output file would persist
+  // the original, unredacted response before we could filter it.
+  const args = ["exec", ...PURE_CODEX_FLAGS, "--json", "-C", cwd];
   // Provider config is passed as repeated `-c` TOML overrides (still honored under --ignore-user-config);
   // secrets are passed ONLY through the child env (env_key), never argv.
   const pArgs = Array.isArray(providerArgs) ? providerArgs : (modelProvider ? buildCodexPureProviderArgs(modelProvider) : []);
@@ -356,22 +381,23 @@ export function buildPureExecArgs({
  */
 export async function runPureExecTurn({
   codexBin = null, cwd, sandbox = "read-only", model = null, effort = null,
-  prompt, lastMessageFile, skipGitRepoCheck = false, addDirs = [], signal = null,
-  onEvent = null, modelProvider = null, codexHome = null, providerArgs = null, providerEnv = null,
+  prompt, skipGitRepoCheck = false, addDirs = [], signal = null,
+  onEvent = null, onSpawn = null, modelProvider = null, codexHome = null, providerArgs = null, providerEnv = null,
 }) {
   const bin = codexBin || resolveCodexBin();
   const provider = modelProvider ? normalizeProviderId(modelProvider) : null;
   const sentEffort = effort ? (provider ? clampProviderEffort(effort, provider) : effort) : null;
-  const args = buildPureExecArgs({ cwd, sandbox, model, effort: sentEffort, lastMessageFile, skipGitRepoCheck, addDirs, modelProvider: provider, providerArgs, codexHome });
+  const args = buildPureExecArgs({ cwd, sandbox, model, effort: sentEffort, skipGitRepoCheck, addDirs, modelProvider: provider, providerArgs, codexHome });
   const secretEnv = providerEnv || (provider ? resolveProviderEnv(provider).env : null);
-  fs.mkdirSync(path.dirname(lastMessageFile), { recursive: true });
-  fs.rmSync(lastMessageFile, { force: true });
+  const env = codexChildEnv({ codexHome: codexHome || process.env.CODEX_HOME || null, providerEnv: secretEnv, modelProvider: provider });
+  const scrub = geminiRedactor(env);
+  const diagnostics = scrub.stream();
 
   return new Promise((resolve) => {
     let child;
     try {
       child = spawnResolved(bin, args, {
-        cwd, env: codexChildEnv({ codexHome: codexHome || process.env.CODEX_HOME || null, providerEnv: secretEnv }),
+        cwd, env, windowsJob: true,
         stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
       });
     } catch (err) {
@@ -395,16 +421,14 @@ export async function runPureExecTurn({
     let errors = [];
     let aborted = false;
 
+    const stop = codexTreeStop(child);
+    onSpawn?.(stop);
+    let stopping = null;
     const onAbort = () => {
       aborted = true;
-      try { child.kill("SIGTERM"); } catch {}
-      if (IS_WIN && child.pid) {
-        const t = setTimeout(() => {
-          if (child.exitCode !== null || child.signalCode !== null) return;
-          try { spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {}); } catch {}
-        }, 1_500);
-        t.unref?.();
-      }
+      stopping = stop();
+      stopping.catch((error) => resolve({ status: "failed", error, threadId, usage, progressItems,
+        finalAnswer: "", postedDuringTurn: false, sentEffort, observedEffort: null }));
     };
     if (signal?.aborted) onAbort();
     else signal?.addEventListener("abort", onAbort, { once: true });
@@ -413,7 +437,7 @@ export async function runPureExecTurn({
       const trimmed = line.trim();
       if (!trimmed) return;
       let ev;
-      try { ev = JSON.parse(trimmed); } catch { return; }
+      try { ev = JSON.parse(trimmed, provider === "gemini" ? (_k, v) => scrub(v) : undefined); } catch { return; }
       if (!ev?.type) return;
       if (ev.type === "thread.started" && ev.thread_id) {
         threadId = ev.thread_id;
@@ -475,20 +499,27 @@ export async function runPureExecTurn({
       pending = lines.pop();
       for (const line of lines) consumeLine(line);
     });
+    child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
-      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4096);
+      stderrTail = (stderrTail + diagnostics.push(chunk)).slice(-4096);
     });
     child.stdin.on("error", () => {});
     child.stdin.end(prompt);
 
     let spawnErr = null;
     child.on("error", (err) => { spawnErr = err; });
-    child.once("close", (code, sig) => {
+    child.once("close", async (code, sig) => {
       signal?.removeEventListener("abort", onAbort);
+      if (stopping) {
+        try { await stopping; } catch { return; } // onAbort has already reported the failure.
+      } else if (!await finishWorkerJob(child)) {
+        const error = { code: "WORKER_TEARDOWN_FAILED", message: "Could not verify pure Codex process tree termination." };
+        return resolve({ status: "failed", error, threadId, usage, progressItems, finalAnswer: "", postedDuringTurn: false, sentEffort });
+      }
       pending += decoder.end();
       if (pending.trim()) consumeLine(pending);
-      const fileOut = fs.existsSync(lastMessageFile) ? fs.readFileSync(lastMessageFile, "utf8") : "";
-      const answer = finalAnswer || fileOut.trim() || lastAgentText;
+      stderrTail += diagnostics.flush();
+      const answer = scrub(finalAnswer || lastAgentText);
       if (aborted || sig) {
         return resolve({ status: "interrupted", error: null, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false, sentEffort, observedEffort: null });
       }
@@ -499,9 +530,25 @@ export async function runPureExecTurn({
       const errMsg = spawnErr?.message || terminalError || errors.at(-1) ||
         cleanDiagnosticText(stderrTail).split(/\r?\n/).at(-1) ||
         `Pure codex exec exited with code ${code ?? -1}`;
-      resolve({ status: "failed", error: { message: errMsg, ...(terminalErrorInfo ? { codexErrorInfo: terminalErrorInfo } : {}) }, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false, sentEffort, observedEffort: null });
+      resolve({ status: "failed", error: { message: scrub(errMsg), ...(terminalErrorInfo ? { codexErrorInfo: terminalErrorInfo } : {}) }, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false, sentEffort, observedEffort: null });
     });
   });
+}
+
+// Custom-provider ownership must be asserted by the server in both places.
+// Never fill a missing field from the request or trust a normalized wrapper
+// that disagrees with its underlying RPC response.
+export function assertThreadProvider(requested, result) {
+  const raw = result?.raw ?? result;
+  const reports = [result?.modelProvider, raw?.modelProvider, raw?.thread?.modelProvider];
+  if (result !== raw && result?.thread) reports.push(result.thread.modelProvider);
+  const custom = normalizeProviderId(requested);
+  if (reports.some((reported) => (custom && typeof reported !== "string") || !matchesThreadProvider(requested, reported))) {
+    throw new Error("Codex returned a different model provider or omitted provider ownership for the thread.");
+  }
+  if (raw?.thread?.id && result?.threadId && raw.thread.id !== result.threadId) {
+    throw new Error("Codex returned conflicting thread identifiers.");
+  }
 }
 
 export class AppServerClient extends EventEmitter {
@@ -514,63 +561,81 @@ export class AppServerClient extends EventEmitter {
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
     // Optional () => env object merged into the app-server child env at each spawn (provider secrets; never logged).
     this.envProvider = typeof opts.envProvider === "function" ? opts.envProvider : null;
+    this._gemini = normalizeProviderId(opts.modelProvider) === "gemini";
     this.procGeneration = 0;
     this._extraEnv = {}; this._spawnEnvKeys = new Map(); this._modelCache = new Map();
     this.proc = null; this._rl = null; this.ready = false;
-    this.loadedThreads = new Set(); this.stderrTail = [];
+    this.loadedThreads = new Set(); this._threadOwnership = new Map(); this.stderrTail = [];
     this._starting = null; this._closed = false; this._nextId = 1; this._pending = new Map();
+    this._retiring = new Map();
   }
 
   _detachProc(proc = this.proc) {
     if (proc && this.proc !== proc) return null;
     const prev = { proc: this.proc, rl: this._rl };
-    this.proc = null; this._rl = null; this.ready = false; this.loadedThreads.clear();
+    this.proc = null; this._rl = null; this.ready = false; this.loadedThreads.clear(); this._threadOwnership.clear();
     return prev;
   }
 
-  _cleanupProc(proc, rl) {
+  async _cleanupProc(proc, rl) {
     try { rl?.close(); } catch {}
-    try { proc?.stdin?.end(); proc?.kill("SIGTERM"); } catch {}
-    if (IS_WIN && proc?.pid && proc.exitCode === null) {
-      // Tear down the whole process tree (codex spawns shells/sandbox helpers) without flashing consoles.
-      try { spawn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {}); } catch {}
-    }
+    if (!proc) return;
+    let stop = this._retiring.get(proc);
+    if (!stop) this._retiring.set(proc, stop = codexTreeStop(proc));
+    await stop();
+    this._retiring.delete(proc);
     try { proc?.stdout?.destroy?.(); proc?.stderr?.destroy?.(); proc?.unref?.(); } catch {}
   }
 
+  async finishTeardown() {
+    await Promise.all([...this._retiring.keys()].map((proc) => this._cleanupProc(proc)));
+  }
+
   _secretEnv() {
+    if (this._gemini) return { ...resolveProviderEnv("gemini").env, ...this._extraEnv };
     let provided = {};
     try { provided = this.envProvider ? (this.envProvider() || {}) : {}; } catch { provided = {}; }
     return { ...provided, ...this._extraEnv };
+  }
+
+  acceptsProvider(modelProvider) {
+    return this._gemini === (normalizeProviderId(modelProvider) === "gemini");
   }
 
   /**
    * Ensure the persistent app-server child env contains the given provider env (e.g. HF_TOKEN).
    * If the running process lacks it, it is recycled when `canRestart` (no live Codex turns), else throws.
    */
-  async ensureEnv(env = {}, { canRestart = false } = {}) {
+  async ensureEnv(env = {}, { canRestart = false, modelProvider = undefined } = {}) {
+    const gemini = modelProvider === undefined
+      ? this._gemini || Boolean(env?.GEMINI_API_KEY || env?.GOOGLE_API_KEY)
+      : normalizeProviderId(modelProvider) === "gemini";
     const entries = Object.entries(env || {}).filter(([k, v]) => k && typeof v === "string" && v);
-    if (!entries.length) return { restarted: false };
-    for (const [k, v] of entries) this._extraEnv[k] = v;
+    if (!entries.length && !gemini && !this._gemini) return { restarted: false };
     if (this._starting) await this._starting.catch(() => {});
-    if (!this.proc) return { restarted: false };
-    const stale = entries.some(([k, v]) => this._spawnEnvKeys.get(k) !== v);
-    if (!stale) return { restarted: false };
-    if (!canRestart) {
-      const err = new Error(`codex app-server was started before provider credentials (${entries.map(([k]) => k).join(", ")}) were available; retry once other Codex workers are idle.`);
+    const stale = this.proc && (gemini !== this._gemini
+      || entries.some(([k, v]) => this._spawnEnvKeys.get(k) !== v)
+      || (gemini && !entries.length && this._spawnEnvKeys.has("GEMINI_API_KEY")));
+    if (stale && !canRestart) {
+      const err = new Error("Codex app-server provider credentials changed. Retry once other Codex workers are idle.");
       err.code = "PROVIDER_ENV_STALE";
       throw err;
     }
+    if (gemini || this._gemini) this._extraEnv = {};
+    this._gemini = gemini;
+    for (const [k, v] of entries) this._extraEnv[k] = v;
+    if (!stale) return { restarted: false };
     const prev = this._detachProc();
     this._modelCache.clear();
-    if (prev) this._cleanupProc(prev.proc, prev.rl);
     for (const p of this._pending.values()) p.reject(new Error("codex app-server recycled for provider credentials"));
     this._pending.clear();
+    if (prev) await this._cleanupProc(prev.proc, prev.rl);
     return { restarted: true };
   }
 
   async ensureReady() {
     if (this._closed) throw new Error("AppServerClient is closed");
+    if (this._retiring.size) await this.finishTeardown();
     if (this.ready && this.proc) return;
     if (this._starting) return this._starting;
     this._starting = (async () => {
@@ -590,9 +655,12 @@ export class AppServerClient extends EventEmitter {
     const args = ["app-server", "--stdio", ...(disableApps ? ["--disable", "apps"] : [])];
     const secretEnv = this._secretEnv();
     const gen = ++this.procGeneration;
+    const env = codexChildEnv({ codexHome: this.codexHome || null, providerEnv: secretEnv, modelProvider: this._gemini ? "gemini" : null });
+    const scrub = geminiRedactor(env);
+    const reviver = this._gemini ? (_k, v) => scrub(v) : undefined;
     const proc = spawnResolved(this.codexBin || resolveCodexBin(), args, {
-      stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
-      env: codexChildEnv({ codexHome: this.codexHome || null, providerEnv: secretEnv }),
+      stdio: ["pipe", "pipe", "pipe"], windowsHide: true, windowsJob: true,
+      env,
     });
     this._spawnEnvKeys = new Map(Object.entries(secretEnv).filter(([, v]) => typeof v === "string"));
     const rl = readline.createInterface({ input: proc.stdout });
@@ -600,21 +668,63 @@ export class AppServerClient extends EventEmitter {
     this._rl = rl;
     this.stderrTail = [];
     proc.stdin.on("error", () => {});
-    proc.stderr.setEncoding("utf8");
-    proc.stderr.on("data", (chunk) => {
-      for (const line of chunk.split(/\r?\n/)) {
+    const diagnostics = scrub.stream();
+    const appendDiagnostic = (text) => {
+      if (this.proc !== proc) return;
+      for (const line of text.split(/\r?\n/)) {
         if (line.trim()) { this.stderrTail.push(line.trim()); if (this.stderrTail.length > 30) this.stderrTail.shift(); }
       }
+    };
+    proc.stderr.setEncoding("utf8");
+    proc.stderr.on("data", (chunk) => appendDiagnostic(diagnostics.push(chunk)));
+    proc.stderr.on("end", () => appendDiagnostic(diagnostics.flush()));
+    const deltaStreams = new Map();
+    const finishDelta = (id) => {
+      const pending = deltaStreams.get(id);
+      if (!pending) return;
+      deltaStreams.delete(id);
+      const delta = pending.stream.flush();
+      if (delta) this._handleMessage({ method: "item/agentMessage/delta", params: { ...pending.ref, delta } }, gen);
+    };
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      try {
+        const msg = JSON.parse(line, reviver);
+        const p = msg?.params;
+        if (reviver && p?.threadId) {
+          if (msg.method === "item/agentMessage/delta" && typeof p.delta === "string") {
+            const id = JSON.stringify([p.threadId, p.itemId]);
+            let pending = deltaStreams.get(id);
+            if (!pending) {
+              const ref = { threadId: p.threadId, turnId: p.turnId, itemId: p.itemId };
+              deltaStreams.set(id, pending = { ref, stream: scrub.stream() });
+            }
+            p.delta = pending.stream.push(p.delta);
+            if (!p.delta) return;
+          } else if (msg.method === "item/completed") {
+            finishDelta(JSON.stringify([p.threadId, p.itemId || p.item?.id]));
+          } else if (msg.method === "turn/completed") {
+            const turnId = p.turn?.id || p.turnId;
+            for (const [id, { ref }] of deltaStreams) {
+              if (ref.threadId === p.threadId && (!turnId || !ref.turnId || ref.turnId === turnId)) finishDelta(id);
+            }
+          }
+        }
+        this._handleMessage(msg, gen);
+      } catch {}
     });
-    rl.on("line", (line) => { if (line.trim()) { try { this._handleMessage(JSON.parse(line), gen); } catch {} } });
-    const onDisconnect = (reason) => {
+    const onDisconnect = async (reason) => {
       if (!this._detachProc(proc)) return;
-      try { rl.close(); } catch {}
-      const tail = this.stderrTail.slice(-3).join(" | ");
-      const err = new Error(`codex app-server exited (${reason})${tail ? `: ${tail}` : ""}`);
-      for (const p of this._pending.values()) p.reject(err);
+      const pending = [...this._pending.values()];
       this._pending.clear();
-      if (!this._closed) this.emit("exit", { reason, stderrTail: [...this.stderrTail], procGeneration: gen });
+      const stderrTail = [...this.stderrTail];
+      const tail = stderrTail.slice(-3).join(" | ");
+      let teardownError;
+      try { await this._cleanupProc(proc, rl); }
+      catch (error) { teardownError = error; }
+      const err = teardownError || new Error(`codex app-server exited (${reason})${tail ? `: ${tail}` : ""}`);
+      for (const p of pending) p.reject(err);
+      if (!this._closed) this.emit("exit", { reason, stderrTail, procGeneration: gen, teardownError });
     };
     proc.on("error", (err) => onDisconnect(err.message));
     proc.on("exit", (code, signal) => onDisconnect(signal ? `signal=${signal}` : `code=${code}`));
@@ -627,8 +737,7 @@ export class AppServerClient extends EventEmitter {
       this._send({ jsonrpc: "2.0", method: "initialized", params: {} });
       this.ready = true;
     } catch (err) {
-      this._detachProc(proc);
-      this._cleanupProc(proc, rl);
+      if (this._detachProc(proc)) await this._cleanupProc(proc, rl);
       throw err;
     }
   }
@@ -642,7 +751,11 @@ export class AppServerClient extends EventEmitter {
     if (this._closed) return Promise.reject(new Error("AppServerClient is closed"));
     const id = this._nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this._pending.delete(id); reject(new Error(`RPC timeout (${timeoutMs}ms) on ${method}`)); }, timeoutMs);
+      const timer = setTimeout(() => {
+        // Disconnect takes ownership of pending requests until it has
+        // verified process-tree shutdown. A timer cannot settle them early.
+        if (this._pending.delete(id)) reject(new Error(`RPC timeout (${timeoutMs}ms) on ${method}`));
+      }, timeoutMs);
       this._pending.set(id, { method, resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
       if (!this._send({ jsonrpc: "2.0", id, method, params })) {
         clearTimeout(timer);
@@ -686,13 +799,18 @@ export class AppServerClient extends EventEmitter {
     }
   }
 
-  async request(method, params = {}, timeoutMs = this.requestTimeoutMs) {
+  async request(method, params = {}, timeoutMs = this.requestTimeoutMs, beforeSend = null) {
     await this.ensureReady();
+    beforeSend?.();
     return this._rawRequest(method, params, timeoutMs);
   }
 
   async _openThread(method, params, { optionalKeys = [] } = {}) {
     const clean = omitEmpty(params);
+    if (normalizeProviderId(clean.modelProvider) === "gemini") {
+      clean.modelProvider = "gemini";
+      if (!this._gemini) await this.ensureEnv(resolveProviderEnv("gemini").env, { modelProvider: "gemini", canRestart: !this.loadedThreads.size });
+    }
     let res;
     try {
       res = await this.request(method, clean);
@@ -704,10 +822,26 @@ export class AppServerClient extends EventEmitter {
       for (const k of present) delete clean[k];
       res = await this.request(method, clean);
     }
-    const threadId = res.thread?.id || res.threadId;
+    const threadId = res?.thread?.id || res?.threadId;
+    const modelProvider = res?.modelProvider ?? res?.thread?.modelProvider ?? null;
+    try {
+      assertThreadProvider(params.modelProvider, { modelProvider: res?.modelProvider, thread: res?.thread, threadId: res?.threadId });
+      if (!this.acceptsProvider(modelProvider)) throw new Error("Codex returned a thread for a different provider client.");
+      if (!threadId || (method === "thread/resume" && params.threadId !== threadId)
+          || (method === "thread/fork" && params.threadId === threadId)) {
+        throw new Error("Codex did not return the expected worker thread.");
+      }
+    } catch (error) {
+      if (method === "thread/resume") {
+        this.loadedThreads.delete(params.threadId);
+        this._threadOwnership.delete(params.threadId);
+      }
+      throw error;
+    }
     this.loadedThreads.add(threadId);
+    this._threadOwnership.set(threadId, { modelProvider, thread: { id: threadId, modelProvider: res.thread?.modelProvider } });
     return {
-      threadId, model: res.model || params.model || null, modelProvider: res.modelProvider || params.modelProvider || null,
+      threadId, model: res.model || params.model || null, modelProvider,
       reasoningEffort: res.reasoningEffort ?? null, sandbox: res.sandbox, procGeneration: this.procGeneration, raw: res,
     };
   }
@@ -721,7 +855,11 @@ export class AppServerClient extends EventEmitter {
     }, { optionalKeys: ["excludeTurns"] });
   }
   async resumeThread({ threadId, cwd = null, sandbox = null, model = null, modelProvider = null, config = null, developerInstructions = null, approvalPolicy = "never", forceModelSwap = false, excludeTurns = true }) {
-    if (this.loadedThreads.has(threadId) && !forceModelSwap) return { threadId, reused: true, procGeneration: this.procGeneration };
+    if (this.loadedThreads.has(threadId) && !forceModelSwap) {
+      const ownership = this._threadOwnership.get(threadId);
+      assertThreadProvider(modelProvider, ownership);
+      return { threadId, ...ownership, reused: true, procGeneration: this.procGeneration };
+    }
     return {
       ...(await this._openThread("thread/resume", {
         threadId, cwd, sandbox, model, modelProvider, config, developerInstructions, approvalPolicy, ...(excludeTurns ? { excludeTurns: true } : {}),
@@ -731,15 +869,27 @@ export class AppServerClient extends EventEmitter {
   }
   async deleteThread(threadId) {
     const res = await this.request("thread/delete", { threadId }, 15_000);
+    if (res === false || res?.success === false || res?.deleted === false) {
+      throw new Error("Codex thread deletion could not be verified.");
+    }
     this.loadedThreads.delete(threadId);
+    this._threadOwnership.delete(threadId);
     return res;
   }
   async startTurn({ threadId, text, input = null, model = null, modelProvider = null, effort = null, sandboxPolicy = null, approvalPolicy = null }) {
     const provider = normalizeProviderId(modelProvider);
+    const ownership = this._threadOwnership.get(threadId);
+    assertThreadProvider(provider, ownership);
     const resolvedEffort = effort
       ? resolveCodexEffort(effort, model, { codexHome: this.codexHome, modelProvider: provider })
       : effort;
-    const res = await this.request("turn/start", omitEmpty({ threadId, input: input || [{ type: "text", text }], model, effort: resolvedEffort, sandboxPolicy, approvalPolicy }));
+    const params = omitEmpty({ threadId, input: input || [{ type: "text", text }], model, effort: resolvedEffort, sandboxPolicy, approvalPolicy });
+    const res = await this.request("turn/start", params, this.requestTimeoutMs, () => {
+      // ensureReady can reconnect between validation and sending the prompt.
+      if (this._threadOwnership.get(threadId) !== ownership || !this.acceptsProvider(provider)) {
+        throw new Error("Codex thread ownership changed before turn/start. Resume the thread before retrying.");
+      }
+    });
     return {
       turnId: res.turn?.id,
       turn: res.turn,
@@ -799,10 +949,8 @@ export class AppServerClient extends EventEmitter {
       }
     } catch { /* fall back to local catalog */ }
     if (includePresets) {
-      // Include provider presets only when that provider is usable (e.g. HF token present).
-      let hfReady = false;
-      try { hfReady = resolveProviderEnv("hf").tokenPresent; } catch {}
-      if (hfReady) for (const p of presetRows()) if (!bySlug.has(p.slug)) bySlug.set(p.slug, p);
+      const ready = new Set(getProviderStatus().filter((p) => p.configured).map((p) => p.id));
+      for (const p of presetRows()) if (ready.has(p.modelProvider) && !bySlug.has(p.slug)) bySlug.set(p.slug, p);
     }
     let rateLimits = null;
     let quotaNote = null;
@@ -814,26 +962,14 @@ export class AppServerClient extends EventEmitter {
     return { defaultModel: local.defaultModel, models: [...bySlug.values()], rateLimits, quotaNote };
   }
 
-  async close() {
-    this._closed = true;
+  async close({ permanent = true } = {}) {
+    if (permanent) this._closed = true;
     const prev = this._detachProc();
     this._modelCache.clear();
+    this._extraEnv = {};
+    this._spawnEnvKeys.clear();
     for (const p of this._pending.values()) p.reject(new Error("AppServerClient closed"));
     this._pending.clear();
-    if (prev?.proc) {
-      const exited = prev.proc.exitCode !== null || prev.proc.signalCode !== null
-        ? Promise.resolve()
-        : new Promise((resolve) => {
-            const done = () => { clearTimeout(t); resolve(); };
-            const t = setTimeout(done, 500);
-            t.unref?.();
-            prev.proc.once("exit", done);
-            prev.proc.once("close", done);
-          });
-      this._cleanupProc(prev.proc, prev.rl);
-      await exited;
-    } else if (prev) {
-      this._cleanupProc(prev.proc, prev.rl);
-    }
+    await Promise.all([this.finishTeardown(), prev && this._cleanupProc(prev.proc, prev.rl)]);
   }
 }
