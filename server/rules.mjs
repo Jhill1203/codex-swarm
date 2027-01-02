@@ -469,3 +469,46 @@ export function resetCustomRules(opts = {}) {
   fs.rmSync(filePath, { force: true });
   return { ...getCustomRules(opts), reset: true };
 }
+
+/**
+ * Formats a compact, single-pass summary of a custom rules result (path, status, byte counts,
+ * per-section counts, and bullet titles/lines) without duplicating full content/body/workerRules.
+ */
+export function formatRulesSummary(rulesResult, { maxItems = 40, maxItemChars = 160 } = {}) {
+  const res = rulesResult && typeof rulesResult === "object" ? rulesResult : {};
+  const items = Array.isArray(res.items) ? res.items : [];
+  const status = res.exists ? "active" : "not configured";
+  const bytes = Number(res.bytes) || 0;
+  const maxBytes = Number(res.maxBytes) || MAX_RULES_BYTES;
+  const coordCount = items.filter((it) => it?.section !== "worker").length;
+  const workerCount = items.length - coordCount;
+  const countLabel = items.length
+    ? `, ${items.length} rule(s) (${coordCount} coordinator, ${workerCount} worker)`
+    : "";
+  const lines = [
+    `Custom rules: ${res.path || "(unset)"} (${status}, ${bytes}/${maxBytes} bytes${countLabel})`,
+  ];
+  const shown = items.slice(0, Math.max(0, Number(maxItems) || 40));
+  for (const it of shown) {
+    const raw = String(it?.text ?? "").replace(/\s+/g, " ").trim();
+    const limit = Math.max(20, Number(maxItemChars) || 160);
+    const short = raw.length > limit ? `${raw.slice(0, limit - 1)}…` : raw;
+    lines.push(`  ${it.index}. [${it.section || "coordinator"}] ${short}`);
+  }
+  if (items.length > shown.length) {
+    lines.push(`  … (+${items.length - shown.length} more rule(s))`);
+  }
+  if (typeof res.workerRules === "string" && res.workerRules) {
+    const wLines = res.workerRules.split("\n").length;
+    const wBytes = Buffer.byteLength(res.workerRules, "utf8");
+    const wMax = Number(res.maxWorkerRulesBytes) || MAX_WORKER_RULES_BYTES;
+    const trunc = res.workerRulesTruncated ? ` (truncated from ${res.workerRulesOriginalBytes} bytes)` : "";
+    lines.push(`Worker rules: ${wLines} line(s), ${wBytes}/${wMax} bytes${trunc}`);
+  }
+  if (!items.length && typeof res.body === "string" && res.body.trim()) {
+    const flat = res.body.trim().replace(/\s+/g, " ");
+    const preview = flat.length > 240 ? `${flat.slice(0, 239)}…` : flat;
+    lines.push(`Body preview: ${preview}`);
+  }
+  return lines.join("\n");
+}

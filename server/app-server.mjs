@@ -6,7 +6,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import { spawnResolved } from "./drivers/index.mjs";
-import { buildCodexPureProviderArgs, listProviderPresets, normalizeProviderId, redactSecrets, resolveProviderEnv } from "./providers.mjs";
+import { buildCodexPureProviderArgs, clampProviderEffort, listProviderPresets, normalizeProviderId, redactSecrets, resolveProviderEnv } from "./providers.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
 
 const HOME = os.homedir();
@@ -299,9 +299,15 @@ export function toSandboxPolicy(sandboxMode, cwd = null) {
   return { type: "readOnly", networkAccess: false };
 }
 
-export function resolveCodexEffort(effort, model, { codexHome } = {}) {
+export function resolveCodexEffort(effort, model, { codexHome, modelProvider = null } = {}) {
   const desired = typeof effort === "string" ? effort.trim().toLowerCase() : "";
   if (!desired) return effort;
+  const provider = normalizeProviderId(modelProvider);
+  if (provider) {
+    // Custom providers (hf / ollama / lmstudio / local) bypass the local OpenAI catalog
+    // so slug collisions can never convert "high" back to "max"; provider clamp applies LAST.
+    return clampProviderEffort(desired, provider);
+  }
   const { defaultModel, models } = listLocalModels({ codexHome });
   const target = model || defaultModel;
   const rec = target ? models.find((m) => m.slug === target || m.slug.toLowerCase() === String(target).toLowerCase()) : null;
@@ -323,7 +329,7 @@ export function resolveCodexEffort(effort, model, { codexHome } = {}) {
 
 export function buildPureExecArgs({
   cwd, sandbox = "read-only", model = null, effort = null, lastMessageFile, skipGitRepoCheck = false, addDirs = [],
-  modelProvider = null, providerArgs = null,
+  modelProvider = null, providerArgs = null, codexHome = null,
 }) {
   const args = ["exec", ...PURE_CODEX_FLAGS, "--json", "-o", lastMessageFile, "-C", cwd];
   // Provider config is passed as repeated `-c` TOML overrides (still honored under --ignore-user-config);
@@ -332,7 +338,9 @@ export function buildPureExecArgs({
   args.push(...pArgs);
   if (sandbox) args.push("-s", sandbox);
   if (model) args.push("-m", model);
-  if (effort) args.push("-c", `model_reasoning_effort=${effort}`);
+  const provider = normalizeProviderId(modelProvider);
+  const resolvedEffort = effort ? (provider ? clampProviderEffort(effort, provider) : effort) : effort;
+  if (resolvedEffort) args.push("-c", `model_reasoning_effort=${resolvedEffort}`);
   for (const d of Array.isArray(addDirs) ? addDirs : []) {
     if (d) args.push("--add-dir", d);
   }
@@ -353,7 +361,8 @@ export async function runPureExecTurn({
 }) {
   const bin = codexBin || resolveCodexBin();
   const provider = modelProvider ? normalizeProviderId(modelProvider) : null;
-  const args = buildPureExecArgs({ cwd, sandbox, model, effort, lastMessageFile, skipGitRepoCheck, addDirs, modelProvider: provider, providerArgs });
+  const sentEffort = effort ? (provider ? clampProviderEffort(effort, provider) : effort) : null;
+  const args = buildPureExecArgs({ cwd, sandbox, model, effort: sentEffort, lastMessageFile, skipGitRepoCheck, addDirs, modelProvider: provider, providerArgs, codexHome });
   const secretEnv = providerEnv || (provider ? resolveProviderEnv(provider).env : null);
   fs.mkdirSync(path.dirname(lastMessageFile), { recursive: true });
   fs.rmSync(lastMessageFile, { force: true });
@@ -370,6 +379,7 @@ export async function runPureExecTurn({
         status: "failed",
         error: { message: err?.message || String(err), ...(err?.code ? { code: err.code } : {}) },
         threadId: null, usage: null, progressItems: 0, finalAnswer: "", postedDuringTurn: false,
+        sentEffort, observedEffort: null,
       });
     }
     const decoder = new StringDecoder("utf8");
@@ -408,16 +418,19 @@ export async function runPureExecTurn({
       if (ev.type === "thread.started" && ev.thread_id) {
         threadId = ev.thread_id;
         onEvent?.({ type: "threadStarted", threadId });
+      } else if (ev.type === "turn.started") {
+        onEvent?.({ type: "turnStarted", threadId });
       } else if (ev.type === "turn.completed") {
         if (ev.usage) {
           usage = {
             inputTokens: Number(ev.usage.input_tokens || 0),
             cachedInputTokens: Number(ev.usage.cached_input_tokens || 0),
+            cacheCreationTokens: Number(ev.usage.cache_creation_input_tokens ?? ev.usage.cache_creation_tokens ?? 0),
             outputTokens: Number(ev.usage.output_tokens || 0),
             reasoningOutputTokens: Number(ev.usage.reasoning_output_tokens || 0),
             totalTokens: Number(ev.usage.input_tokens || 0) + Number(ev.usage.output_tokens || 0),
           };
-          onEvent?.({ type: "usage", usage });
+          onEvent?.({ type: "usage", usage, terminal: true });
         }
       } else if (ev.type === "turn.failed") {
         const msg = ev.error?.message || (typeof ev.error === "string" ? ev.error : ev.message) || "Turn failed";
@@ -477,16 +490,16 @@ export async function runPureExecTurn({
       const fileOut = fs.existsSync(lastMessageFile) ? fs.readFileSync(lastMessageFile, "utf8") : "";
       const answer = finalAnswer || fileOut.trim() || lastAgentText;
       if (aborted || sig) {
-        return resolve({ status: "interrupted", error: null, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false });
+        return resolve({ status: "interrupted", error: null, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false, sentEffort, observedEffort: null });
       }
       const ok = !spawnErr && code === 0 && !terminalError && Boolean(answer.trim());
       if (ok) {
-        return resolve({ status: "completed", error: null, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false });
+        return resolve({ status: "completed", error: null, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false, sentEffort, observedEffort: null });
       }
       const errMsg = spawnErr?.message || terminalError || errors.at(-1) ||
         cleanDiagnosticText(stderrTail).split(/\r?\n/).at(-1) ||
         `Pure codex exec exited with code ${code ?? -1}`;
-      resolve({ status: "failed", error: { message: errMsg, ...(terminalErrorInfo ? { codexErrorInfo: terminalErrorInfo } : {}) }, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false });
+      resolve({ status: "failed", error: { message: errMsg, ...(terminalErrorInfo ? { codexErrorInfo: terminalErrorInfo } : {}) }, threadId, usage, progressItems, finalAnswer: answer, postedDuringTurn: false, sentEffort, observedEffort: null });
     });
   });
 }
@@ -721,10 +734,18 @@ export class AppServerClient extends EventEmitter {
     this.loadedThreads.delete(threadId);
     return res;
   }
-  async startTurn({ threadId, text, input = null, model = null, effort = null, sandboxPolicy = null, approvalPolicy = null }) {
-    const resolvedEffort = effort ? resolveCodexEffort(effort, model, { codexHome: this.codexHome }) : effort;
+  async startTurn({ threadId, text, input = null, model = null, modelProvider = null, effort = null, sandboxPolicy = null, approvalPolicy = null }) {
+    const provider = normalizeProviderId(modelProvider);
+    const resolvedEffort = effort
+      ? resolveCodexEffort(effort, model, { codexHome: this.codexHome, modelProvider: provider })
+      : effort;
     const res = await this.request("turn/start", omitEmpty({ threadId, input: input || [{ type: "text", text }], model, effort: resolvedEffort, sandboxPolicy, approvalPolicy }));
-    return { turnId: res.turn?.id, turn: res.turn };
+    return {
+      turnId: res.turn?.id,
+      turn: res.turn,
+      sentEffort: resolvedEffort ?? null,
+      observedEffort: res.turn?.effort ?? res.turn?.reasoningEffort ?? res.effort ?? res.reasoningEffort ?? null,
+    };
   }
   steerTurn({ threadId, expectedTurnId, text, input = null }) {
     return this.request("turn/steer", { threadId, expectedTurnId, input: input || [{ type: "text", text }] });

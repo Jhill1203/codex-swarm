@@ -7,11 +7,11 @@ import path from "node:path";
 export const HARNESSES = Object.freeze(["codex", "claude", "pi", "omp", "dsh"]);
 
 export const HARNESS_META = Object.freeze({
-  codex: { id: "codex", label: "Codex", bin: "codex", envBin: "CODEX_BIN" },
-  claude: { id: "claude", label: "Claude", bin: "claude", envBin: "CLAUDE_BIN" },
-  pi: { id: "pi", label: "Pi", bin: "pi", envBin: "PI_BIN" },
-  omp: { id: "omp", label: "OMP", bin: "omp", envBin: "OMP_BIN" },
-  dsh: { id: "dsh", label: "DSH", bin: "dsh", envBin: "DSH_BIN" },
+  codex: { id: "codex", label: "Codex", bin: "codex", envBin: "CODEX_BIN", supportsSteer: true },
+  claude: { id: "claude", label: "Claude", bin: "claude", envBin: "CLAUDE_BIN", supportsSteer: true },
+  pi: { id: "pi", label: "Pi", bin: "pi", envBin: "PI_BIN", supportsSteer: true },
+  omp: { id: "omp", label: "OMP", bin: "omp", envBin: "OMP_BIN", supportsSteer: true },
+  dsh: { id: "dsh", label: "DSH", bin: "dsh", envBin: "DSH_BIN", supportsSteer: false },
 });
 
 const HARNESS_ALIASES = Object.freeze({
@@ -293,6 +293,7 @@ export function detectHarnesses(overrides = {}) {
       bin: plan.path || plan.requested || meta.bin,
       source: plan.source,
       kind: plan.kind,
+      supportsSteer: Boolean(meta.supportsSteer),
       reason: plan.available ? null : plan.reason,
     };
   }

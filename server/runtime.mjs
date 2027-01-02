@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -6,16 +7,27 @@ import {
   isRoutingGroupModel,
   listLocalModels,
   normalizeModelSelection,
+  resolveCodexEffort,
   resolvePureMode,
   runPureExecTurn,
   toSandboxPolicy,
 } from "./app-server.mjs";
 import { BoardBridge } from "./board-bridge.mjs";
-import { BoardStore, validateChannel, validateName } from "./board.mjs";
+import {
+  BoardStore,
+  isCloseoutPost,
+  isCloseoutText,
+  maskMarkdownCodeSpans,
+  renderPostPreview,
+  selectByteBudgetedPosts,
+  utf8ByteLength,
+  validateChannel,
+  validateName,
+} from "./board.mjs";
 import { CrossSwarmBridge, parseCrossSwarmMentions, readNativeSwarmSnapshot } from "./cross-swarm.mjs";
 import { ClaudeDriver } from "./drivers/claude-driver.mjs";
 import { DshDriver } from "./drivers/dsh-driver.mjs";
-import { detectHarnesses, HARNESS_META, HARNESSES, normalizeHarness } from "./drivers/index.mjs";
+import { detectHarnesses, HARNESS_META, HARNESSES, normalizeEffortForHarness, normalizeHarness } from "./drivers/index.mjs";
 import { PiRpcDriver } from "./drivers/pi-rpc-driver.mjs";
 import {
   getMaxConcurrentConfig,
@@ -26,6 +38,7 @@ import {
 } from "./quota-tiers.mjs";
 import {
   buildCodexProviderOptions,
+  clampProviderEffort,
   getProviderStatus,
   isKnownProvider,
   listProviderPresets,
@@ -37,6 +50,7 @@ import {
 import { getCustomRules } from "./rules.mjs";
 import { CrossProcessSlotPool } from "./slot-lock.mjs";
 import { compressEventsFile, recordRuntimeTurnTelemetry } from "./telemetry.mjs";
+import { getCodexDynamicTools } from "./worker-tools-manifest.mjs";
 import {
   createWorktree,
   createWorktreeAsync,
@@ -54,6 +68,7 @@ import {
 
 const SANDBOX_RANK = { "read-only": 0, "workspace-write": 1, "danger-full-access": 2 };
 const EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+const WAKEUP_CONTEXT_MODES = new Set(["full", "triggers"]);
 const RETRY_CAPS_MS = [3_000, 8_000, 18_000, 36_000, 72_000, 144_000];
 const DEFAULT_EFFORT = "medium";
 const HARNESS_DEFAULT_EFFORT = Object.freeze({ omp: "max" });
@@ -63,20 +78,28 @@ const INTERACTIVE_CMD_RE = /\bpython3?\b[^\n]*\s-i\b|for\s+\w+\s+in\s+sys\.stdin
 const RESUME_RETRY_PROMPT =
   "[System Auto-Retry] Your previous Codex turn was interrupted by a transient upstream error. " +
   "Continue from current workspace state and finish your assignment without repeating completed work.";
-const PROVIDER_EFFORTS = new Set(["low", "medium", "high"]);
 const PROVIDER_DEFAULT_MODEL = Object.freeze({ hf: "openai/gpt-oss-120b" });
 const MAX_DELTA_ITEMS = 16;
 const MAX_DELTA_CHARS = 128 * 1024;
 const WT_OVERVIEW_TTL_MS = 15_000;
-const USAGE_KEYS = ["inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"];
+const TRIGGER_SKIPPED_INDEX_MAX_BYTES = 1_500;
+const AUTO_POST_PREVIEW_MAX_CHARS = 2_000;
+const WORKER_COMPACT_MAX_POST_CHARS = 1_500;
+const WORKER_COMPACT_MAX_TOTAL_BYTES = 8_000;
+const HUGE_PROMPT_REPLAY_BYTES = 64 * 1024;
+const PURE_LARGE_PROMPT_BYTES = 32 * 1024;
+const RETRY_SUBSTANTIAL_TOKENS = 50_000;
+const USAGE_KEYS = ["inputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"];
+const LEADING_MENTION_TOKEN_RE = /^\s*@(?:(agy|native|codex|cs):)?(#?)([a-z0-9][a-z0-9_-]{0,31})[:,]?(?=\s|$)/i;
 
 /** Normalize any usage shape (camelCase / snake_case) to camelCase numbers, or null. */
 function normUsage(u) {
   if (!u || typeof u !== "object") return null;
-  const n = (a, b) => Number(u[a] ?? u[b] ?? 0) || 0;
+  const n = (a, b, c) => Number(u[a] ?? u[b] ?? (c ? u[c] : undefined) ?? 0) || 0;
   const out = {
     inputTokens: n("inputTokens", "input_tokens"),
     cachedInputTokens: n("cachedInputTokens", "cached_input_tokens"),
+    cacheCreationTokens: n("cacheCreationTokens", "cache_creation_tokens", "cache_creation_input_tokens"),
     outputTokens: n("outputTokens", "output_tokens"),
     reasoningOutputTokens: n("reasoningOutputTokens", "reasoning_output_tokens"),
     totalTokens: n("totalTokens", "total_tokens"),
@@ -95,7 +118,13 @@ const subUsage = (a, b) => {
   return Object.fromEntries(USAGE_KEYS.map((k) => [k, Math.max(0, x[k] - y[k])]));
 };
 const usageIsZero = (u) => !u || USAGE_KEYS.every((k) => !u[k]);
-const clampProviderEffort = (effort) => (!effort || PROVIDER_EFFORTS.has(effort) ? effort : "high");
+function activeUsageDelta(active) {
+  const usage = active?.turnUsage;
+  const baseline = active?.baselineBefore;
+  if (!usage) return null;
+  return baseline && usage.inputTokens >= baseline.inputTokens && usage.outputTokens >= baseline.outputTokens
+    ? subUsage(usage, baseline) : usage;
+}
 const isLockTimeout = (err) => err?.code === "LOCK_TIMEOUT" || /LOCK_TIMEOUT|lock timeout/i.test(String(err?.message || ""));
 
 const nowIso = () => new Date().toISOString();
@@ -108,26 +137,117 @@ const envInt = (name, fallback, min = 0, max = Infinity) => {
   return Number.isInteger(n) && n >= min ? Math.min(n, max) : fallback;
 };
 
-const S = { type: "string" }, B = { type: "boolean" };
-const I = (minimum, maximum) => ({ type: "integer", minimum, ...(maximum ? { maximum } : {}) });
-const fnTool = (name, description, properties, required) => ({
-  type: "function", name, description, inputSchema: { type: "object", properties, ...(required ? { required } : {}) },
-});
+/**
+ * Extract explicit leading @mentions from an autoPosted finalAnswer without ever reparsing
+ * quoted prose or rewriting `@#main` into `@all`.
+ */
+function extractLeadingAutoRouting(rawText, fallbackTarget) {
+  const trimmed = String(rawText || "").trim();
+  let rest = trimmed;
+  const targets = new Set();
+  const nativeTargets = new Set();
+  let nativeAll = false;
+  let all = false;
+  let matchedAny = false;
+  while (true) {
+    const m = LEADING_MENTION_TOKEN_RE.exec(rest);
+    if (!m) break;
+    const namespace = m[1]?.toLowerCase();
+    const isHash = m[2] === "#";
+    const tok = m[3].toLowerCase();
+    if (isHash && tok === "main") break;
+    rest = rest.slice(m[0].length);
+    if (namespace) {
+      if (!isHash && (namespace === "agy" || namespace === "native")) {
+        matchedAny = true;
+        if (tok === "all") nativeAll = true;
+        else nativeTargets.add(tok);
+      }
+      continue;
+    }
+    matchedAny = true;
+    if (!isHash && tok === "all") all = true;
+    else targets.add(isHash ? `#${tok}` : tok);
+  }
+  if (!matchedAny) {
+    const fb = fallbackTarget || "coordinator";
+    return {
+      text: `@${fb} ${trimmed}`,
+      routing: { kind: "auto", wakeTargets: [fb], all: false, suppressProseMentions: true },
+    };
+  }
+  return {
+    text: trimmed,
+    routing: {
+      kind: "auto", wakeTargets: [...targets], all, suppressProseMentions: true,
+      ...(nativeTargets.size ? { nativeTargets: [...nativeTargets] } : {}),
+      ...(nativeAll ? { nativeAll: true } : {}),
+    },
+  };
+}
 
-export const WORKER_DYNAMIC_TOOLS = Object.freeze([
-  fnTool("post_message", "Post to the shared board. Tag @peer or @coordinator to wake them; prefix completion posts with [done].", { text: S, channel: S }, ["text"]),
-  fnTool("read_board", "Read board messages oldest-first, or set status=true for the live member cursor table.", {
-    since: I(0), seqs: { type: "array", items: I(1) }, limit: I(1, 200), channel: S, status: B,
-  }),
-  fnTool("swarm", "Inspect status/models, manage channels, or add/model/kill/reset_thread your own helpers.", {
-    action: { type: "string", enum: ["status", "models", "add", "model", "channel", "kill", "reset_thread"] },
-    name: S, brief: S, fork: S, harness: { type: "string", enum: [...HARNESSES] }, model: S, modelProvider: S, role: S, channel: S, topic: S, reason: S, all: B, discard: B, resetThread: B,
-    n: I(1, MAX_CONCURRENT_LIMIT), tasks: { type: "array", items: S, minItems: 1, maxItems: MAX_CONCURRENT_LIMIT }, channels: { type: "array", items: S },
-    workspace: { type: "string", enum: ["inherit", "worktree", "share"] },
-    effort: { type: "string", enum: [...EFFORT_LEVELS] }, sandbox: { type: "string", enum: Object.keys(SANDBOX_RANK) },
-    op: { type: "string", enum: ["create", "subscribe", "unsubscribe", "list", "archive"] }, fromSeq: I(1),
-  }, ["action"]),
-]);
+// The same explicit targets count for outbox delivery and coordinator waits, even
+// when the post's prose is inert. Native channels are not supported.
+function hasExplicitNativeTarget(routing) {
+  return Boolean(routing?.nativeAll
+    || routing?.nativeTargets?.some((t) => typeof t === "string" && /^@?(?:(?:agy|native):)?[a-z0-9][a-z0-9_-]{0,31}$/i.test(t.trim()))
+    || routing?.wakeTargets?.some((t) => typeof t === "string" && /^@?(?:agy|native):[a-z0-9][a-z0-9_-]{0,31}$/i.test(t.trim())));
+}
+
+// A worker may put its addressee(s) before the completion tag. Ignore code
+// examples and require the very same tag boundary as board closeouts.
+function isCompletionNotice(post) {
+  if (isCloseoutPost(post)) return true;
+  let rest = maskMarkdownCodeSpans(post.text);
+  for (let m; (m = LEADING_MENTION_TOKEN_RE.exec(rest)); ) rest = rest.slice(m[0].length);
+  return isCloseoutText(rest);
+}
+
+function formatTriggers(posts) {
+  return formatPosts(posts.map((p) => p.autoPosted && p.text.length > AUTO_POST_PREVIEW_MAX_CHARS
+    ? { ...p, text: renderPostPreview(p, { maxChars: AUTO_POST_PREVIEW_MAX_CHARS }).text }
+    : p));
+}
+
+function buildSkippedIndex(skippedPosts, maxBytes = TRIGGER_SKIPPED_INDEX_MAX_BYTES) {
+  if (!skippedPosts.length) return "";
+  const header = `Skipped ${skippedPosts.length} unread post(s) — call read_board({ seqs: [...] }) if needed:`;
+  const lines = [header];
+  let usedBytes = utf8ByteLength(header);
+  const omittedLine = (count) => `... (+${count} more unread post(s))`;
+  for (let i = 0; i < skippedPosts.length; i++) {
+    const p = skippedPosts[i];
+    const flat = String(p.text || "").replace(/\s+/g, " ").trim();
+    const firstLine = flat.slice(0, 96).replace(/[\uD800-\uDBFF]$/, "");
+    const line = `- #${p.seq} [#${p.channel}] @${p.agent}: ${firstLine}${flat.length > firstLine.length ? "…" : ""}`;
+    const remaining = skippedPosts.length - i - 1;
+    const reserve = remaining ? utf8ByteLength(omittedLine(remaining)) + 1 : 0;
+    const addBytes = utf8ByteLength(line) + 1;
+    if (usedBytes + addBytes + reserve > maxBytes) {
+      lines.push(omittedLine(remaining + 1));
+      break;
+    }
+    lines.push(line);
+    usedBytes += addBytes;
+  }
+  return lines.join("\n");
+}
+
+function validateWakeupContext(raw) {
+  if (raw === undefined || raw === null) return raw;
+  assert(typeof raw === "string" && WAKEUP_CONTEXT_MODES.has(raw), `Invalid wakeupContext "${raw}". Expected "full" or "triggers".`);
+  return raw;
+}
+
+function validateGuardrailInt(val, name, min = 1_000) {
+  if (val === undefined || val === null) return val;
+  assert(Number.isInteger(val) && val >= min, `${name} must be an integer >= ${min} (or null to disable).`);
+  return val;
+}
+
+export const WORKER_DYNAMIC_TOOLS = Object.freeze(
+  getCodexDynamicTools().map((t) => (t.type ? t : { type: "function", ...t }))
+);
 
 function retryDelayMs(attempt) {
   const base = envInt("CODEX_SWARM_RETRY_BASE_MS", -1, 0);
@@ -178,6 +298,7 @@ ${ws}
 ${toolHint}${roHint}
 - Start immediately; never post greetings and skip redundant startup rituals. Never run interactive stdin loops, REPLs, python3 -i, for line in sys.stdin, stty, or pagers; use one-shot commands only.
 - Tag ONLY the next peer (@peer) or @${adder} via \`post_message\`; prefix completion posts with \`[done]\`, then END your turn.
+- Keep \`post_message\` concise (<= 25 lines): cite file paths/line ranges and verdict summaries; never paste full build logs or long file dumps to the board.
 - Ending your turn parks you at zero cost until @mentioned again; never poll \`read_board\`. Cite posts by \`#seq\`.
 - Helpers you add should report to @${m.name}; integrate their work and \`kill\` them before finishing.`;
   let workerRules = "";
@@ -231,7 +352,10 @@ export class SwarmRuntime {
   _ws(swarmId, name) {
     const key = workerKey(swarmId, name);
     let ws = this.workers.get(key);
-    if (!ws) this.workers.set(key, (ws = { active: null, wakeups: new Set(), initialPrompt: null, queuedAt: null, loop: null, abort: null, modelReset: false, pureConsumed: false, breakerNotified: false }));
+    if (!ws) this.workers.set(key, (ws = {
+      active: null, wakeups: new Set(), initialPrompt: null, initialBriefSeq: 0, undelivered: null, lockRetry: null, queuedAt: null,
+      loop: null, abort: null, modelReset: false, pureConsumed: false, breakerNotified: false, lastInterruptedSeq: 0,
+    }));
     return ws;
   }
 
@@ -273,11 +397,11 @@ export class SwarmRuntime {
     this.board.on("post", ({ swarmId, post }) => {
       if (this.cliMode) return;
       const session = this.board.sessions.get(swarmId);
-      if (session) {
+      if (session && ((!post.routing?.suppressProseMentions && post.kind !== "brief") || hasExplicitNativeTarget(post.routing))) {
         try {
           const out = this.crossSwarm.enqueueOutbound(session.dir, {
             codexSeq: post.seq, fromAgent: post.agent, channel: post.channel,
-            text: post.text, kind: post.kind, origin: post.origin || null, requireLinked: true,
+            text: post.text, kind: post.kind, origin: post.origin || null, routing: post.routing || null, requireLinked: true,
           });
           if (out?.queued && out.entries?.length) {
             this._bumpNativeRev(swarmId);
@@ -287,7 +411,7 @@ export class SwarmRuntime {
       }
       if (post.kind !== "stall") this._ensureStallTimer(swarmId);
       if (post.kind !== "brief") this._routePost(swarmId, post);
-      if (post.agent === "coordinator") this._maybeCompressOnDone(swarmId);
+      if (post.agent === "coordinator" || isCloseoutPost(post)) this._maybeCompressOnDone(swarmId);
     });
     // App-server events are correlated by (procGeneration, threadId, turnId) and only ever touch
     // persistent Codex app-server actives (never pure exec or external-harness turns).
@@ -311,9 +435,11 @@ export class SwarmRuntime {
       "thread/tokenUsage/updated": (p, meta) => {
         const ref = this.threadIndex.get(p?.threadId), t = p?.tokenUsage?.total;
         if (!ref || !t) return;
-        const a = this._activeFor(p?.threadId);
-        if (a && a.kind === "appserver" && meta?.procGeneration != null && a.procGeneration != null && meta.procGeneration !== a.procGeneration) return;
-        this._applyThreadUsage(ref.swarmId, ref.name, p.threadId, t, a?.kind === "appserver" ? a : null);
+        const a = activeFor(p, meta);
+        if (!a && this._activeFor(p.threadId)?.kind === "appserver") return; // stale generation or turn
+        // A completion can arrive before the turn/start response binds its ID.
+        const ended = p.turnId ? a?.earlyCompletions.has(p.turnId) : a?.earlyCompletions.size > 0;
+        this._applyThreadUsage(ref.swarmId, ref.name, p.threadId, t, a, { terminal: ended || p.terminal === true });
       },
       error: (p, meta) => {
         const a = activeFor(p, meta);
@@ -327,7 +453,8 @@ export class SwarmRuntime {
         const a = this._activeFor(p?.threadId);
         if (!a || a.kind !== "appserver") return;
         if (meta?.procGeneration != null && a.procGeneration != null && meta.procGeneration !== a.procGeneration) return;
-        const payload = { status: p?.turn?.status || "completed", error: p?.turn?.error || null };
+        const observedEffort = p?.turn?.effort ?? p?.turn?.reasoningEffort ?? null;
+        const payload = { status: p?.turn?.status || "completed", error: p?.turn?.error || null, ...(observedEffort ? { observedEffort } : {}) };
         if (!a.turnId && turnId) { a.earlyCompletions.set(turnId, payload); return; } // turn/start response not yet seen
         if (turnId && a.turnId && turnId !== a.turnId) return; // stale completion from an older turn
         a.finish(payload);
@@ -364,8 +491,28 @@ export class SwarmRuntime {
     a.lastProgressAt = now;
   }
 
+  /** Check optional per-turn token guardrail (off by default; warnings strictly off-board). */
+  _checkTokenGuardrail(active, m, turnDelta) {
+    if (!active || active.finished || !m || !turnDelta) return;
+    const cap = Number(active.maxTurnTokens || 0);
+    if (!Number.isFinite(cap) || cap <= 0) return;
+    const used = (turnDelta.inputTokens || 0) + (turnDelta.outputTokens || 0);
+    if (!active.tokenWarned && used >= Math.floor(cap * 0.8)) {
+      active.tokenWarned = true;
+      const msg = `Turn token guardrail warning: ${used.toLocaleString()} / ${cap.toLocaleString()} tokens (>=80%).`;
+      this.board.appendTranscript(active.swarmId, active.name, { type: "guardrail_warn", kind: "max_turn_tokens", usedTokens: used, maxTurnTokens: cap, message: msg });
+      this.board.updateMember(active.swarmId, active.name, { lastActivity: msg.slice(0, 110) }, { immediate: false });
+    }
+    if (!active.guardrailTriggered && used >= cap) {
+      active.guardrailTriggered = "max_turn_tokens";
+      const msg = `Turn token guardrail reached (${used.toLocaleString()} >= ${cap.toLocaleString()} tokens); interrupting turn.`;
+      this.board.appendTranscript(active.swarmId, active.name, { type: "guardrail_stop", kind: "max_turn_tokens", usedTokens: used, maxTurnTokens: cap, message: msg });
+      void this._interruptActive(active.swarmId, m).catch(() => {});
+    }
+  }
+
   /** Fold a cumulative per-thread token total into lifetime member.usage without double counting. */
-  _applyThreadUsage(swarmId, name, threadId, total, active = null) {
+  _applyThreadUsage(swarmId, name, threadId, total, active = null, { terminal = false } = {}) {
     const m = this.board.sessions.get(swarmId)?.members[name];
     if (!m) return;
     const t = normUsage(total);
@@ -376,14 +523,17 @@ export class SwarmRuntime {
     const reset = base && (t.inputTokens < base.inputTokens || t.outputTokens < base.outputTokens);
     const inc = reset ? t : subUsage(t, base);
     const usage = usageIsZero(inc) ? (normUsage(m.usage) || t) : addUsage(m.usage, inc);
-    if (active) active.turnUsage = t;
+    if (active) {
+      active.turnUsage = t;
+      if (!terminal) this._checkTokenGuardrail(active, m, activeUsageDelta(active));
+    }
     this.board.updateMember(swarmId, name, {
       usage, usageReported: true, usageComplete: true, usageTurnBaseline: { threadId, total: t },
     }, { immediate: false });
   }
 
-  /** Fold a running per-turn usage report (external harness / pure exec) into lifetime member.usage. */
-  _applyTurnUsage(active, usage) {
+  /** Final totals still count toward usage, but the turn has already ended. */
+  _applyTurnUsage(active, usage, { terminal = false } = {}) {
     const m = this._memberOf(active);
     const u = normUsage(usage);
     if (!m || !u) return;
@@ -392,6 +542,8 @@ export class SwarmRuntime {
     const inc = reset ? u : subUsage(u, prev);
     active.lastTurnUsage = u;
     active.turnUsage = u;
+    if (terminal) active.usageFinal = true;
+    if (!active.usageFinal) this._checkTokenGuardrail(active, m, u);
     if (!usageIsZero(inc) || !m.usageReported) {
       this.board.updateMember(active.swarmId, active.name, {
         usage: usageIsZero(inc) ? (normUsage(m.usage) || u) : addUsage(m.usage, inc),
@@ -420,11 +572,14 @@ export class SwarmRuntime {
     t.unref?.();
   }
 
-  setTitle({ swarmId, contextId = null, title, cwd, newSwarm = false, quotaTier, defaultHarness, defaultModel, defaultModelProvider, defaultEffort, defaultPure, planPath, maxPeerWakes }) {
+  setTitle({ swarmId, contextId = null, title, cwd, newSwarm = false, quotaTier, defaultHarness, defaultModel, defaultModelProvider, defaultEffort, defaultPure, planPath, maxPeerWakes, wakeupContext, maxTurnTokens, maxTurnDurationMs }) {
     assert(typeof title === "string" && title.trim(), "title is required.");
     assert(!defaultEffort || EFFORT_LEVELS.has(defaultEffort), `Invalid defaultEffort "${defaultEffort}".`);
     assert(defaultPure === undefined || typeof defaultPure === "boolean", "defaultPure must be a boolean.");
     assert(maxPeerWakes === undefined || maxPeerWakes === null || (Number.isInteger(maxPeerWakes) && maxPeerWakes >= 1 && maxPeerWakes <= 50), "maxPeerWakes must be an integer 1..50 (or null to use the env default).");
+    validateWakeupContext(wakeupContext);
+    validateGuardrailInt(maxTurnTokens, "maxTurnTokens", 1_000);
+    validateGuardrailInt(maxTurnDurationMs, "maxTurnDurationMs", 1_000);
     const normHarness = defaultHarness !== undefined ? normalizeHarness(defaultHarness) : undefined;
     const activeId = !swarmId && !newSwarm ? this.board.getActiveSwarmId(contextId) : null;
     const active = activeId ? this.board.sessions.get(activeId) : null;
@@ -452,16 +607,20 @@ export class SwarmRuntime {
       else if (effectiveDefaultHarness === "codex" && existing && !createNew && (r.modelProvider || null) !== inherit) nextModel = null;
       nextProvider = r.modelProvider;
     }
-    return this.board.createOrRenameSwarm({
+    const session = this.board.createOrRenameSwarm({
       swarmId, contextId, title, cwd, newSwarm: createNew, quotaTier,
       ...(normHarness !== undefined ? { defaultHarness: normHarness } : {}),
       defaultModel: nextModel,
       ...(nextProvider !== undefined ? { defaultModelProvider: nextProvider } : {}),
       ...(maxPeerWakes !== undefined ? { maxPeerWakes } : {}),
+      ...(wakeupContext !== undefined ? { wakeupContext } : {}),
+      ...(maxTurnTokens !== undefined ? { maxTurnTokens } : {}),
+      ...(maxTurnDurationMs !== undefined ? { maxTurnDurationMs } : {}),
       ...(nextDefaultEffort !== undefined ? { defaultEffort: nextDefaultEffort } : {}),
       ...(defaultPure !== undefined ? { defaultPure } : {}),
       planPath,
-    }).meta;
+    });
+    return session.meta;
   }
 
   setTier(tier) {
@@ -521,9 +680,12 @@ export class SwarmRuntime {
   _doesPostNeedNativeRelay(session, post) {
     if (!session || !post) return false;
     if (post.kind === "federated" || post.origin?.system === "antigravity") return false;
-    if (post.agent === "coordinator" || String(post.agent || "").startsWith("agy:")) return false;
-    const m = parseCrossSwarmMentions(post.text);
-    if (!m.toNative.length && !m.toNativeAll) return false;
+    if (post.agent === "coordinator" || /^(?:agy|native):/i.test(post.agent)) return false;
+    if (!hasExplicitNativeTarget(post.routing)) {
+      if (post.kind === "brief" || post.routing?.suppressProseMentions) return false;
+      const m = parseCrossSwarmMentions(post.text);
+      if (!m.toNative.length && !m.toNativeAll) return false;
+    }
     try { return Boolean(this.crossSwarm.getLink(session.dir)); } catch { return false; }
   }
 
@@ -570,12 +732,21 @@ export class SwarmRuntime {
     return { swarmId: session.swarmId, ...res };
   }
 
-  getNativeSwarmStatus(swarmId, { maxPosts = 100, contextId = null } = {}) {
+  getNativeSwarmStatus(swarmId, { maxPosts = 100, compact, includePosts, maxPostChars, maxTotalBytes, contextId = null } = {}) {
     const session = this.board.resolveSwarm(swarmId, { contextId });
-    return { swarmId: session.swarmId, ...this.crossSwarm.getStatus(session.dir, { maxPosts }) };
+    return {
+      swarmId: session.swarmId,
+      ...this.crossSwarm.getStatus(session.dir, {
+        maxPosts,
+        ...(compact !== undefined ? { compact: Boolean(compact) } : {}),
+        ...(includePosts !== undefined ? { includePosts: Boolean(includePosts) } : {}),
+        ...(maxPostChars !== undefined ? { maxPostChars } : {}),
+        ...(maxTotalBytes !== undefined ? { maxTotalBytes } : {}),
+      }),
+    };
   }
 
-  syncNativeSwarm(swarmId, { limit, mirrorAll, channel, useCoordinatorAgent = false, contextId = null } = {}) {
+  syncNativeSwarm(swarmId, { limit, mirrorAll, channel, useCoordinatorAgent = false, compact, maxMirrorChars, maxPostChars, maxTotalBytes, contextId = null } = {}) {
     const session = this.board.resolveSwarm(swarmId, { contextId });
     if (channel !== undefined && channel !== null && String(channel).trim() !== "") {
       const ch = String(channel).trim().replace(/^#+/, "").toLowerCase();
@@ -583,16 +754,32 @@ export class SwarmRuntime {
     }
     const res = this.crossSwarm.syncInbound(
       session.dir,
-      ({ agent, channel: ch, text, kind, origin }) => this.postMessage(session.swarmId, { agent, channel: ch, text, kind, origin }),
-      { limit, mirrorAll, channel, useCoordinatorAgent: Boolean(useCoordinatorAgent) },
+      ({ agent, channel: ch, text, kind, origin, routing }) => this.postMessage(session.swarmId, { agent, channel: ch, text, kind, origin, routing }),
+      {
+        limit, mirrorAll, channel, useCoordinatorAgent: Boolean(useCoordinatorAgent),
+        ...(compact !== undefined ? { compact: Boolean(compact) } : {}),
+        ...(maxMirrorChars !== undefined ? { maxMirrorChars } : {}),
+        ...(maxPostChars !== undefined ? { maxPostChars } : {}),
+        ...(maxTotalBytes !== undefined ? { maxTotalBytes } : {}),
+      },
     );
     this._bumpNativeRev(session.swarmId);
     return { swarmId: session.swarmId, ...res };
   }
 
-  pullNativeOutbox(swarmId, { afterId = 0, includeAcked = false, limit = 50, contextId = null } = {}) {
+  pullNativeOutbox(swarmId, { afterId = 0, includeAcked = false, limit = 50, compact, full, ids, maxPostChars, maxTotalBytes, contextId = null } = {}) {
     const session = this.board.resolveSwarm(swarmId, { contextId });
-    return { swarmId: session.swarmId, ...this.crossSwarm.pullOutbox(session.dir, { afterId, includeAcked: Boolean(includeAcked), limit }) };
+    return {
+      swarmId: session.swarmId,
+      ...this.crossSwarm.pullOutbox(session.dir, {
+        afterId, includeAcked: Boolean(includeAcked), limit,
+        ...(ids !== undefined ? { ids } : {}),
+        ...(full !== undefined ? { full: Boolean(full) } : {}),
+        ...(compact !== undefined ? { compact: Boolean(compact) } : {}),
+        ...(maxPostChars !== undefined ? { maxPostChars } : {}),
+        ...(maxTotalBytes !== undefined ? { maxTotalBytes } : {}),
+      }),
+    };
   }
 
   ackNativeOutbox(swarmId, { upToId, ids, contextId = null } = {}) {
@@ -778,6 +965,7 @@ export class SwarmRuntime {
     const {
       name, brief, n, tasks, fork, channels, workspace = "inherit", cwd, harness, model, effort, sandbox, role,
       pure: explicitPure, allowSharedCheckout = false, contextId = null, profile = null, modelProvider: explicitProvider,
+      wakeupContext, maxTurnTokens, maxTurnDurationMs,
     } = args;
     assert(typeof brief === "string" && brief.trim(), "brief is required.");
     assert(!(n !== undefined && tasks !== undefined), "Specify either n or tasks, not both.");
@@ -789,6 +977,9 @@ export class SwarmRuntime {
     assert(!effort || EFFORT_LEVELS.has(effort), `Invalid effort "${effort}".`);
     assert(explicitPure === undefined || explicitPure === null || typeof explicitPure === "boolean", "pure must be a boolean.");
     assert(typeof allowSharedCheckout === "boolean", "allowSharedCheckout must be a boolean.");
+    validateWakeupContext(wakeupContext);
+    validateGuardrailInt(maxTurnTokens, "maxTurnTokens", 1_000);
+    validateGuardrailInt(maxTurnDurationMs, "maxTurnDurationMs", 1_000);
 
     // Validate harness + pure + model/profile before auto-creating a swarm.
     const existingSwarmId = swarmId ?? this.board.getActiveSwarmId(contextId);
@@ -910,6 +1101,7 @@ export class SwarmRuntime {
     return {
       session, caller, specs, wsMode, baseCwd, serializeDir, autoWorktree, checkoutRoot, postChannel, extraCh, role,
       effectiveHarness, forkSource, resolvedModel, modelProvider, resolvedEffort, effectiveSandbox, pure, allowSharedCheckout,
+      wakeupContext, maxTurnTokens, maxTurnDurationMs,
     };
   }
 
@@ -917,6 +1109,7 @@ export class SwarmRuntime {
     const {
       session, caller, specs, autoWorktree, checkoutRoot, postChannel, extraCh, role,
       effectiveHarness, forkSource, resolvedModel, modelProvider, resolvedEffort, effectiveSandbox, pure, allowSharedCheckout,
+      wakeupContext, maxTurnTokens, maxTurnDurationMs,
     } = plan;
     assert(this.board.sessions.get(session.swarmId) === session, `Swarm "${session.swarmId}" was deleted while adding workers.`);
     for (const s of specs) assert(!session.members[s.name], `Member "@${s.name}" already exists (killed names cannot be reused).`);
@@ -925,9 +1118,13 @@ export class SwarmRuntime {
       this.board.appendPost(session.swarmId, {
         agent: "coordinator", channel: postChannel, kind: "system",
         text: `Concurrent writers detected in ${checkoutRoot}. Automatically isolated ${specs.map((s) => `@${s.name}`).join(", ")} in managed Git worktree(s).`,
+        routing: { kind: "monitor", wakeTargets: [], all: false, suppressProseMentions: true },
       });
     }
-    const briefPosts = specs.map((s) => this.board.appendPost(session.swarmId, { agent: caller, channel: postChannel, text: `@${s.name} ${s.brief}`, kind: "brief" }));
+    const briefPosts = specs.map((s) => this.board.appendPost(session.swarmId, {
+      agent: caller, channel: postChannel, text: `@${s.name} ${s.brief}`, kind: "brief",
+      routing: { kind: "normal", wakeTargets: [s.name], all: false, suppressProseMentions: true },
+    }));
     const batchHead = briefPosts.at(-1).seq;
     const created = specs.map((s, i) => {
       const rec = this.board.addMemberRecord(session.swarmId, {
@@ -935,8 +1132,11 @@ export class SwarmRuntime {
         model: resolvedModel, modelProvider: modelProvider || null, effort: resolvedEffort, sandbox: effectiveSandbox,
         pure, backend: backendFor(effectiveHarness, pure), autoWorktree, allowSharedCheckout,
         channels: ["main", ...extraCh], workspace: workspaces[i], read_seq: batchHead,
+        // Store overrides only. A missing override follows future swarm settings.
+        wakeupContext: wakeupContext ?? null, maxTurnTokens, maxTurnDurationMs,
       });
       const ws = this._ws(session.swarmId, rec.name);
+      ws.initialBriefSeq = briefPosts[i].seq;
       ws.initialPrompt = `Your assignment (board #${briefPosts[i].seq} in #${postChannel}):\n\n${s.brief}`;
       ws.queuedAt = nowIso();
       ws.pureConsumed = Boolean(pure);
@@ -985,20 +1185,38 @@ export class SwarmRuntime {
       return { m, h, nextProvider, providerChanged, normalized, modelChanged, hadThread: Boolean(m.threadId) };
     });
     let lastNormalized;
+    const skippedNoop = [];
     for (const { m, h, nextProvider, providerChanged, normalized, modelChanged } of plans) {
       lastNormalized = normalized;
       const hadError = Boolean(m.lastError), ws = this._ws(session.swarmId, m.name);
+      const nextModel = modelChanged ? normalized : m.model;
+      const nextEffort = effort !== undefined ? (effort || null) : m.effort;
+      const curModelNorm = m.model || null;
+      const nextModelNorm = nextModel || null;
+      const curEffortNorm = m.effort || null;
+      const nextEffortNorm = nextEffort || null;
+      const sameModelAndProvider = curModelNorm === nextModelNorm && (m.modelProvider || null) === (nextProvider || null);
+      const sameEffort = curEffortNorm === nextEffortNorm;
+      const isNoop = sameModelAndProvider && sameEffort && !hadError && !resetThread && !providerChanged;
+      if (isNoop) {
+        skippedNoop.push(m.name);
+        continue;
+      }
       if (providerChanged && h === "codex" && m.threadId) this._dropThread(session, m, { reason: reason || "provider switch" });
       const patch = {
         lastError: null, ...(modelChanged ? { model: normalized } : {}), ...(effort !== undefined ? { effort: effort || null } : {}),
         ...(providerChanged ? { modelProvider: nextProvider, resolvedModel: null } : {}),
       };
       this.board.updateMember(session.swarmId, m.name, patch);
-      ws.modelReset = !(providerChanged && h === "codex");
+      // Avoid unnecessary cold thread/resume or process restart when effective (model, modelProvider) is unchanged on Codex
+      // (Codex applies effort per turn/start) or when already dropped on cross-provider reset.
+      const needsModelReset = !(providerChanged && h === "codex") && (!sameModelAndProvider || (h !== "codex" && !sameEffort) || hadError || resetThread);
+      if (needsModelReset) ws.modelReset = true;
       if (m.name !== caller && !m.policyBlocked && (hadError || ws.wakeups.size > 0)) {
         const nextM = modelChanged ? normalized : m.model;
         const nextE = effort !== undefined ? (effort || null) : m.effort;
-        ws.initialPrompt = `[System] Model config updated (${nextProvider ? `${nextProvider}/` : ""}${nextM || "default"}${nextE ? `/${nextE}` : ""})${reason ? ` (${reason})` : ""}. Resume your unfinished work from where you left off.`;
+        const notice = `[System] Model config updated (${nextProvider ? `${nextProvider}/` : ""}${nextM || "default"}${nextE ? `/${nextE}` : ""})${reason ? ` (${reason})` : ""}. Resume your unfinished work from where you left off.`;
+        ws.initialPrompt = [ws.initialPrompt, notice].filter(Boolean).join("\n\n");
         ws.queuedAt = nowIso();
         this._scheduleWorker(session.swarmId, m.name);
       }
@@ -1007,6 +1225,7 @@ export class SwarmRuntime {
       swarmId: session.swarmId, updated: targets.map((m) => m.name), model: plans.some((p) => p.modelChanged) ? lastNormalized : undefined,
       modelProvider: plans.length ? plans.at(-1).nextProvider : undefined, effort: effort !== undefined ? (effort || null) : undefined,
       threadReset: plans.filter((p) => p.providerChanged && p.h === "codex" && p.hadThread).map((p) => p.m.name),
+      ...(skippedNoop.length ? { skippedNoop } : {}),
     };
   }
 
@@ -1095,10 +1314,19 @@ export class SwarmRuntime {
   async _interruptActive(swarmId, m, { dropQueued = false } = {}) {
     const key = workerKey(swarmId, m.name);
     const ws = this.workers.get(key);
-    // Interrupting a queued (not yet running) worker cancels its pending admission explicitly.
-    if (ws && dropQueued && !ws.active) { ws.initialPrompt = null; ws.wakeups.clear(); ws.queuedAt = null; }
-    ws?.abort?.abort();
+    // An explicit interrupt also cancels pending admission and any unaccepted
+    // input from before the interrupt. A later post can start fresh work.
+    if (ws && dropQueued) {
+      ws.initialPrompt = null;
+      ws.initialBriefSeq = 0;
+      ws.undelivered = null;
+      ws.lockRetry = null;
+      ws.wakeups.clear();
+      ws.queuedAt = null;
+    }
     const active = ws?.active;
+    if (active?.finished) return false;
+    ws?.abort?.abort();
     if (!active) return false;
     const h = m.harness || "codex";
     if (h === "codex") {
@@ -1114,7 +1342,11 @@ export class SwarmRuntime {
 
   async interruptWorker(swarmId, caller, { name, contextId = null }) {
     const session = this.board.resolveSwarm(swarmId, { contextId }), interrupted = [];
-    for (const m of this._resolveTargets(session, caller, name, { allowSelf: false })) if (await this._interruptActive(session.swarmId, m, { dropQueued: true })) interrupted.push(m.name);
+    for (const m of this._resolveTargets(session, caller, name, { allowSelf: false })) {
+      const ws = this._ws(session.swarmId, m.name);
+      ws.lastInterruptedSeq = Math.max(ws.lastInterruptedSeq || 0, session.head || 0);
+      if (await this._interruptActive(session.swarmId, m, { dropQueued: true })) interrupted.push(m.name);
+    }
     return { swarmId: session.swarmId, interrupted };
   }
 
@@ -1132,8 +1364,8 @@ export class SwarmRuntime {
       const safeDiscard = this._worktreeSafeToDiscard(m);
       const loopPromise = ws?.loop || null;
       this.board.updateMember(session.swarmId, m.name, { killed: true, state: "killed", killedAt: nowIso(), retrying: false, nextRetryAt: null, queueReason: null });
-      if (ws) { ws.wakeups.clear(); ws.initialPrompt = null; ws.modelReset = false; }
-      await this._interruptActive(session.swarmId, m);
+      if (ws) ws.modelReset = false;
+      await this._interruptActive(session.swarmId, m, { dropQueued: true });
       ws?.active?.finish({ status: "interrupted", error: null });
       this.bridge.revokeWorker(session.swarmId, m.name);
       const h = m.harness || "codex";
@@ -1233,14 +1465,23 @@ export class SwarmRuntime {
     if (parent?.threadPendingDelete && parent.threadId) await this._tryDeleteThreadTree(swarmId, parent);
   }
 
-  postMessage(swarmId, { agent = "coordinator", channel, text, kind = "post", autoPosted = false, origin = null, contextId = null }) {
+  postMessage(swarmId, { agent = "coordinator", channel, text, kind = "post", autoPosted = false, origin = null, routing = null, contextId = null }) {
     const session = this.board.resolveSwarm(swarmId, { contextId });
     const targetCh = channel || (agent !== "coordinator" && session.members[agent] ? defaultCh(session, session.members[agent]) : "main");
-    const routing = { woken: [], steered: [], queued: [], skippedPure: [], skippedPolicy: [], circuitBroken: [], nativeOutboxQueued: 0 };
-    this._lastRouting = routing;
+    let effectiveRouting = routing;
+    if (!effectiveRouting && agent === "coordinator" && kind === "post" && isCloseoutText(text)) {
+      // Explicit closeout envelope so incidental prose @handles never wake parked workers or block doneAt.
+      effectiveRouting = { kind: "done", wakeTargets: [], all: false, suppressProseMentions: true };
+    }
+    const routeStats = { woken: [], steered: [], queued: [], skippedPure: [], skippedPolicy: [], circuitBroken: [], nativeOutboxQueued: 0 };
+    this._lastRouting = routeStats;
     try {
-      const post = this.board.appendPost(session.swarmId, { agent, channel: targetCh, text, kind, autoPosted, ...(origin ? { origin } : {}) });
-      return { swarmId: session.swarmId, post, ...routing };
+      const post = this.board.appendPost(session.swarmId, {
+        agent, channel: targetCh, text, kind, autoPosted,
+        ...(origin ? { origin } : {}),
+        ...(effectiveRouting ? { routing: effectiveRouting } : {}),
+      });
+      return { swarmId: session.swarmId, post, ...routeStats };
     } finally { this._lastRouting = null; }
   }
 
@@ -1249,7 +1490,7 @@ export class SwarmRuntime {
     return opts.status ? this.board.getStatusTable(id) : this.board.readPosts(id, opts);
   }
 
-  waitForBoard(swarmId, { since, mentions_only = true, timeoutSec = 120, maxTimeoutSec = 145, contextId = null } = {}) {
+  waitForBoard(swarmId, { since, mentions_only = true, timeoutSec = 120, maxTimeoutSec = 145, contextId = null, updateCursor = true } = {}) {
     const session = this.board.resolveSwarm(swarmId, { contextId });
     if (this.cliMode) this.board.syncSwarmFromDisk?.(session.swarmId);
     assert(Number.isInteger(since) && since >= 0, "since must be a non-negative integer.");
@@ -1258,7 +1499,7 @@ export class SwarmRuntime {
       || this._doesPostNeedNativeRelay(session, p);
     const reply = (timedOut, messages) => {
       const coord = session.members.coordinator;
-      if (!this.cliMode && messages.length && messages.at(-1).seq > (coord.read_seq || 0)) this.board.updateMember(session.swarmId, "coordinator", { read_seq: messages.at(-1).seq });
+      if (updateCursor && !this.cliMode && messages.length && messages.at(-1).seq > (coord.read_seq || 0)) this.board.updateMember(session.swarmId, "coordinator", { read_seq: messages.at(-1).seq });
       return { swarmId: session.swarmId, timedOut, head: session.head, messages, status: this.board.getStatusTable(session.swarmId) };
     };
     const matching = () => session.posts.filter((p) => p.seq > since && wakesCoord(p));
@@ -1302,6 +1543,7 @@ export class SwarmRuntime {
   _routePost(swarmId, post) {
     const session = this.board.sessions.get(swarmId);
     if (!session) return;
+    if (isCloseoutPost(post)) return;
     const isFederated = post.kind === "federated" || post.origin?.system === "antigravity" || post.agent === "agy:coordinator";
     const isCoordPost = post.agent === "coordinator" || post.agent === "agy:coordinator";
     const isPeerPost = !isCoordPost && !isFederated && post.agent !== "monitor";
@@ -1327,15 +1569,18 @@ export class SwarmRuntime {
         if (w.peerWakeStreak) this.board.updateMember(swarmId, w.name, { peerWakeStreak: 0 });
       }
       const enqueue = () => {
+        if (this.closed || w.killed || post.seq <= ws.lastInterruptedSeq) return;
         ws.wakeups.add(post.seq);
         if (!ws.queuedAt) ws.queuedAt = nowIso();
         this._scheduleWorker(swarmId, w.name);
       };
       const h = w.harness || "codex";
-      const steerText = `[Board update]\n${formatPosts([post])}`;
-      const canSteer = !w.pure && w.state === "working" && !w.retrying && !ws.modelReset && (h !== "codex" || ws.active?.turnId);
+      const driver = h === "codex" ? null : this.drivers[h];
+      const driverSupportsSteer = h === "codex" || (typeof driver?.steer === "function" && driver.supportsSteer !== false);
+      const canSteer = driverSupportsSteer && !w.pure && w.state === "working" && !w.retrying && !ws.modelReset
+        && ws.active && !ws.active.finished && !ws.abort?.signal.aborted && (h !== "codex" || Boolean(ws.active.turnId));
       if (!canSteer && isPeerPost) {
-        // Only actual idle peer wakeups count toward the ping-pong breaker (live steers are free).
+        // Only actual idle/queued peer wakeups count toward the ping-pong breaker (live steers on steer-capable drivers are free).
         const nextStreak = (w.peerWakeStreak || 0) + 1;
         if (nextStreak > maxPeerWakes) {
           this._lastRouting?.circuitBroken.push(w.name);
@@ -1349,17 +1594,35 @@ export class SwarmRuntime {
       }
       if (canSteer) {
         this._lastRouting?.steered.push(w.name);
-        const markRead = () => { if (post.seq > (w.read_seq || 0)) this.board.updateMember(swarmId, w.name, { read_seq: post.seq }, { immediate: false }); };
-        if (h === "codex") {
-          void this.appServer.steerTurn({ threadId: w.threadId, expectedTurnId: ws.active.turnId, text: steerText }).then(markRead, enqueue);
-        } else if (this.drivers[h]) {
-          void Promise.resolve(this.drivers[h].steer(workerKey(swarmId, w.name), steerText)).then(
-            (ok) => (ok ? markRead() : enqueue()),
-            enqueue
-          );
-        } else {
-          enqueue();
-        }
+        const wakeupMode = w.wakeupContext ?? session.meta.wakeupContext ?? "full";
+        const steerBody = wakeupMode === "triggers" ? formatTriggers([post]) : formatPosts([post]);
+        const steerText = `[Board update]\n${steerBody}`;
+        const steerActive = ws.active;
+        const steerGen = steerActive.procGeneration;
+        const steerTurnId = steerActive.turnId;
+        const seq = post.seq;
+        const markRead = () => {
+          const curM = this.board.sessions.get(swarmId)?.members[w.name];
+          if (!curM || curM.killed || this.closed) return;
+          // A successful external steer is itself the delivery acknowledgement,
+          // even if the process finishes before its write callback runs.
+          if (h === "codex" && (ws.active !== steerActive || ws.active.turnId !== steerTurnId || ws.active.procGeneration !== steerGen)) {
+            return enqueue();
+          }
+          if (seq > (curM.read_seq || 0) || seq > (curM.deliveredSeq || 0)) {
+            this.board.updateMember(swarmId, w.name, {
+              read_seq: Math.max(curM.read_seq || 0, seq), deliveredSeq: Math.max(curM.deliveredSeq || 0, seq),
+            }, { immediate: false });
+          }
+        };
+        try {
+          const receipt = h === "codex"
+            ? this.appServer.steerTurn({ threadId: w.threadId, expectedTurnId: steerTurnId, text: steerText })
+            : driver.steer(workerKey(swarmId, w.name), steerText);
+          void Promise.resolve(receipt).then(
+            (ok) => (h === "codex" || ok ? markRead() : enqueue()), enqueue
+          ).catch(() => {}); // A metadata write failure cannot undo a successful steer.
+        } catch { enqueue(); }
       } else {
         const stats = this.slots.stats();
         const wasBusy = stats.active >= stats.max || Boolean(ws.loop);
@@ -1367,11 +1630,12 @@ export class SwarmRuntime {
         (wasBusy ? this._lastRouting?.queued : this._lastRouting?.woken)?.push(w.name);
       }
     }
-    // Breaker alerts are posted AFTER routing and never @mention the peers, so _routePost cannot recurse into them.
+    // Breaker alerts are posted AFTER routing with explicit monitor routing envelope so _routePost cannot recurse.
     for (const { w, channel } of breakerAlerts) {
-      this.board.appendPost(swarmId, {
-        agent: "monitor", channel, kind: "stall",
+      this._postMonitor(swarmId, {
+        channel, kind: "stall",
         text: `@coordinator [stall] peer ping-pong circuit breaker tripped for worker "${w.name}" (${maxPeerWakes} consecutive idle peer wakeups without coordinator input, triggered by #${post.seq} from "${post.agent}"). Further peer wakeups are dropped until a coordinator post addresses it.`,
+        routing: { kind: "monitor", wakeTargets: ["coordinator"], all: false, suppressProseMentions: true },
       });
     }
   }
@@ -1411,12 +1675,95 @@ export class SwarmRuntime {
     return false;
   }
 
+  async _acquireWorkerSlot(session, member, signal) {
+    const { swarmId } = session, { name } = member;
+    const cwd = member.workspace?.actualCwd || session.meta.cwd;
+    const checkout = getGitCheckoutIdentity(cwd);
+    const slotMeta = {
+      swarmId, name, isWriter: isWriteSandbox(member.sandbox), allowSharedCheckout: Boolean(member.allowSharedCheckout),
+      checkoutRoot: member.workspace?.mode === "worktree"
+        ? resolveCanonicalPath(member.workspace.worktreeRoot || cwd)
+        : (checkout.topLevel || checkout.canonicalPath),
+      serializeDir: member.workspace?.serializeDir || null,
+    };
+    for (let lockAttempt = 0; ; lockAttempt++) {
+      signal.throwIfAborted();
+      try {
+        await this.slots.acquire(workerKey(swarmId, name), signal, slotMeta);
+        return;
+      } catch (err) {
+        if (signal.aborted || !isLockTimeout(err) || lockAttempt >= 6) throw err;
+        this.board.updateMember(swarmId, name, { queueReason: "lock_timeout" }, { immediate: false });
+        await abortableSleep(250 * (lockAttempt + 1), signal);
+      }
+    }
+  }
+
+  _takeWorkerPrompt(session, member, ws) {
+    // An unaccepted prompt is dormant, so a terminal spawn failure does not
+    // reschedule itself. A deliberate wake can recover it even after read_board.
+    const resume = ws.lockRetry?.resumeThreadId && ws.lockRetry.resumeThreadId === member.threadId
+      && ws.lockRetry.original === ws.initialPrompt;
+    const intro = [ws.undelivered?.intro, resume ? RESUME_RETRY_PROMPT : ws.initialPrompt].filter(Boolean).join("\n\n");
+    const briefSeq = ws.initialBriefSeq || ws.undelivered?.briefSeq || 0;
+    const triggers = new Set(ws.undelivered?.triggers);
+    for (const seq of ws.wakeups) triggers.add(seq);
+    const name = member.name;
+    const prevRead = member.read_seq || 0;
+    const unread = triggers.size
+      ? session.posts.filter((p) => p.agent !== name && (triggers.has(p.seq) || (p.seq > prevRead && this.board.isPostVisibleTo(session, name, p))))
+      : [];
+    const triggerPosts = unread.filter((p) => triggers.has(p.seq));
+    const header = `New board message(s) for @${name}:\n\n`;
+    const fullBlock = unread.length ? header + formatPosts(unread) : "";
+    const raw = [intro, fullBlock].filter(Boolean).join("\n\n");
+    let prompt = raw;
+    if (triggerPosts.length && (member.wakeupContext ?? session.meta.wakeupContext) === "triggers") {
+      const index = buildSkippedIndex(unread.filter((p) => !triggers.has(p.seq)));
+      prompt = [intro, header + formatTriggers(triggerPosts), index].filter(Boolean).join("\n\n");
+    }
+
+    // A short resume is valid only on the accepted thread. Keep the full
+    // assignment available if this attempt is rejected and the thread resets.
+    ws.undelivered = prompt ? { intro: resume ? ws.initialPrompt : intro, briefSeq, triggers } : null;
+    ws.lockRetry = null;
+    ws.initialPrompt = null;
+    ws.initialBriefSeq = 0;
+    ws.wakeups.clear();
+    ws.queuedAt = null;
+    return {
+      prompt, rawBytes: utf8ByteLength(raw), renderedBytes: utf8ByteLength(prompt),
+      readThrough: unread.at(-1)?.seq || 0,
+      deliveredThrough: Math.max(briefSeq, triggerPosts.at(-1)?.seq || 0),
+    };
+  }
+
+  _postMonitor(swarmId, post) {
+    // A failed notification must not undo delivery or prevent finalization.
+    try { return this.postMessage(swarmId, { ...post, agent: "monitor" }); }
+    catch { return null; }
+  }
+
   async _executeTurnWithRetry(swarmId, name, ws) {
-    const key = workerKey(swarmId, name), maxRetries = envInt("CODEX_SWARM_MAX_RETRIES", 3, 0, 6);
+    const key = workerKey(swarmId, name);
+    const maxRetries = ws.lockRetry?.remaining ?? envInt("CODEX_SWARM_MAX_RETRIES", 3, 0, 6);
+    let remainingRetries = maxRetries;
     const idlePatch = { state: "waiting", retrying: false, nextRetryAt: null, queueReason: null };
+    const dispatchId = `dsp-${crypto.randomBytes(6).toString("hex")}`;
     const turnStartedAt = nowIso();
-    let initialPrompt = null;
-    let queuedAt = null;
+    if (!ws.initialPrompt && !ws.wakeups.size) return "done";
+    const current = () => this.board.sessions.get(swarmId)?.members[name];
+    const controller = new AbortController();
+    ws.abort = controller;
+    const { signal } = controller;
+    const canceled = () => {
+      const m = current();
+      return signal.aborted || this.closed || !m || m.killed;
+    };
+    const queuedAt = ws.queuedAt;
+    let dispatch = null;
+    let acceptedThreadId = null;
+    let terminal = { outcome: "paused", terminalReason: "interrupted" };
     let firstSlotGrantedAt = null;
     let hadProgress = false;
     let firstProgressAt = null;
@@ -1424,221 +1771,306 @@ export class SwarmRuntime {
     let startupRitualCount = 0;
     let interactiveHangSuspected = false;
     let turnUsageDelta = null;
+    let totalRawPromptBytes = 0;
+    let totalRenderedPromptBytes = 0;
+    let requestedEffort = null;
+    let sentEffort = null;
+    let observedEffort = null;
+    let lastGuardrailTriggered = null;
+    const attemptsLog = [];
+    let memberSnapshot = current();
 
-    for (let attempt = 0, prompt = null; ; attempt++) {
-      const session = this.board.sessions.get(swarmId), m = session?.members[name];
-      if (!m || m.killed || this.closed) return "aborted";
-      if (attempt === 0 && !ws.initialPrompt && !ws.wakeups.size) return "done";
+    const recordDispatch = () => {
+      const { outcome, errorKind = null, policyBlocked = false, errorMessage = null, terminalReason } = terminal;
+      const sess = this.board.sessions.get(swarmId);
+      const curM = sess?.members[name] || memberSnapshot;
+      if (!curM) return;
+      const eff = curM.effort || requestedEffort || defaultEffortForHarness(curM.harness || "codex");
+      recordRuntimeTurnTelemetry(this.dataDir, {
+        swarmId,
+        contextId: sess?.meta?.contextId || null,
+        workerName: name,
+        turn: curM.turns || 1,
+        threadId: curM.threadId || null,
+        dispatchId,
+        attempt: Math.max(1, attemptsLog.length),
+        attempts: attemptsLog,
+        terminalReason: terminalReason || outcome,
+        harness: curM.harness || "codex",
+        backend: curM.backend || backendFor(curM.harness || "codex", curM.pure),
+        pure: Boolean(curM.pure),
+        model: curM.resolvedModel || curM.model || null,
+        modelProvider: curM.modelProvider || null,
+        effort: eff,
+        requestedEffort: requestedEffort || eff,
+        sentEffort: sentEffort || eff,
+        observedEffort: observedEffort || null,
+        sandbox: curM.sandbox,
+        worktree: curM.workspace?.mode === "worktree",
+        autoWorktree: Boolean(curM.autoWorktree),
+        allowSharedCheckout: Boolean(curM.allowSharedCheckout),
+        outcome,
+        errorKind,
+        errorMessage,
+        policyBlocked: Boolean(policyBlocked),
+        retryCount: Math.max(0, attemptsLog.length - 1),
+        queuedAt,
+        startedAt: turnStartedAt,
+        slotGrantedAt: firstSlotGrantedAt,
+        firstProgressAt,
+        finishedAt: nowIso(),
+        promptBytes: totalRenderedPromptBytes,
+        renderedPromptBytes: totalRenderedPromptBytes,
+        rawPromptBytes: totalRawPromptBytes,
+        cacheCreationTokens: turnUsageDelta?.cacheCreationTokens || 0,
+        commandCount,
+        startupRitualCount,
+        interactiveHangSuspected,
+        peerWakeStreak: curM.peerWakeStreak || 0,
+        usage: turnUsageDelta,
+        usageIsDelta: true,
+        cumulativeUsage: curM.usage || null,
+        usageComplete: Boolean(curM.usageComplete || turnUsageDelta),
+        transcriptFile: sess ? this.board.transcriptFilePath?.(swarmId, name) : null,
+        compress: false,
+      });
+    };
 
-      // Acquire slot BEFORE popping queued prompts/wakeups or advancing read_seq so admission failures never lose work.
-      let slotAcquired = false;
-      for (let lockAttempt = 0; !slotAcquired; lockAttempt++) {
-        const s0 = this.board.sessions.get(swarmId), m0 = s0?.members[name];
-        if (!m0 || m0.killed || this.closed) return "aborted";
-        if (attempt === 0 && !ws.initialPrompt && !ws.wakeups.size) return "done";
-        ws.abort = new AbortController();
-        const cwd0 = m0.workspace?.actualCwd || s0.meta.cwd;
-        const checkoutId0 = getGitCheckoutIdentity(cwd0);
-        const slotMeta = {
-          swarmId, name,
-          isWriter: isWriteSandbox(m0.sandbox),
-          allowSharedCheckout: Boolean(m0.allowSharedCheckout),
-          checkoutRoot: m0.workspace?.mode === "worktree"
-            ? resolveCanonicalPath(m0.workspace.worktreeRoot || cwd0)
-            : (checkoutId0.topLevel || checkoutId0.canonicalPath),
-          serializeDir: m0.workspace?.serializeDir || null,
-        };
+    const canResume = (m) => !m.pure && acceptedThreadId && m.threadId === acceptedThreadId;
+    const retryPrompt = (m) => canResume(m) && (hadProgress || dispatch.renderedBytes > HUGE_PROMPT_REPLAY_BYTES)
+      ? RESUME_RETRY_PROMPT : dispatch.prompt;
+    try {
+      for (let attempt = 0; ; attempt++) {
+        if (canceled()) return "aborted";
+        const session = this.board.sessions.get(swarmId);
         try {
-          await this.slots.acquire(key, ws.abort.signal, slotMeta);
-          slotAcquired = true;
+          // Pop nothing until admission succeeds. The same signal covers lock
+          // contention, driver startup, the turn, and every retry sleep.
+          await this._acquireWorkerSlot(session, current(), signal);
         } catch (err) {
-          const wasAborted = Boolean(ws.abort?.signal?.aborted);
-          ws.abort = null;
-          if (isLockTimeout(err) && !wasAborted && !this.closed && !s0?.members[name]?.killed) {
-            if (lockAttempt >= 6) return "lock_backoff";
-            const backoffMs = Math.min(5_000, 250 * (lockAttempt + 1));
-            this.board.updateMember(swarmId, name, { queueReason: "lock_timeout" }, { immediate: false });
-            ws.abort = new AbortController();
-            await abortableSleep(backoffMs, ws.abort.signal);
-            const sleepAborted = Boolean(ws.abort?.signal?.aborted);
-            ws.abort = null;
-            if (sleepAborted || this.closed || this.board.sessions.get(swarmId)?.members[name]?.killed) return "aborted";
-            continue;
+          if (canceled()) return "aborted";
+          if (!isLockTimeout(err)) throw err;
+          if (dispatch) {
+            // The retry entered admission with an already consumed queue.
+            // Preserve newer wakes and the remaining retry limit across backoff.
+            const held = ws.undelivered;
+            if (held) {
+              for (const seq of held.triggers) ws.wakeups.add(seq);
+              ws.initialBriefSeq = held.briefSeq;
+              ws.undelivered = null;
+            }
+            ws.lockRetry = {
+              remaining: remainingRetries, original: dispatch.prompt,
+              resumeThreadId: !held && retryPrompt(current()) === RESUME_RETRY_PROMPT ? acceptedThreadId : null,
+            };
+            ws.initialPrompt = [held ? held.intro : dispatch.prompt, ws.initialPrompt].filter(Boolean).join("\n\n") || null;
+            ws.queuedAt ||= nowIso();
+            terminal = { outcome: "paused", errorKind: "lock_timeout", terminalReason: "lock_timeout" };
           }
-          return "aborted";
+          return "lock_backoff";
         }
-      }
 
-      const slotGrantedAt = nowIso();
-      if (!firstSlotGrantedAt) firstSlotGrantedAt = slotGrantedAt;
+        const attemptStartedAt = nowIso();
+        firstSlotGrantedAt ||= attemptStartedAt;
+        let durationTimer = null, durationWarnTimer = null;
+        let out, prompt;
+        let accepted = false, accepting = true;
+        try {
+          if (canceled()) return "aborted";
+          const m = current();
+          memberSnapshot = m;
+          if (!dispatch) {
+            dispatch = this._takeWorkerPrompt(session, m, ws);
+            if (!dispatch.prompt) return "done";
+            if (m.worktreeIntegratedAt) this.board.updateMember(swarmId, name, { worktreeIntegratedAt: null }, { immediate: false });
+            for (const wk of this._hungWarned) if (wk.startsWith(`${key}:`)) this._hungWarned.delete(wk);
+          }
+          prompt = attempt === 0 ? dispatch.prompt : retryPrompt(m);
+          const stepBytes = utf8ByteLength(prompt);
+          totalRenderedPromptBytes += stepBytes;
+          totalRawPromptBytes += attempt === 0 ? dispatch.rawBytes : stepBytes;
 
-      let out;
-      try {
-        const liveSession = this.board.sessions.get(swarmId);
-        const liveM = liveSession?.members[name];
-        if (!liveM || liveM.killed || this.closed) return "aborted";
-        if (attempt === 0) {
-          const intro = ws.initialPrompt; ws.initialPrompt = null;
-          queuedAt = ws.queuedAt; ws.queuedAt = null;
-          const triggers = new Set(ws.wakeups); ws.wakeups.clear();
-          const prevRead = liveM.read_seq || 0;
-          const posts = triggers.size
-            ? liveSession.posts.filter((p) => p.agent !== name && ((p.seq > prevRead && this.board.isPostVisibleTo(liveSession, name, p)) || triggers.has(p.seq)))
-            : [];
-          if (posts.length && posts.at(-1).seq > prevRead) this.board.updateMember(swarmId, name, { read_seq: posts.at(-1).seq }, { immediate: false });
-          initialPrompt = [intro, posts.length ? `New board message(s) for @${name}:\n\n${formatPosts(posts)}` : ""].filter(Boolean).join("\n\n");
-          if (!initialPrompt) return "done";
-          prompt = initialPrompt;
-          if (liveM.worktreeIntegratedAt) this.board.updateMember(swarmId, name, { worktreeIntegratedAt: null }, { immediate: false });
-          for (const wk of [...this._hungWarned]) if (wk.startsWith(`${swarmId}:${name}:`)) this._hungWarned.delete(wk);
+          const maxDurMs = Number(m.maxTurnDurationMs ?? session.meta.maxTurnDurationMs ?? 0);
+          if (Number.isFinite(maxDurMs) && maxDurMs >= 1_000) {
+            durationWarnTimer = setTimeout(() => {
+              const cur = this.board.sessions.get(swarmId)?.members[name];
+              if (!cur || cur.killed || this.closed) return;
+              const msg = `Turn duration guardrail warning: >=80% of ${(maxDurMs / 1000).toFixed(1)}s budget elapsed.`;
+              this.board.appendTranscript(swarmId, name, { type: "guardrail_warn", kind: "max_turn_duration_ms", maxTurnDurationMs: maxDurMs, message: msg });
+              this.board.updateMember(swarmId, name, { lastActivity: msg.slice(0, 110) }, { immediate: false });
+            }, Math.max(200, Math.floor(maxDurMs * 0.8)));
+            durationWarnTimer.unref?.();
+            durationTimer = setTimeout(() => {
+              const a = ws.active;
+              if (a) a.guardrailTriggered = "max_turn_duration_ms";
+              lastGuardrailTriggered = "max_turn_duration_ms";
+              const cur = this.board.sessions.get(swarmId)?.members[name];
+              if (!cur || cur.killed || this.closed) return;
+              const msg = `Turn duration guardrail reached (${(maxDurMs / 1000).toFixed(1)}s); interrupting turn.`;
+              this.board.appendTranscript(swarmId, name, { type: "guardrail_stop", kind: "max_turn_duration_ms", maxTurnDurationMs: maxDurMs, message: msg });
+              void this._interruptActive(swarmId, cur).catch(() => {});
+            }, maxDurMs);
+            durationTimer.unref?.();
+          }
+
+          const onAccepted = () => {
+            if (accepted || !accepting || canceled()) return;
+            accepted = true;
+            ws.undelivered = null;
+            const cur = current();
+            const patch = {};
+            if (dispatch.readThrough > (cur.read_seq || 0)) patch.read_seq = dispatch.readThrough;
+            if (dispatch.deliveredThrough > (cur.deliveredSeq || 0)) patch.deliveredSeq = dispatch.deliveredThrough;
+            if (Object.keys(patch).length) this.board.updateMember(swarmId, name, patch, { immediate: false });
+          };
+
+          const h = m.harness || "codex";
+          requestedEffort = m.effort || defaultEffortForHarness(h);
+          const opts = { onAccepted, maxTurnTokens: m.maxTurnTokens ?? session.meta.maxTurnTokens ?? null };
+          if (h !== "codex") out = await this._runExternalHarnessTurn(session, m, ws, prompt, opts);
+          else if (m.pure) out = await this._runPureTurn(session, m, ws, prompt, opts);
+          else out = await this._runSingleTurn(session, m, ws, prompt, opts);
+        } catch (err) {
+          out = { status: "failed", error: err };
+        } finally {
+          accepting = false;
+          clearTimeout(durationWarnTimer);
+          clearTimeout(durationTimer);
+          // A driver can report usage and then reject, or be interrupted
+          // before it returns a result. Capture the active delta exactly once.
+          const active = ws.active;
+          if (accepted) acceptedThreadId = active?.threadId || null;
+          sentEffort = out?.sentEffort || sentEffort;
+          observedEffort = out?.observedEffort || observedEffort;
+          lastGuardrailTriggered ||= out?.guardrailTriggered || active?.guardrailTriggered || null;
+          firstProgressAt ||= out?.firstProgressAt || active?.firstProgressAt || null;
+          commandCount += out?.commandCount ?? active?.commandCount ?? 0;
+          startupRitualCount += out?.startupRitualCount ?? active?.startupRitualCount ?? 0;
+          interactiveHangSuspected ||= Boolean(out?.interactiveHangSuspected || active?.interactiveHangSuspected);
+          hadProgress ||= Boolean(out?.progressItems || active?.progressItems);
+          turnUsageDelta = addUsage(turnUsageDelta, out?.usageDelta ?? activeUsageDelta(active));
+          ws.active = null;
+          this.slots.release(key);
         }
-        const h = liveM.harness || "codex";
-        if (h === "codex") {
-          out = liveM.pure
-            ? await this._runPureTurn(liveSession, liveM, ws, prompt)
-            : await this._runSingleTurn(liveSession, liveM, ws, prompt);
-        } else {
-          out = await this._runExternalHarnessTurn(liveSession, liveM, ws, prompt);
-        }
-        if (out.firstProgressAt && !firstProgressAt) firstProgressAt = out.firstProgressAt;
-        commandCount += out.commandCount || 0;
-        startupRitualCount += out.startupRitualCount || 0;
-        interactiveHangSuspected ||= Boolean(out.interactiveHangSuspected);
-        if (out.usageDelta) turnUsageDelta = addUsage(turnUsageDelta, out.usageDelta);
-      } catch (err) {
-        out = {
-          status: "failed",
-          error: {
-            message: err?.message || String(err),
-            ...(err?.code !== undefined ? { code: err.code } : {}),
-            ...(err?.rpcError ? { rpcError: err.rpcError } : {}),
-            ...(err?.codexErrorInfo !== undefined ? { codexErrorInfo: err.codexErrorInfo } : {}),
-            ...(err?.additionalDetails !== undefined ? { additionalDetails: err.additionalDetails } : {}),
-          },
-          finalAnswer: "", postedDuringTurn: false, progressItems: 0,
-        };
-      } finally {
-        this.slots.release(key);
-        ws.active = null;
-        ws.abort = null;
-      }
 
-      const fresh = this.board.sessions.get(swarmId)?.members[name];
-      if (!fresh || fresh.killed || this.closed) return "aborted";
-      if (fresh.workspace?.mode === "worktree") this._invalidateWorktreeOverview(swarmId);
-      hadProgress ||= out.progressItems > 0;
-      const emitTelemetry = (outcome, errorKind = null, { policyBlocked = false, errorMessage = null } = {}) => {
-        recordRuntimeTurnTelemetry(this.dataDir, {
-          swarmId,
-          contextId: session.meta.contextId || null,
-          workerName: name,
-          turn: fresh.turns || 1,
-          threadId: fresh.threadId || null,
-          harness: fresh.harness || "codex",
-          backend: fresh.backend || backendFor(fresh.harness || "codex", fresh.pure),
-          pure: Boolean(fresh.pure),
-          model: fresh.resolvedModel || fresh.model || null,
-          modelProvider: fresh.modelProvider || null,
-          effort: fresh.effort || defaultEffortForHarness(fresh.harness || "codex"),
-          sandbox: fresh.sandbox,
-          worktree: fresh.workspace?.mode === "worktree",
-          autoWorktree: Boolean(fresh.autoWorktree),
-          allowSharedCheckout: Boolean(fresh.allowSharedCheckout),
-          outcome,
-          errorKind,
-          errorMessage,
-          policyBlocked: Boolean(policyBlocked),
-          retryCount: attempt,
-          queuedAt,
-          startedAt: turnStartedAt,
-          slotGrantedAt: firstSlotGrantedAt,
-          firstProgressAt,
-          finishedAt: nowIso(),
-          promptBytes: Buffer.byteLength(initialPrompt || "", "utf8"),
-          commandCount,
-          startupRitualCount,
-          interactiveHangSuspected,
-          peerWakeStreak: fresh.peerWakeStreak || 0,
-          usage: turnUsageDelta,
-          usageIsDelta: true,
-          cumulativeUsage: fresh.usage || null,
-          usageComplete: Boolean(fresh.usageComplete || turnUsageDelta),
-          transcriptFile: this.board.transcriptFilePath(swarmId, name),
-          compress: false,
+        // In particular, an interrupt followed by a rejected thread/start
+        // must not be classified as a transient startup failure and retried.
+        if (canceled()) out = { status: "interrupted", error: null };
+        const cls = out.status === "completed" || out.status === "interrupted" ? null : classifyTurnError(out.error);
+        attemptsLog.push({
+          attempt: attempt + 1,
+          strategy: attempt === 0 ? "initial" : (prompt === RESUME_RETRY_PROMPT ? "resume_retry" : "replay"),
+          errorKind: out.status === "completed" ? null : (out.status === "interrupted" ? (lastGuardrailTriggered || "interrupted") : (cls?.kind || cls?.code || "failed")),
+          startedAt: attemptStartedAt, finishedAt: nowIso(),
         });
-      };
-
-      if (out.status === "completed") {
-        this.board.updateMember(swarmId, name, { ...idlePatch, retryCount: 0, lastError: null, policyBlocked: false, parked_on: { mode: "mentions", since: fresh.read_seq || 0 } });
-        if (!out.postedDuringTurn && out.finalAnswer.trim()) {
-          const safe = out.finalAnswer.trim().replace(/(?<![A-Za-z0-9_.-])@#main(?![A-Za-z0-9_-])/gi, "@all");
-          const hasAt = /(?<![A-Za-z0-9_.-])@#?[a-z0-9][a-z0-9_-]{0,31}(?![A-Za-z0-9_-])/i.test(safe);
-          try { this.postMessage(swarmId, { agent: name, text: hasAt ? safe : `@${fresh.addedBy || "coordinator"} ${safe}`, autoPosted: true }); } catch {}
-        }
-        emitTelemetry("succeeded", null);
-        return "done";
-      }
-      if (out.status === "interrupted") {
-        this.board.updateMember(swarmId, name, { ...idlePatch, state: fresh.killed ? "killed" : "waiting" });
-        emitTelemetry(fresh.killed ? "killed" : "paused", null);
-        return "aborted";
-      }
-      const cls = classifyTurnError(out.error);
-      if (cls.retryable && attempt < maxRetries && !fresh.killed && !this.closed) {
-        const delayMs = retryDelayMs(attempt + 1);
-        this.board.updateMember(swarmId, name, { state: "waiting", retrying: true, retryCount: attempt + 1, nextRetryAt: new Date(Date.now() + delayMs).toISOString(), lastActivity: `Retrying (${attempt + 1}/${maxRetries}, ${cls.kind}): ${cls.message.slice(0, 100)}` });
-        this.board.appendTranscript(swarmId, name, { type: "retry", code: cls.code, attempt: attempt + 1, maxRetries, message: `${cls.message} (${delayMs}ms)` });
-        ws.abort = new AbortController();
-        await abortableSleep(delayMs, ws.abort.signal);
-        const sleepAborted = Boolean(ws.abort?.signal?.aborted);
-        ws.abort = null;
-        const afterSleep = this.board.sessions.get(swarmId)?.members[name];
-        if (sleepAborted || !afterSleep || afterSleep.killed || this.closed) {
-          if (afterSleep && !afterSleep.killed) this.board.updateMember(swarmId, name, { ...idlePatch });
-          emitTelemetry(afterSleep?.killed ? "killed" : "paused", null);
-          return "aborted";
-        }
-        // Ephemeral pure runs have no saved thread; always retry with full prompt on fresh_exec.
-        prompt = !afterSleep.pure && hadProgress ? RESUME_RETRY_PROMPT : initialPrompt;
-        continue;
-      }
-      const errRecord = {
-        code: cls.code, kind: cls.kind, message: cls.message, retryable: cls.retryable,
-        ...(cls.rpcCode != null ? { rpcCode: cls.rpcCode } : {}),
-        ...(cls.details ? { details: cls.details } : {}),
-        at: nowIso(),
-      };
-      if (cls.kind === "policy_blocked") {
-        const alreadyBlocked = Boolean(fresh.policyBlocked);
-        this.board.updateMember(swarmId, name, {
-          ...idlePatch, policyBlocked: true, lastError: errRecord,
-          lastActivity: `Policy blocked (${cls.code}): ${cls.message.slice(0, 110)}`,
-        });
-        this.board.appendTranscript(swarmId, name, { type: "error", code: cls.code, kind: cls.kind, message: cls.message });
-        if (!alreadyBlocked) {
-          const targetMention = fresh.addedBy && fresh.addedBy !== "coordinator" ? `@coordinator @${fresh.addedBy}` : "@coordinator";
-          this.postMessage(swarmId, {
-            agent: "monitor", channel: defaultCh(session, fresh), kind: "system",
-            text: `${targetMention} [policy] worker "${name}" was blocked by ${cls.code || "cyberPolicy"}: ${cls.message.slice(0, 220)}. Auto-reping and peer wakeups are paused; recover with codex_worker_control{action:"reset_thread", name:"${name}"} (optionally changing model/modelProvider) before re-assigning.`,
+        const fresh = current();
+        if (!fresh || fresh.killed || this.closed) return "aborted";
+        if (fresh.workspace?.mode === "worktree") this._invalidateWorktreeOverview(swarmId);
+        if (out.status === "completed") {
+          this.board.updateMember(swarmId, name, {
+            ...idlePatch, retryCount: 0, lastError: null, policyBlocked: false,
+            parked_on: { mode: "mentions", since: fresh.read_seq || 0 },
           });
+          terminal = { outcome: "succeeded", terminalReason: "completed" };
+          if (!out.postedDuringTurn && out.finalAnswer?.trim()) {
+            const autoEnv = extractLeadingAutoRouting(out.finalAnswer, fresh.addedBy || "coordinator");
+            try { this.postMessage(swarmId, { agent: name, ...autoEnv, autoPosted: true }); } catch {}
+          }
+          return "done";
         }
-        emitTelemetry("failed", "policy_blocked", { policyBlocked: true, errorMessage: cls.message });
+        if (out.status === "interrupted") {
+          terminal = { outcome: "paused", errorKind: lastGuardrailTriggered, terminalReason: lastGuardrailTriggered || "interrupted" };
+          if (lastGuardrailTriggered) this.board.updateMember(swarmId, name, {
+            ...idlePatch, lastActivity: `Stopped by ${lastGuardrailTriggered} guardrail.`,
+          });
+          return "aborted";
+        }
+
+        // A thread id alone says nothing about whether this prompt reached it.
+        // Allow at most one expensive replay if we cannot resume the same turn.
+        const expensive = (fresh.pure && dispatch.renderedBytes > PURE_LARGE_PROMPT_BYTES)
+          || (!canResume(fresh) && (dispatch.renderedBytes > HUGE_PROMPT_REPLAY_BYTES || turnUsageDelta?.inputTokens >= RETRY_SUBSTANTIAL_TOKENS));
+        const effectiveMaxRetries = expensive ? Math.min(maxRetries, 1) : maxRetries;
+        if (cls.retryable && attempt < effectiveMaxRetries) {
+          remainingRetries = effectiveMaxRetries - attempt - 1;
+          const delayMs = retryDelayMs(attempt + 1);
+          this.board.updateMember(swarmId, name, {
+            state: "waiting", retrying: true, retryCount: attempt + 1, nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
+            lastActivity: `Retrying (${attempt + 1}/${effectiveMaxRetries}, ${cls.kind}): ${cls.message.slice(0, 100)}`,
+          });
+          this.board.appendTranscript(swarmId, name, { type: "retry", code: cls.code, attempt: attempt + 1, maxRetries: effectiveMaxRetries, message: `${cls.message} (${delayMs}ms)` });
+          await abortableSleep(delayMs, signal);
+          continue;
+        }
+        terminal = {
+          outcome: "failed", policyBlocked: cls.kind === "policy_blocked", errorKind: cls.kind || cls.code,
+          terminalReason: cls.kind || cls.code || "failed", errorMessage: cls.message,
+        };
+        const errRecord = {
+          code: cls.code, kind: cls.kind, message: cls.message, retryable: cls.retryable,
+          ...(cls.rpcCode != null ? { rpcCode: cls.rpcCode } : {}),
+          ...(cls.details ? { details: cls.details } : {}),
+          at: nowIso(),
+        };
+        if (cls.kind === "policy_blocked") {
+          const alreadyBlocked = Boolean(fresh.policyBlocked);
+          this.board.updateMember(swarmId, name, {
+            ...idlePatch, policyBlocked: true, lastError: errRecord,
+            lastActivity: `Policy blocked (${cls.code}): ${cls.message.slice(0, 110)}`,
+          });
+          this.board.appendTranscript(swarmId, name, { type: "error", code: cls.code, kind: cls.kind, message: cls.message });
+          if (!alreadyBlocked) {
+            const wakeTargets = fresh.addedBy && fresh.addedBy !== "coordinator" ? ["coordinator", fresh.addedBy] : ["coordinator"];
+            const targetMention = wakeTargets.map((t) => `@${t}`).join(" ");
+            this._postMonitor(swarmId, {
+              channel: defaultCh(session, fresh), kind: "system",
+              text: `${targetMention} [policy] worker "${name}" was blocked by ${cls.code || "cyberPolicy"}: ${cls.message.slice(0, 220)}. Auto-reping and peer wakeups are paused; recover with codex_worker_control{action:"reset_thread", name:"${name}"} (optionally changing model/modelProvider) before re-assigning.`,
+              routing: { kind: "monitor", wakeTargets, all: false, suppressProseMentions: true },
+            });
+          }
+          return "done";
+        }
+        this.board.updateMember(swarmId, name, { ...idlePatch, lastError: errRecord, lastActivity: `Failed (${cls.kind}): ${cls.message.slice(0, 120)}` });
+        this.board.appendTranscript(swarmId, name, { type: "error", code: cls.code, kind: cls.kind, message: cls.message });
+        const errRecipient = fresh.addedBy || "coordinator";
+        this._postMonitor(swarmId, {
+          channel: defaultCh(session, fresh), kind: "system",
+          text: `@${errRecipient} [error] worker "${name}" turn failed (${cls.code}/${cls.kind}): ${cls.message.slice(0, 220)}.${fresh.pure ? "" : ` Switch model with codex_worker_control{action:"model"}, reset with action:"reset_thread", or re-ping to retry.`}`,
+          routing: { kind: "monitor", wakeTargets: [errRecipient], all: false, suppressProseMentions: true },
+        });
         return "done";
       }
-      this.board.updateMember(swarmId, name, { ...idlePatch, lastError: errRecord, lastActivity: `Failed (${cls.kind}): ${cls.message.slice(0, 120)}` });
-      this.board.appendTranscript(swarmId, name, { type: "error", code: cls.code, kind: cls.kind, message: cls.message });
-      this.postMessage(swarmId, { agent: "monitor", channel: defaultCh(session, fresh), kind: "system", text: `@${fresh.addedBy || "coordinator"} [error] worker "${name}" turn failed (${cls.code}/${cls.kind}): ${cls.message.slice(0, 220)}.${fresh.pure ? "" : ` Switch model with codex_worker_control{action:"model"}, reset with action:"reset_thread", or re-ping to retry.`}` });
-      emitTelemetry("failed", cls.kind || cls.code, { errorMessage: cls.message });
-      return "done";
+    } catch (err) {
+      if (canceled()) return "aborted";
+      const failure = classifyTurnError(err);
+      terminal = { outcome: "failed", terminalReason: "dispatch_error", errorKind: failure.kind, errorMessage: failure.message };
+      try {
+        this.board.updateMember(swarmId, name, {
+          ...idlePatch, lastError: { ...failure, at: nowIso() }, lastActivity: `Dispatch failed: ${failure.message.slice(0, 120)}`,
+        });
+      } catch {}
+      return firstSlotGrantedAt ? "done" : "lock_backoff";
+    } finally {
+      ws.abort = null;
+      const m = current();
+      if (m?.killed || memberSnapshot?.killed) terminal = { outcome: "killed", terminalReason: "killed" };
+      else if (this.closed || !m) terminal = { outcome: "paused", terminalReason: this.closed ? "runtime_closed" : "session_deleted" };
+      if (m && !m.killed && (m.retrying || m.state === "working" || m.queueReason || m.nextRetryAt)) {
+        try { this.board.updateMember(swarmId, name, idlePatch); } catch {}
+      }
+      if (firstSlotGrantedAt) recordDispatch();
     }
   }
 
-  async _runExternalHarnessTurn(session, member, ws, text) {
+  async _runExternalHarnessTurn(session, member, ws, text, opts = {}) {
     const swarmId = session.swarmId;
     const name = member.name;
     const harness = member.harness || "codex";
     const driver = this.drivers[harness];
     assert(driver, `Unsupported harness "${harness}".`);
+    const isCanceled = () => Boolean(this.closed || ws.abort?.signal?.aborted || !this.board.sessions.get(swarmId)?.members[name] || this.board.sessions.get(swarmId)?.members[name]?.killed);
+    if (isCanceled()) return { status: "interrupted", error: null, postedDuringTurn: false, progressItems: 0, finalAnswer: "" };
+
     const key = workerKey(swarmId, name);
     const cwd = member.workspace?.actualCwd || session.meta.cwd;
     const instructions = buildWorkerInstructions(session, member, { rulesFile: this.rulesFile });
@@ -1648,6 +2080,7 @@ export class SwarmRuntime {
     let bridgeToken = null;
     if (!member.pure) {
       bridgeSocketPath = await this.bridge.ensureStarted();
+      if (isCanceled()) return { status: "interrupted", error: null, postedDuringTurn: false, progressItems: 0, finalAnswer: "" };
       bridgeToken = this.bridge.issueToken(swarmId, name);
     }
 
@@ -1662,10 +2095,13 @@ export class SwarmRuntime {
       try { extraEnv = resolveProviderEnv(member.modelProvider).env; } catch {}
     }
 
+    const reqEffort = member.effort || defaultEffortForHarness(harness);
+    const normSentEffort = normalizeEffortForHarness(harness, reqEffort);
     const startedAt = nowIso();
     const active = {
       kind: "external",
       swarmId, name, harness, threadId: member.threadId || null, turnId: `${harness}-${Date.now()}`,
+      maxTurnTokens: opts.maxTurnTokens ?? null, tokenWarned: false, guardrailTriggered: null,
       postedDuringTurn: false, progressItems: 0, commandCount: 0, startupRitualCount: 0,
       interactiveHangSuspected: false, activeCommands: new Map(), startedAt, lastProgressAt: startedAt,
       firstProgressAt: null, turnUsage: null, lastTurnUsage: null,
@@ -1679,7 +2115,6 @@ export class SwarmRuntime {
       lastProgressAt: startedAt,
       lastActivity: `Starting ${member.pure ? "pure " : ""}${hLabel}...`,
     });
-
     const res = await driver.runTurn({
       workerKey: key,
       sessionDir: session.dir,
@@ -1689,7 +2124,7 @@ export class SwarmRuntime {
       sandbox: member.sandbox,
       model: member.model || null,
       modelProvider: member.modelProvider || null,
-      effort: member.effort || defaultEffortForHarness(harness),
+      effort: reqEffort,
       pure: Boolean(member.pure),
       prompt: text,
       instructions,
@@ -1700,7 +2135,15 @@ export class SwarmRuntime {
       bridgeToken,
       extraEnv,
       signal: ws.abort?.signal,
+      onAccepted: opts.onAccepted,
       onEvent: (ev) => {
+        if (ws.active !== active) return;
+        // Pi/OMP can announce the session during get_state, before sending the
+        // prompt. Only a turn acknowledgement or actual output proves delivery.
+        if (ev.type === "turnStarted" || ev.type === "turnAccepted" || ev.type === "item"
+          || (ev.type === "delta" && ev.delta) || (ev.type === "usage" && !usageIsZero(normUsage(ev.usage)))) {
+          opts.onAccepted?.();
+        }
         if (ev.type === "threadStarted" && ev.threadId) {
           active.threadId = ev.threadId;
           if (!member.pure) this.threadIndex.set(ev.threadId, { swarmId, name });
@@ -1715,7 +2158,7 @@ export class SwarmRuntime {
           if (!active.firstProgressAt) active.firstProgressAt = now;
           this._appendDelta(active, ev.itemId || "_default", ev.delta, now);
         } else if (ev.type === "usage" && ev.usage) {
-          this._applyTurnUsage(active, ev.usage);
+          this._applyTurnUsage(active, ev.usage, ev);
         } else if (ev.type === "item") {
           this._onItemEvent(active, ev.phase, ev.item);
         }
@@ -1723,13 +2166,15 @@ export class SwarmRuntime {
     });
 
     if (res.threadId && res.threadId !== active.threadId) {
+      active.threadId = res.threadId;
       if (!member.pure) this.threadIndex.set(res.threadId, { swarmId, name });
       this.board.updateMember(swarmId, name, { threadId: res.threadId });
     }
     if (res.resolvedModel) {
       this.board.updateMember(swarmId, name, { resolvedModel: res.resolvedModel });
     }
-    if (res.usage) this._applyTurnUsage(active, res.usage);
+    if (res.accepted === true || res.status === "completed") opts.onAccepted?.();
+    if (res.usage) this._applyTurnUsage(active, res.usage, { terminal: true });
     const usageDelta = active.turnUsage || normUsage(res.usage);
     return {
       status: res.status || "failed",
@@ -1742,23 +2187,36 @@ export class SwarmRuntime {
       interactiveHangSuspected: active.interactiveHangSuspected,
       usage: usageDelta,
       usageDelta,
+      sentEffort: res.sentEffort ?? normSentEffort ?? null,
+      observedEffort: res.observedEffort ?? null,
+      guardrailTriggered: active.guardrailTriggered || null,
       finalAnswer: res.finalAnswer || active.finalAnswer || active.lastAgentText || [...active.deltas.values()].join(""),
     };
   }
 
-  async _runPureTurn(session, member, ws, text) {
+  async _runPureTurn(session, member, ws, text, opts = {}) {
     const swarmId = session.swarmId, name = member.name, cwd = member.workspace?.actualCwd || session.meta.cwd;
+    if (this.closed || ws.abort?.signal?.aborted || member.killed) {
+      return { status: "interrupted", error: null, postedDuringTurn: false, progressItems: 0, finalAnswer: "" };
+    }
     const instructions = buildWorkerInstructions(session, member, { rulesFile: this.rulesFile });
     const fullPrompt = `${instructions}\n\n${text}`;
     const lastMessageFile = path.join(session.dir, "pure", `${name}-t${(member.turns || 0) + 1}.last.md`);
     const checkoutId = getGitCheckoutIdentity(cwd);
     const provider = member.modelProvider || null;
     const providerEnv = provider ? resolveProviderEnv(provider).env : null;
-    const effort = provider ? clampProviderEffort(member.effort || DEFAULT_EFFORT) : (member.effort || DEFAULT_EFFORT);
+    const reqEffort = member.effort || DEFAULT_EFFORT;
+    const resolvedEffort = resolveCodexEffort(reqEffort, member.model || null, {
+      codexHome: this.appServer.codexHome || null,
+      modelProvider: provider,
+    });
+    const effort = provider ? clampProviderEffort(resolvedEffort, provider) : resolvedEffort;
     const startedAt = nowIso();
     const active = {
       kind: "pure",
-      swarmId, name, threadId: null, turnId: null, postedDuringTurn: false, progressItems: 0,
+      swarmId, name, threadId: null, turnId: null,
+      maxTurnTokens: opts.maxTurnTokens ?? null, tokenWarned: false, guardrailTriggered: null,
+      postedDuringTurn: false, progressItems: 0,
       commandCount: 0, startupRitualCount: 0, interactiveHangSuspected: false,
       activeCommands: new Map(), startedAt, lastProgressAt: startedAt,
       firstProgressAt: null, turnUsage: null, lastTurnUsage: null,
@@ -1785,16 +2243,18 @@ export class SwarmRuntime {
       skipGitRepoCheck: !checkoutId.isGit,
       signal: ws.abort?.signal,
       onEvent: (ev) => {
+        if (ev.type === "turnStarted" || ev.type === "item" || ev.type === "usage") opts.onAccepted?.();
         if (ev.type === "threadStarted" && ev.threadId) {
           this.board.updateMember(swarmId, name, { threadId: ev.threadId });
         } else if (ev.type === "usage" && ev.usage) {
-          this._applyTurnUsage(active, ev.usage);
+          this._applyTurnUsage(active, ev.usage, ev);
         } else if (ev.type === "item") {
           this._onItemEvent(active, ev.phase, ev.item);
         }
       },
     });
-    if (res.usage) this._applyTurnUsage(active, res.usage);
+    if (res.status === "completed") opts.onAccepted?.();
+    if (res.usage) this._applyTurnUsage(active, res.usage, { terminal: true });
     const usageDelta = active.turnUsage || normUsage(res.usage);
     return {
       ...res,
@@ -1804,21 +2264,37 @@ export class SwarmRuntime {
       interactiveHangSuspected: active.interactiveHangSuspected,
       usage: usageDelta,
       usageDelta,
+      sentEffort: res.sentEffort ?? effort ?? null,
+      observedEffort: res.observedEffort ?? null,
+      guardrailTriggered: active.guardrailTriggered || null,
     };
   }
 
-  async _runSingleTurn(session, member, ws, text) {
+  async _runSingleTurn(session, member, ws, text, opts = {}) {
     const swarmId = session.swarmId, name = member.name, cwd = member.workspace?.actualCwd || session.meta.cwd;
+    const isCanceled = () => {
+      const curM = this.board.sessions.get(swarmId)?.members[name];
+      return Boolean(this.closed || ws.abort?.signal?.aborted || !curM || curM.killed);
+    };
+    const abortEarly = async () => {
+      const curM = this.board.sessions.get(swarmId)?.members[name];
+      if (curM?.killed && curM.threadId) await this._tryDeleteThreadTree(swarmId, curM);
+      return { status: "interrupted", error: null, postedDuringTurn: false, progressItems: 0, finalAnswer: "" };
+    };
+    if (isCanceled()) return abortEarly();
+
     const provider = member.modelProvider || null;
     const provOpts = provider ? buildCodexProviderOptions(provider) : null;
     if (provOpts?.childEnv && Object.keys(provOpts.childEnv).length && typeof this.appServer.ensureEnv === "function") {
       await this.appServer.ensureEnv(provOpts.childEnv, { canRestart: !this._hasOtherActiveCodexTurn(swarmId, name) });
+      if (isCanceled()) return abortEarly();
     }
     let threadId = member.threadId;
     if (threadId && member.threadModelProvider !== undefined && (member.threadModelProvider || null) !== (provider || null)) {
       throw new Error(`Worker @${name} thread belongs to provider ${member.threadModelProvider || "openai"}, cannot reuse with provider ${provider || "openai"}. Use action="reset_thread" first.`);
     }
-    let procGeneration = this.appServer.procGeneration ?? null;
+    const genBeforeOpen = this.appServer.procGeneration ?? null;
+    let procGeneration = genBeforeOpen;
     if (!threadId) {
       const instructions = buildWorkerInstructions(session, member, { rulesFile: this.rulesFile });
       const opened = member.forkParent
@@ -1838,6 +2314,10 @@ export class SwarmRuntime {
       this.board.updateMember(swarmId, name, {
         threadId, threadModelProvider: provider || null, resolvedModel: opened.model || member.model || null,
       });
+      if (isCanceled()) return abortEarly();
+      if (this.appServer.procGeneration != null && procGeneration != null && this.appServer.procGeneration !== procGeneration) {
+        throw new Error("codex app-server restarted during thread startup; retrying.");
+      }
     } else if (!this.appServer.loadedThreads.has(threadId) || ws.modelReset) {
       const swapModel = ws.modelReset
         ? (member.model || (provider ? (PROVIDER_DEFAULT_MODEL[provider] || null) : (this._localModels().defaultModel || null)))
@@ -1850,12 +2330,17 @@ export class SwarmRuntime {
       procGeneration = resumed.procGeneration ?? this.appServer.procGeneration ?? null;
       ws.modelReset = false;
       if (resumed.model) this.board.updateMember(swarmId, name, { resolvedModel: resumed.model });
+      if (isCanceled()) return abortEarly();
+      if (this.appServer.procGeneration != null && procGeneration != null && this.appServer.procGeneration !== procGeneration) {
+        throw new Error("codex app-server restarted during thread resume; retrying.");
+      }
+    } else {
+      procGeneration = this.appServer.procGeneration ?? procGeneration;
     }
+
     const cur = this.board.sessions.get(swarmId)?.members[name];
-    if (this.closed || !cur || cur.killed) {
-      if (cur?.killed && cur.threadId) await this._tryDeleteThreadTree(swarmId, cur);
-      return { status: "interrupted", error: null, postedDuringTurn: false, progressItems: 0, finalAnswer: "" };
-    }
+    if (isCanceled()) return abortEarly();
+
     const baselineBefore = cur.usageTurnBaseline?.threadId === threadId && cur.usageTurnBaseline?.total
       ? normUsage(cur.usageTurnBaseline.total)
       : (!cur.usageTurnBaseline && cur.threadId === threadId && cur.usageReported ? normUsage(cur.usage) : null);
@@ -1866,6 +2351,7 @@ export class SwarmRuntime {
       kind: "appserver",
       procGeneration: procGeneration ?? this.appServer.procGeneration ?? null,
       swarmId, name, threadId, turnId: null, earlyCompletions: new Map(),
+      baselineBefore, maxTurnTokens: opts.maxTurnTokens ?? null, tokenWarned: false, guardrailTriggered: null,
       postedDuringTurn: false, progressItems: 0,
       commandCount: 0, startupRitualCount: 0, interactiveHangSuspected: false,
       activeCommands: new Map(), startedAt, lastProgressAt: startedAt,
@@ -1877,25 +2363,51 @@ export class SwarmRuntime {
       state: "working", retrying: false, nextRetryAt: null, queueReason: null,
       turns: (cur.turns || 0) + 1, lastProgressAt: startedAt, lastActivity: "Starting turn...",
     });
-    const effort = provider ? clampProviderEffort(cur.effort || DEFAULT_EFFORT) : (cur.effort || DEFAULT_EFFORT);
-    const started = await this.appServer.startTurn({
-      threadId, text, model: cur.model || null, effort, sandboxPolicy: toSandboxPolicy(cur.sandbox, cwd),
+
+    // Resolve effort once per provider and clamp custom providers LAST.
+    const reqEffort = cur.effort || DEFAULT_EFFORT;
+    const resolvedEffort = resolveCodexEffort(reqEffort, cur.model || null, {
+      codexHome: this.appServer.codexHome || null,
+      modelProvider: provider,
     });
+    const effort = provider ? clampProviderEffort(resolvedEffort, provider) : resolvedEffort;
+
+    let started;
+    try {
+      started = await this.appServer.startTurn({
+        threadId, text, model: cur.model || null, modelProvider: provider, effort,
+        sandboxPolicy: toSandboxPolicy(cur.sandbox, cwd),
+      });
+    } catch (err) {
+      if (isCanceled()) {
+        return { status: "interrupted", error: null, postedDuringTurn: active.postedDuringTurn, progressItems: active.progressItems, finalAnswer: "", sentEffort: effort };
+      }
+      throw err;
+    }
+
     active.turnId = started.turnId;
-    if (active.turnId && active.earlyCompletions.has(active.turnId)) {
-      const early = active.earlyCompletions.get(active.turnId);
-      active.earlyCompletions.delete(active.turnId);
-      active.finish(early);
+    const early = active.earlyCompletions.get(active.turnId);
+    active.earlyCompletions.clear();
+    const genChangedAfterStart = this.appServer.procGeneration != null && active.procGeneration != null && this.appServer.procGeneration !== active.procGeneration;
+    if (isCanceled() || genChangedAfterStart) {
+      if (active.turnId && !early && !genChangedAfterStart) {
+        await this.appServer.interruptTurn({ threadId, turnId: active.turnId }).catch(() => {});
+      }
+      if (!active.finished) {
+        if (genChangedAfterStart && !isCanceled()) {
+          active.finish({ status: "failed", error: { message: "codex app-server restarted during turn/start", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } });
+        } else {
+          active.finish({ status: "interrupted", error: null });
+        }
+      }
+    } else if (!active.finished) {
+      assert(active.turnId, "turn/start returned no turn id.");
+      if (early) active.finish(early);
+      opts.onAccepted?.();
     }
-    if (active.finished || this.closed || this.board.sessions.get(swarmId)?.members[name]?.killed) {
-      if (!active.finished && active.turnId) void this.appServer.interruptTurn({ threadId, turnId: active.turnId }).catch(() => {});
-      active.finish({ status: "interrupted", error: null });
-    }
+
     const completed = await donePromise;
-    const usageDelta = !active.turnUsage ? null
-      : (baselineBefore && active.turnUsage.inputTokens >= baselineBefore.inputTokens && active.turnUsage.outputTokens >= baselineBefore.outputTokens)
-        ? subUsage(active.turnUsage, baselineBefore)
-        : active.turnUsage;
+    const usageDelta = activeUsageDelta(active);
     return {
       status: completed.status || "failed",
       error: completed.error || null,
@@ -1907,6 +2419,9 @@ export class SwarmRuntime {
       interactiveHangSuspected: active.interactiveHangSuspected,
       usage: usageDelta,
       usageDelta,
+      sentEffort: started.sentEffort ?? effort ?? null,
+      observedEffort: completed.observedEffort ?? started.observedEffort ?? null,
+      guardrailTriggered: active.guardrailTriggered || null,
       finalAnswer: active.finalAnswer || active.lastAgentText || [...active.deltas.values()].join(""),
     };
   }
@@ -1931,16 +2446,17 @@ export class SwarmRuntime {
       nextActivity = item.text.trim().split(/\r?\n/)[0].slice(0, 110);
     } else if (item.type === "commandExecution") {
       const cmd = String(item.command || "");
+      const cmdIdHint = item.id ?? item.itemId ?? item.callId ?? item.tool_use_id ?? item.toolCallId ?? null;
       if (phase === "started") {
         active.commandCount++;
-        const cmdId = item.id || `cmd-${active.commandCount}`;
+        const cmdId = cmdIdHint || `cmd-${active.commandCount}`;
         const interactive = INTERACTIVE_CMD_RE.test(cmd);
         if (active.commandCount <= 5 && STARTUP_RITUAL_RE.test(cmd)) active.startupRitualCount++;
         if (interactive) active.interactiveHangSuspected = true;
         active.activeCommands?.set(cmdId, { command: cmd, startedAt: Date.now(), interactive });
       } else if (phase === "completed") {
-        if (item.id && active.activeCommands?.has(item.id)) active.activeCommands.delete(item.id);
-        else if (!item.id && active.activeCommands?.size) active.activeCommands.delete(active.activeCommands.keys().next().value);
+        if (cmdIdHint && active.activeCommands?.has(cmdIdHint)) active.activeCommands.delete(cmdIdHint);
+        else if (!cmdIdHint && active.activeCommands?.size) active.activeCommands.delete(active.activeCommands.keys().next().value);
         log({ type: "commandExecution", command: cmd, status: item.status, exitCode: item.exitCode ?? null, aggregatedOutput: String(item.aggregatedOutput || "").slice(0, 4000) });
       }
       nextActivity = `${phase === "started" ? "Running" : "Ran"}: ${cmd.slice(0, 90)}`;
@@ -1970,6 +2486,109 @@ export class SwarmRuntime {
     return this._handleWorkerToolCall(ref.swarmId, ref.name, params.tool, params.arguments);
   }
 
+  _readBoardForWorker(swarmId, workerName, args = {}) {
+    for (const key of ["maxTotalBytes", "maxPostChars", "maxBytes", "offsetBytes"]) {
+      if (args[key] == null) continue;
+      const min = key === "offsetBytes" ? 0 : 1;
+      assert(Number.isSafeInteger(args[key]) && args[key] >= min, `${key} must be an integer >= ${min}.`);
+    }
+    const jsonBytes = (obj) => utf8ByteLength(JSON.stringify(obj));
+    if (args.status) {
+      const st = this.board.getStatusTable(swarmId);
+      const status = !args.compact ? st : {
+        swarmId: st.swarmId, head: st.head,
+        ...(st.doneAt ? { doneAt: st.doneAt } : {}),
+        members: st.members.map((m) => ({
+          name: m.name, state: m.retrying ? "retrying" : m.state, read: m.read_seq || 0, post: m.last_post_seq || 0,
+        })),
+      };
+      if (args.maxTotalBytes != null && jsonBytes(status) > args.maxTotalBytes) {
+        throw new RangeError("maxTotalBytes is too small for the status table. Use compact or increase maxTotalBytes.");
+      }
+      return status;
+    }
+
+    const hasSeqs = Array.isArray(args.seqs);
+    const windowed = args.maxBytes != null || args.offsetBytes > 0;
+    const summary = Boolean(args.summary && !windowed);
+    const full = Boolean(args.full);
+    const totalCap = args.maxTotalBytes ?? (summary || (args.compact && !full) ? WORKER_COMPACT_MAX_TOTAL_BYTES : null);
+    const maxPostChars = summary ? (args.maxPostChars ?? 120)
+      : full ? null : (args.maxPostChars ?? (args.compact ? WORKER_COMPACT_MAX_POST_CHARS : null));
+    const raw = this.readBoard(swarmId, {
+      viewer: workerName, since: args.since, beforeSeq: args.beforeSeq, seqs: args.seqs,
+      limit: args.limit, channel: args.channel, updateCursor: false,
+    });
+
+    // Measure the exact item projection returned below, including continuation
+    // fields. Byte windows and summaries use the same selector as normal reads.
+    const project = (p) => {
+      if (summary) return { seq: p.seq, ch: p.channel, from: p.agent, summary: p.text };
+      if (!args.compact) return p;
+      return {
+        seq: p.seq, ch: p.channel, from: p.agent, text: p.text,
+        ...(windowed || p.truncated ? { truncated: p.truncated, totalBytes: p.totalBytes, nextOffsetBytes: p.nextOffsetBytes } : {}),
+        ...(windowed ? { offsetBytes: p.offsetBytes, returnedBytes: p.returnedBytes } : {}),
+      };
+    };
+    let page = raw;
+    if (summary || windowed || args.compact || full || maxPostChars != null || totalCap != null) {
+      const direction = !hasSeqs && args.since != null ? "forward" : "backward";
+      // The shared selector budgets the messages array. Reserve the envelope
+      // as well, then account for any cursor fields added by a cut.
+      const base = { swarmId: raw.swarmId, head: raw.head, messages: [], hasMore: false };
+      let arrayCap = totalCap == null ? null : totalCap - (jsonBytes(base) - 2);
+      for (;;) {
+        if (arrayCap != null && arrayCap < 2) throw new RangeError("maxTotalBytes is too small for a board page.");
+        const selected = selectByteBudgetedPosts(raw.messages, {
+          direction, summary, full, maxPostChars, maxTotalBytes: arrayCap,
+          offsetBytes: args.offsetBytes ?? 0, maxBytes: args.maxBytes ?? null, serializeItem: project,
+        });
+        const beforeSeq = selected.beforeSeq ?? raw.beforeSeq;
+        page = {
+          ...base,
+          messages: selected.posts.map(project),
+          hasMore: Boolean(raw.hasMore || selected.droppedSeqs.length || (windowed && selected.truncatedCount)),
+          ...(!summary && !windowed && selected.truncatedCount ? { truncatedCount: selected.truncatedCount } : {}),
+          ...(direction === "forward" && selected.nextSince != null ? { nextSince: selected.nextSince } : {}),
+          ...(beforeSeq != null ? { beforeSeq } : {}),
+        };
+        if (totalCap == null) break;
+        const over = jsonBytes(page) - totalCap;
+        if (over <= 0) break;
+        arrayCap -= over;
+      }
+    }
+
+    // An explicit lookup, channel history or newest-first cut is not evidence
+    // that earlier unseen posts were read. Commit only after selection succeeds.
+    if (!hasSeqs && args.beforeSeq == null && page.beforeSeq == null && (!args.channel || args.channel === "*")) {
+      const reader = this.board.sessions.get(raw.swarmId)?.members[workerName];
+      const through = page.messages.at(-1)?.seq;
+      if (reader && through > (reader.read_seq || 0)) {
+        this.board.updateMember(raw.swarmId, workerName, { read_seq: through }, { immediate: false });
+      }
+    }
+    return page;
+  }
+
+  _getStatusForWorker(swarmId, { compact = false, verbose = false } = {}) {
+    if (!compact || verbose) return this.getStatus(swarmId);
+    const session = this.board.resolveSwarm(swarmId);
+    const table = this.board.getStatusTable(session.swarmId);
+    return {
+      swarmId: session.swarmId,
+      head: table.head,
+      ...(session.meta.doneAt ? { doneAt: session.meta.doneAt } : {}),
+      members: table.members.map((m) => ({
+        name: m.name,
+        state: m.retrying ? "retrying" : (this.isWorkerQueued(session.swarmId, m.name) ? `${m.state}:queued` : m.state),
+        read: m.read_seq || 0,
+        post: m.last_post_seq || 0,
+      })),
+    };
+  }
+
   async _handleWorkerToolCall(swarmId, name, tool, rawArgs) {
     const worker = this.board.sessions.get(swarmId)?.members[name];
     if (!worker || worker.killed) return { success: false, text: "Unknown or killed worker thread." };
@@ -1988,10 +2607,10 @@ export class SwarmRuntime {
           ...(r.nativeOutboxQueued ? { nativeOutboxQueued: r.nativeOutboxQueued } : {}),
         });
       }
-      if (tool === "read_board") return ok(this.readBoard(swarmId, { ...args, viewer: name }));
+      if (tool === "read_board") return ok(this._readBoardForWorker(swarmId, name, args));
       if (tool === "swarm") {
         const handlers = {
-          status: () => this.getStatus(swarmId),
+          status: () => this._getStatusForWorker(swarmId, { compact: Boolean(args.compact), verbose: Boolean(args.verbose) }),
           models: () => this.listModels({ all: Boolean(args.all), harness: args.harness, modelProvider: args.modelProvider || null }),
           add: async () => { const r = await this.addWorkersAsync(swarmId, name, args); return { added: r.members.map((m) => m.name), channel: r.channel, autoWorktree: r.autoWorktree, briefSeqs: r.briefSeqs }; },
           kill: () => this.killWorkers(swarmId, name, { name: args.name, discard: Boolean(args.discard) }),
@@ -2116,11 +2735,13 @@ export class SwarmRuntime {
           if (!ignoreGrace && elapsed < interactiveWarnMs) continue;
           const warnKey = `${swarmId}:${w.name}:${turn}:interactive:${cmdId}`;
           if (this._hungWarned.has(warnKey)) continue;
-          this._hungWarned.add(warnKey);
-          const res = this.postMessage(swarmId, {
-            agent: "monitor", channel: defaultCh(session, w), kind: "stall",
+          const res = this._postMonitor(swarmId, {
+            channel: defaultCh(session, w), kind: "stall",
             text: `@coordinator [warn] worker "${w.name}" has an unclosed interactive-looking command open for ${Math.max(0, Math.round(elapsed / 1000))}s: \`${String(cmd.command || "").slice(0, 120)}\`. Inspect with app_read_worker or stop via codex_worker_control{action:"interrupt", name:"${w.name}"}.`,
+            routing: { kind: "monitor", wakeTargets: ["coordinator"], all: false, suppressProseMentions: true },
           });
+          if (!res) return null;
+          this._hungWarned.add(warnKey);
           return { caseId: "hung_interactive", post: res.post };
         }
       }
@@ -2130,13 +2751,15 @@ export class SwarmRuntime {
       if (silentMs >= silenceWarnMs) {
         const warnKey = `${swarmId}:${w.name}:${turn}:silence:${lastProgIso || "start"}`;
         if (this._hungWarned.has(warnKey)) continue;
-        this._hungWarned.add(warnKey);
         const unclosed = a.activeCommands?.size ? [...a.activeCommands.values()].at(-1) : null;
         const cmdNote = unclosed ? ` (unclosed command: \`${String(unclosed.command || "").slice(0, 100)}\`)` : "";
-        const res = this.postMessage(swarmId, {
-          agent: "monitor", channel: defaultCh(session, w), kind: "stall",
+        const res = this._postMonitor(swarmId, {
+          channel: defaultCh(session, w), kind: "stall",
           text: `@coordinator [warn] worker "${w.name}" has been working with no progress for ${Math.max(1, Math.round(silentMs / 60_000))}m${cmdNote}. Inspect or stop via codex_worker_control{action:"interrupt", name:"${w.name}"}.`,
+          routing: { kind: "monitor", wakeTargets: ["coordinator"], all: false, suppressProseMentions: true },
         });
+        if (!res) return null;
+        this._hungWarned.add(warnKey);
         return { caseId: "hung_silence", post: res.post };
       }
     }
@@ -2173,10 +2796,34 @@ export class SwarmRuntime {
       if (st.alertCount >= 3) { if (++st.quietTicks >= 5) { clearInterval(this.stallTimers.get(swarmId)); this.stallTimers.delete(swarmId); } return null; }
       if (st.tick - st.lastAlertTick < 3) return null;
     } else Object.assign(st, { lastSig: sig, alertCount: 0, quietTicks: 0 });
+    const res = this._postMonitor(swarmId, {
+      channel: diag.channel || "main",
+      text: diag.text,
+      kind: "stall",
+      routing: { kind: "monitor", wakeTargets: [diag.caseId === "reping" ? diag.target : "coordinator"], all: false, suppressProseMentions: true },
+    });
+    if (!res) return null;
     if (diag.markReping) st.repinged.add(diag.markReping);
-    const res = this.postMessage(swarmId, { agent: "monitor", channel: diag.channel || "main", text: diag.text, kind: "stall" });
     Object.assign(st, { alertCount: st.alertCount + 1, lastAlertTick: st.tick, lastAlertSeq: res.post.seq });
     return { caseId: diag.caseId, post: res.post };
+  }
+
+  _canAutoRepingWorker(session, w, post) {
+    if (!w || w.pure || w.policyBlocked || w.killed) return false;
+    // Never auto-reping a worker sitting on a non-retryable terminal failure (hard_quota, invalid_request, permanent).
+    if (w.lastError && w.lastError.retryable === false) return false;
+    const ws = this.workers.get(workerKey(session.swarmId, w.name));
+    // Never auto-reping on a post older than an explicit coordinator interrupt or when peer circuit breaker is tripped.
+    if (ws?.lastInterruptedSeq && post.seq <= ws.lastInterruptedSeq) return false;
+    if (ws?.breakerNotified && post.agent !== "coordinator" && post.agent !== "agy:coordinator") return false;
+    // Exclude brief/system/monitor/closeout/FYI-done posts from spurious worker re-pings.
+    if (post.kind === "brief" || post.kind === "system" || post.kind === "stall" || isCloseoutPost(post)) return false;
+    if (post.agent === "monitor") return false;
+    if (post.agent !== "coordinator" && post.agent !== "agy:coordinator" && isCompletionNotice(post)) return false;
+    // If the worker already accepted & delivered a turn for this seq and completed without error, do not re-ping.
+    const delivered = Math.max(w.deliveredSeq || 0, 0);
+    if (delivered >= post.seq && !w.lastError) return false;
+    return true;
   }
 
   _diagnoseStall(session, live, coord, posts, sinceTime, st) {
@@ -2184,8 +2831,13 @@ export class SwarmRuntime {
     const hit = (caseId, target, text, extra) => ({ caseId, target, text, ...extra });
     const unanswered = new Map(), lastByAgent = new Map(), lastByCh = new Map(), unaddressed = [], unreadCoord = [];
     for (const p of posts) {
+      if (isCloseoutPost(p)) continue;
       lastByAgent.set(p.agent, p); lastByCh.set(p.channel, p);
-      for (const w of live) if (!w.pure && !w.policyBlocked && p.seq > (w.last_post_seq || 0) && wakes(w, p)) unanswered.set(w.name, p);
+      for (const w of live) {
+        if (p.seq > (w.last_post_seq || 0) && wakes(w, p) && this._canAutoRepingWorker(session, w, p)) {
+          unanswered.set(w.name, p);
+        }
+      }
       if (p.seq > coordRead && p.agent !== "coordinator" && p.agent !== "monitor") {
         if (wakes(coord, p)) unreadCoord.push(p);
         else if (!live.some((w) => wakes(w, p))) unaddressed.push(p);
@@ -2196,7 +2848,7 @@ export class SwarmRuntime {
     const waitEdge = new Map();
     for (const w of live) {
       const own = lastByAgent.get(w.name);
-      const targets = own && !/\[done\]/i.test(own.text) ? live.filter((o) => o.name !== w.name && wakes(o, own)).map((o) => o.name) : [];
+      const targets = own && !isCompletionNotice(own) ? live.filter((o) => o.name !== w.name && wakes(o, own)).map((o) => o.name) : [];
       if (targets.length) waitEdge.set(w.name, { seq: own.seq, targets });
     }
     const findCycle = (cur, stk = []) => {
@@ -2213,12 +2865,12 @@ export class SwarmRuntime {
       const tag = `${wName}:${post.seq}`, w = session.members[wName];
       const repingCh = session.channels[post.channel] && !session.channels[post.channel].archived ? post.channel : "main";
       if (!st.repinged.has(tag)) return hit("reping", wName, `@${wName} [stall] #${post.seq} is for you.`, { markReping: tag, channel: repingCh });
-      return hit("escalate", wName, `@coordinator [stall] worker "${wName}" did not respond to #${post.seq} after re-ping${w.lastError ? ` (lastError: ${w.lastError.code})` : ""}; consider codex_worker_control{action:"model"}, action:"reset_thread", or reassigning.`);
+      return hit("escalate", "coordinator", `@coordinator [stall] worker "${wName}" did not respond to #${post.seq} after re-ping${w.lastError ? ` (lastError: ${w.lastError.code})` : ""}; consider codex_worker_control{action:"model"}, action:"reset_thread", or reassigning.`);
     }
     for (const ch of Object.values(session.channels)) {
       if (ch.name === "main" || ch.archived) continue;
       const subs = live.filter((w) => w.channels.includes(ch.name)), last = lastByCh.get(ch.name);
-      if (subs.length >= 2 && last && !/\[done\]/i.test(last.text) && subs.every((w) => waitEdge.has(w.name))) {
+      if (subs.length >= 2 && last && !isCompletionNotice(last) && subs.every((w) => waitEdge.has(w.name))) {
         return hit("channel_chain", ch.name, `@coordinator [stall] channel #${ch.name} stalled (members: ${subs.map((w) => w.name).join(", ")}, last #${last.seq} at ${sinceTime}).`);
       }
     }

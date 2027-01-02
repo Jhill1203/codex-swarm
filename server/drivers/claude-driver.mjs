@@ -68,6 +68,7 @@ function normalizeClaudeUsage(u) {
   return {
     inputTokens,
     cachedInputTokens: cacheRead,
+    cacheCreationTokens: cacheCreate,
     outputTokens,
     reasoningOutputTokens,
     totalTokens: inputTokens + outputTokens,
@@ -174,6 +175,7 @@ function buildClaudeArgs({
 export class ClaudeDriver {
   constructor(opts = {}) {
     this.harness = "claude";
+    this.supportsSteer = true;
     this._binOpts = { explicit: opts.claudeBin, envVar: "CLAUDE_BIN" };
     this.plan = resolveBinaryPlan("claude", this._binOpts);
     this.bin = this.plan.path || this.plan.requested || "claude";
@@ -234,18 +236,40 @@ export class ClaudeDriver {
   steer(workerKey, text) {
     const entry = this.activeProcs.get(workerKey);
     const stdin = entry?.child?.stdin;
-    if (!entry || entry.settled || entry.stdinError || !stdin || stdin.destroyed || stdin.writableEnded || !stdin.writable) return false;
-    try {
-      const frame = JSON.stringify({
-        type: "user",
-        message: { role: "user", content: String(text || "") },
-      });
-      stdin.write(frame + "\n", (err) => { if (err) entry.stdinError = true; });
-      return !entry.stdinError;
-    } catch {
-      entry.stdinError = true;
-      return false;
+    if (!entry || entry.settled || entry.stdinError || !stdin || stdin.destroyed || stdin.writableEnded || !stdin.writable) {
+      return Promise.resolve(false);
     }
+    const frame = JSON.stringify({
+      type: "user",
+      message: { role: "user", content: String(text || "") },
+    }) + "\n";
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        stdin.removeListener("error", onErr);
+        stdin.removeListener("close", onClose);
+        resolve(ok);
+      };
+      const onErr = () => { entry.stdinError = true; finish(false); };
+      const onClose = () => finish(false);
+      stdin.once("error", onErr);
+      stdin.once("close", onClose);
+      try {
+        stdin.write(frame, "utf8", (err) => {
+          if (err) {
+            entry.stdinError = true;
+            finish(false);
+          } else {
+            finish(!entry.settled && !entry.stdinError);
+          }
+        });
+      } catch {
+        entry.stdinError = true;
+        finish(false);
+      }
+    });
   }
 
   interrupt(workerKey) {
@@ -368,7 +392,8 @@ export class ClaudeDriver {
       let usage = null;
       let resultError = null;
       let sawResult = false;
-      const toolCalls = new Map(); // tool_use id -> { name, input }
+      let toolSeq = 0;
+      const toolCalls = new Map(); // tool_use id -> { id, name, input }
 
       const emit = (ev) => {
         try { onEvent?.(ev); } catch {}
@@ -409,27 +434,29 @@ export class ClaudeDriver {
               lastAssistantText = block.text;
               emit({ type: "item", phase: "completed", item: { type: "agentMessage", text: block.text, phase: "commentary" } });
             } else if (block.type === "tool_use") {
-              toolCalls.set(block.id, { name: block.name, input: block.input || {} });
+              const rawId = block.id !== undefined && block.id !== null ? String(block.id) : null;
+              const itemId = rawId || `claude-tool-${++toolSeq}`;
+              if (rawId) toolCalls.set(rawId, { id: itemId, name: block.name, input: block.input || {} });
               const tname = String(block.name || "");
               if (tname === "Bash") {
                 emit({
                   type: "item",
                   phase: "started",
-                  item: { type: "commandExecution", command: String(block.input?.command || "") },
+                  item: { id: itemId, itemId, tool_use_id: itemId, type: "commandExecution", command: String(block.input?.command || "") },
                 });
               } else if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tname)) {
                 const fp = block.input?.file_path || block.input?.notebook_path || "";
                 emit({
                   type: "item",
                   phase: "started",
-                  item: { type: "fileChange", status: "in_progress", changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: "" }] : [] },
+                  item: { id: itemId, itemId, tool_use_id: itemId, type: "fileChange", status: "in_progress", changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: "" }] : [] },
                 });
               } else {
                 const displayTool = tname.startsWith("mcp__swarm__") ? tname.slice("mcp__swarm__".length) : tname;
                 emit({
                   type: "item",
                   phase: "started",
-                  item: { type: "dynamicToolCall", tool: displayTool, arguments: block.input || {} },
+                  item: { id: itemId, itemId, tool_use_id: itemId, type: "dynamicToolCall", tool: displayTool, arguments: block.input || {} },
                 });
               }
             }
@@ -440,8 +467,11 @@ export class ClaudeDriver {
         if (msg.type === "user" && Array.isArray(msg.message?.content)) {
           for (const block of msg.message.content) {
             if (block.type !== "tool_result") continue;
-            const call = toolCalls.get(block.tool_use_id);
+            const rawId = block.tool_use_id !== undefined && block.tool_use_id !== null ? String(block.tool_use_id) : null;
+            const call = rawId ? toolCalls.get(rawId) : null;
             if (!call) continue;
+            toolCalls.delete(rawId);
+            const itemId = call.id || rawId;
             const textOut = typeof block.content === "string"
               ? block.content
               : Array.isArray(block.content)
@@ -453,6 +483,9 @@ export class ClaudeDriver {
                 type: "item",
                 phase: "completed",
                 item: {
+                  id: itemId,
+                  itemId,
+                  tool_use_id: itemId,
                   type: "commandExecution",
                   command: String(call.input?.command || ""),
                   status: block.is_error ? "failed" : "completed",
@@ -466,6 +499,9 @@ export class ClaudeDriver {
                 type: "item",
                 phase: "completed",
                 item: {
+                  id: itemId,
+                  itemId,
+                  tool_use_id: itemId,
                   type: "fileChange",
                   status: block.is_error ? "failed" : "completed",
                   changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: textOut.slice(0, 2000) }] : [],
@@ -476,6 +512,9 @@ export class ClaudeDriver {
                 type: "item",
                 phase: "completed",
                 item: {
+                  id: itemId,
+                  itemId,
+                  tool_use_id: itemId,
                   type: "dynamicToolCall",
                   tool: tname.slice("mcp__swarm__".length),
                   arguments: call.input,
@@ -489,6 +528,9 @@ export class ClaudeDriver {
                 type: "item",
                 phase: "completed",
                 item: {
+                  id: itemId,
+                  itemId,
+                  tool_use_id: itemId,
                   type: "dynamicToolCall",
                   tool: tname,
                   arguments: call.input,
@@ -511,7 +553,7 @@ export class ClaudeDriver {
           const normUsage = normalizeClaudeUsage(msg.usage);
           if (normUsage) {
             usage = normUsage;
-            emit({ type: "usage", usage: normUsage });
+            emit({ type: "usage", usage: normUsage, terminal: true });
           }
           if (typeof msg.result === "string" && msg.result.trim()) {
             finalAnswer = msg.result;

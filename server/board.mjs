@@ -19,7 +19,7 @@ const OWNER_RECHECK_MS = 2_000;
 /** Member patch keys that are high-frequency/non-critical and may be coalesced (debounced). */
 export const NON_CRITICAL_MEMBER_KEYS = Object.freeze(new Set([
   "usage", "usageReported", "usageComplete", "usageTurnBaseline", "lastActivity", "lastProgressAt",
-  "read_seq", "last_post_seq", "last_post_time", "parked_on",
+  "read_seq", "deliveredSeq", "last_post_seq", "last_post_time", "parked_on",
 ]));
 const BACKED_UP_FILES = new Set(["meta.json", "members.json", "channels.json"]);
 let tmpCounter = 0;
@@ -70,17 +70,308 @@ export function validateChannel(channel) {
 }
 
 const CROSS_SWARM_PREFIXES = new Set(["agy", "native", "codex", "cs"]);
+const ROUTING_KINDS = new Set(["normal", "done", "auto", "monitor", "federation"]);
+
+/** Exact UTF-8 byte length of a string. */
+export function utf8ByteLength(str) {
+  return Buffer.byteLength(String(str ?? ""), "utf8");
+}
+
+/**
+ * Slices a string by UTF-8 byte offset and byte budget without ever splitting
+ * multi-byte UTF-8 sequences or UTF-16 surrogate pairs.
+ */
+export function sliceUtf8Bytes(str, offsetBytes = 0, maxBytes = null) {
+  const source = String(str ?? "");
+  const buf = Buffer.from(source, "utf8");
+  const totalBytes = buf.length;
+  let start = Number.isFinite(Number(offsetBytes)) ? Math.max(0, Math.floor(Number(offsetBytes))) : 0;
+  if (start > totalBytes) start = totalBytes;
+  // Advance past UTF-8 continuation bytes (10xxxxxx) to land on a code point boundary.
+  while (start < totalBytes && (buf[start] & 0xc0) === 0x80) start++;
+
+  let end;
+  if (maxBytes === null || maxBytes === undefined) {
+    end = totalBytes;
+  } else {
+    const budget = positiveLimit(maxBytes) ?? 0;
+    end = Math.min(totalBytes, start + budget);
+    if (end < totalBytes) {
+      // Back up before any trailing incomplete UTF-8 code point.
+      while (end > start && (buf[end] & 0xc0) === 0x80) end--;
+    }
+    // Guarantee forward progress for any positive byte budget when smaller than the next code point.
+    if (budget > 0 && end === start && start < totalBytes) {
+      end = start + 1;
+      while (end < totalBytes && (buf[end] & 0xc0) === 0x80) end++;
+    }
+  }
+  const text = buf.subarray(start, end).toString("utf8");
+  const returnedBytes = end - start;
+  const truncated = end < totalBytes;
+  return {
+    text,
+    totalBytes,
+    offsetBytes: start,
+    returnedBytes,
+    nextOffsetBytes: truncated ? end : null,
+    truncated,
+  };
+}
+
+function sliceCharsSurrogateSafe(str, maxChars) {
+  if (str.length <= maxChars) return str;
+  const limit = Math.max(0, Math.floor(maxChars));
+  let cut = limit;
+  if (cut > 0 && cut < str.length) {
+    const code = str.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut--;
+  }
+  // Guarantee forward progress when maxChars === 1 lands inside a leading surrogate pair.
+  if (limit > 0 && cut === 0 && str.length >= 2) {
+    const hi = str.charCodeAt(0), lo = str.charCodeAt(1);
+    if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) cut = 2;
+  }
+  return str.slice(0, cut);
+}
+
+function positiveLimit(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.max(1, Math.floor(n)) : null;
+}
+
+function jsonByteBudget(value) {
+  if (value == null) return null;
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 2) throw new RangeError("maxTotalBytes must be an integer of at least 2 bytes.");
+  return n;
+}
+
+function previewPointer(seq, preview, maxBytes, compact) {
+  const { offsetBytes, returnedBytes, nextOffsetBytes, totalBytes } = preview;
+  const range = offsetBytes || maxBytes ? `${offsetBytes}..${nextOffsetBytes}` : returnedBytes;
+  const maxPart = maxBytes === null ? "" : `, maxBytes: ${maxBytes}`;
+  const call = Number.isInteger(seq)
+    ? `read_board({ seqs: [${seq}], full: true, offsetBytes: ${nextOffsetBytes}${maxPart} })`
+    : null;
+  if (compact) return call ? `\n… ${call}` : `\n… [next=${nextOffsetBytes}${maxPart}]`;
+  return `\n… [truncated ${range}/${totalBytes} B${call ? `; next: ${call}` : ""}]`;
+}
+
+// Bind the source window once. A smaller JSON budget must never enlarge the
+// requested character/byte window or replace maxBytes in the continuation.
+function fitPostPreview(post, {
+  maxChars, maxBytes, offsetBytes, full, summary, compactPointer,
+}, itemBudget, project, serialize) {
+  const raw = typeof post === "string" ? post : String(post?.text ?? "");
+  const windowed = offsetBytes > 0 || maxBytes !== null;
+  const window = windowed ? sliceUtf8Bytes(raw, offsetBytes, maxBytes) : null;
+  const start = window?.offsetBytes ?? 0;
+  const totalBytes = window?.totalBytes ?? utf8ByteLength(raw);
+  const asSummary = summary && !windowed;
+  const source = asSummary ? raw.replace(/\s+/g, " ").trim() : (window?.text ?? raw);
+  const charCap = asSummary ? (maxChars ?? 160) : (windowed || full ? null : maxChars);
+  const limit = Math.min(source.length, charCap ?? source.length);
+
+  const candidate = (chars, pointer) => {
+    const addEllipsis = asSummary && chars < source.length && chars > 1;
+    const body = sliceCharsSurrogateSafe(source, addEllipsis ? chars - 1 : chars);
+    const returnedBytes = !asSummary && body === source ? (window?.returnedBytes ?? totalBytes) : utf8ByteLength(body);
+    const truncated = asSummary ? body.length < source.length : start + returnedBytes < totalBytes;
+    const preview = {
+      text: body,
+      truncated,
+      totalBytes,
+      offsetBytes: start,
+      returnedBytes,
+      // A flattened summary is an index, not an offset into the original post.
+      nextOffsetBytes: truncated && !asSummary ? start + returnedBytes : null,
+    };
+    if (truncated && asSummary) {
+      if (addEllipsis && body.length < chars) preview.text += "…";
+    } else if (truncated && pointer !== "fields") {
+      preview.text += previewPointer(post?.seq, preview, maxBytes, pointer === "compact");
+    }
+    const item = project(preview, windowed, asSummary);
+    if (!serialize) return { item, truncated };
+    const serialized = serialize(item);
+    // Without a requested maxBytes, a structured response can fall back to
+    // nextOffsetBytes. Text-only projections always need the refetch call.
+    if (pointer === "fields" && serialized?.nextOffsetBytes !== preview.nextOffsetBytes) return null;
+    return { item, truncated, bytes: utf8ByteLength(JSON.stringify(serialized) ?? "null") };
+  };
+
+  const primary = compactPointer ? "compact" : "normal";
+  const initial = candidate(limit, primary);
+  if (itemBudget === null || initial.bytes <= itemBudget) return initial;
+
+  const modes = [primary];
+  if (!asSummary && !compactPointer) modes.push("compact");
+  if (!asSummary && maxBytes === null) modes.push("fields");
+  for (const mode of modes) {
+    let lo = 1, hi = limit, best = null;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const cand = candidate(mid, mode);
+      if (cand && cand.bytes <= itemBudget) {
+        best = cand;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best) return best;
+  }
+  throw new RangeError("maxTotalBytes is too small for one post and its continuation. Increase maxTotalBytes.");
+}
+
+const identity = (value) => value;
+
+/**
+ * Render a lossless raw byte window or a character preview. maxBytes bounds the
+ * source window. Optional maxTotalBytes counts the JSON-encoded preview object,
+ * including the continuation and metadata.
+ */
+export function renderPostPreview(post, {
+  maxChars = 2000,
+  maxBytes = null,
+  offsetBytes = 0,
+  full = false,
+  compactPointer = false,
+  maxTotalBytes = null,
+} = {}) {
+  const budget = jsonByteBudget(maxTotalBytes);
+  return fitPostPreview(post, {
+    maxChars: positiveLimit(maxChars),
+    maxBytes: positiveLimit(maxBytes),
+    offsetBytes,
+    full,
+    compactPointer,
+  }, budget, identity, budget === null ? null : identity).item;
+}
+
+function projectPost(post, preview, windowed, asSummary) {
+  if (windowed) return { ...post, ...preview };
+  if (!asSummary && !preview.truncated) return post;
+  const item = { ...post, text: preview.text };
+  if (preview.truncated) {
+    item.truncated = true;
+    item.totalBytes = preview.totalBytes;
+    if (!asSummary) item.nextOffsetBytes = preview.nextOffsetBytes;
+  }
+  return item;
+}
+
+/**
+ * Bound the final JSON array of projected posts, including escaping, separators
+ * and brackets. Backward reads select newest first and return chronological
+ * order. Never advance a cursor over a deferred post or emit an oversized item.
+ */
+export function selectByteBudgetedPosts(posts, {
+  maxTotalBytes = null,
+  maxPostChars = null,
+  maxBytes = null,
+  offsetBytes = 0,
+  summary = false,
+  full = false,
+  serializeItem = null,
+  direction = "forward",
+} = {}) {
+  const list = Array.isArray(posts) ? posts : [];
+  const serialize = typeof serializeItem === "function" ? serializeItem : identity;
+  const budget = jsonByteBudget(maxTotalBytes);
+  const options = { maxChars: positiveLimit(maxPostChars), maxBytes: positiveLimit(maxBytes), offsetBytes, summary, full };
+  const backward = direction === "backward";
+  const selected = [];
+  let truncatedCount = 0;
+  let renderedBytes = 2;
+  const rawBytes = list.reduce((total, post, i) =>
+    total + (i ? 1 : 0) + utf8ByteLength(JSON.stringify(serialize(post)) ?? "null"), 2);
+  for (let i = 0; i < list.length; i++) {
+    const post = list[backward ? list.length - 1 - i : i];
+    // Only shrink an oversized first item. Defer subsequent posts intact.
+    const firstBudget = i === 0 && budget !== null ? budget - 2 : null;
+    const cand = fitPostPreview(post, options, firstBudget,
+      (preview, windowed, asSummary) => projectPost(post, preview, windowed, asSummary), serialize);
+    const nextBytes = renderedBytes + (i ? 1 : 0) + cand.bytes;
+    if (budget !== null && nextBytes > budget) break;
+    selected.push(cand.item);
+    renderedBytes = nextBytes;
+    if (cand.truncated) truncatedCount++;
+  }
+  if (backward) selected.reverse();
+  const deferred = backward ? list.slice(0, list.length - selected.length) : list.slice(selected.length);
+  const droppedSeqs = deferred.map((post) => post?.seq).filter((seq) => seq !== undefined);
+  return {
+    posts: selected,
+    truncatedCount,
+    droppedSeqs,
+    nextSince: selected.at(-1)?.seq ?? null,
+    beforeSeq: backward && deferred.length ? selected[0]?.seq ?? null : null,
+    renderedBytes,
+    rawBytes,
+  };
+}
+
+// Preserve UTF-16 indices and line endings so matches can also be applied to
+// the original text when translating cross-swarm messages.
+const blankCode = (text) => text.replace(/[^\r\n]+/g, (line) => " ".repeat(line.length));
+
+function maskInlineCode(prose) {
+  // A delimiter can only close a run of the same width. Index the next
+  // matching run once instead of rescanning the tail for unmatched backticks.
+  const runs = [], lastByWidth = new Map();
+  for (const match of prose.matchAll(/`+/g)) {
+    const width = match[0].length;
+    const previous = lastByWidth.get(width);
+    if (previous) previous.close = match.index + width;
+    const run = { start: match.index, close: null };
+    runs.push(run);
+    lastByWidth.set(width, run);
+  }
+  let result = "", pos = 0;
+  for (const { start, close } of runs) {
+    if (start < pos || close === null) continue;
+    result += prose.slice(pos, start) + blankCode(prose.slice(start, close));
+    pos = close;
+  }
+  return result + prose.slice(pos);
+}
+
+/** Mask Markdown fenced blocks and inline spans without changing LF or CRLF. */
+export function maskMarkdownCodeSpans(text) {
+  const raw = String(text ?? "");
+  if (!/[`~]/.test(raw)) return raw;
+  let result = "", pos = 0, fence = null;
+  for (const match of raw.matchAll(/^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)/gm)) {
+    const [, marker, rest] = match;
+    if (fence === null) {
+      if (marker[0] === "`" && rest.includes("`")) continue;
+      // Inline spans cannot extend across the boundary of a fenced block.
+      result += maskInlineCode(raw.slice(pos, match.index));
+      pos = match.index;
+      fence = marker;
+    } else if (marker[0] === fence[0] && marker.length >= fence.length && /^[ \t]*$/.test(rest)) {
+      const end = match.index + match[0].length;
+      result += blankCode(raw.slice(pos, end));
+      pos = end;
+      fence = null;
+    }
+  }
+  return result + (fence === null ? maskInlineCode(raw.slice(pos)) : blankCode(raw.slice(pos)));
+}
 
 export function parseMentions(text) {
   const members = new Set(), channels = new Set();
   let all = false;
   if (typeof text === "string" && text) {
+    const scanText = maskMarkdownCodeSpans(text);
     MENTION_RE.lastIndex = 0;
-    for (let m; (m = MENTION_RE.exec(text)) !== null; ) {
+    for (let m; (m = MENTION_RE.exec(scanText)) !== null; ) {
       const token = m[2].toLowerCase();
       // Ignore cross-swarm namespace prefixes like @agy:coordinator or @codex:#ch so they don't register fake local member mentions.
       if (!m[1] && CROSS_SWARM_PREFIXES.has(token)) {
-        const after = text.slice(m.index + m[0].length);
+        const after = scanText.slice(m.index + m[0].length);
         if (/^:[A-Za-z0-9_#-]/.test(after)) continue;
       }
       if (m[1] === "#") { if (token === "main") throw new Error("Cannot mention @#main; use @all instead."); channels.add(token); }
@@ -89,6 +380,78 @@ export function parseMentions(text) {
     }
   }
   return { all, members: [...members], channels: [...channels] };
+}
+
+function normalizeRoutingEnvelope(routing) {
+  if (!routing || typeof routing !== "object" || Array.isArray(routing)) return null;
+  const kindRaw = typeof routing.kind === "string" ? routing.kind.trim().toLowerCase() : "normal";
+  const kind = ROUTING_KINDS.has(kindRaw) ? kindRaw : "normal";
+  const suppressProseMentions = Boolean(routing.suppressProseMentions);
+  let all = Boolean(routing.all);
+  const members = new Set();
+  const channels = new Set();
+  const rawTargets = Array.isArray(routing.wakeTargets) ? routing.wakeTargets : [];
+  for (const raw of rawTargets) {
+    if (typeof raw !== "string") continue;
+    const cleaned = raw.trim().replace(/^@+/, "").toLowerCase();
+    if (!cleaned) continue;
+    if (cleaned === "all" || cleaned === "#main") { all = true; continue; }
+    if (cleaned.startsWith("#")) {
+      const ch = cleaned.replace(/^#+/, "");
+      if (ch === "main") all = true;
+      else if (CHANNEL_RE.test(ch)) channels.add(ch);
+      continue;
+    }
+    members.add(cleaned);
+  }
+  if (Array.isArray(routing.channels)) {
+    for (const rawCh of routing.channels) {
+      if (typeof rawCh !== "string") continue;
+      const ch = rawCh.trim().replace(/^@?#?/, "").toLowerCase();
+      if (!ch) continue;
+      if (ch === "main") all = true;
+      else if (CHANNEL_RE.test(ch)) channels.add(ch);
+    }
+  }
+  const normalizedWakeTargets = [
+    ...[...members],
+    ...[...channels].map((ch) => `#${ch}`),
+  ];
+  return {
+    envelope: {
+      kind,
+      wakeTargets: normalizedWakeTargets.length ? normalizedWakeTargets : (routing.wakeTargets === null ? null : []),
+      all,
+      suppressProseMentions,
+      // Native recipients belong to the outbox, never the local wake set.
+      ...(Array.isArray(routing.nativeTargets)
+        ? { nativeTargets: routing.nativeTargets.filter((target) => typeof target === "string") }
+        : {}),
+      ...(typeof routing.nativeAll === "boolean" ? { nativeAll: routing.nativeAll } : {}),
+    },
+    mentions: { all, members: [...members], channels: [...channels] },
+  };
+}
+
+const CLOSEOUT_TEXT_RE = /^\s*\[done\](?=\s|$)/i;
+
+/** True when text starts with a standalone `[done]` tag (followed by whitespace or end-of-string). */
+export function isCloseoutText(text) {
+  return typeof text === "string" && CLOSEOUT_TEXT_RE.test(text);
+}
+
+/**
+ * A standalone `[done]` closes out an explicitly routed completion or a
+ * legacy post with no effective wake targets.
+ */
+export function isCloseoutPost(post) {
+  if (!isCloseoutText(post?.text)) return false;
+  if (post.routing?.kind === "done") return true;
+  const m = post.mentions && typeof post.mentions === "object" ? post.mentions : parseMentions(post.text);
+  const hasWake = Boolean(m.all)
+    || (Array.isArray(m.members) && m.members.length > 0)
+    || (Array.isArray(m.channels) && m.channels.length > 0);
+  return !hasWake;
 }
 
 function sleepSync(ms) {
@@ -230,6 +593,9 @@ function buildMember(spec, channels, ts) {
     threadId: spec.threadId ?? null, threadPendingDelete: Boolean(spec.threadPendingDelete),
     state: spec.state || "waiting", killed: Boolean(spec.killed), model: spec.model ?? null,
     modelProvider: spec.modelProvider ?? null, policyBlocked: Boolean(spec.policyBlocked),
+    wakeupContext: spec.wakeupContext ?? null,
+    maxTurnTokens: spec.maxTurnTokens ?? null, maxTurnDurationMs: spec.maxTurnDurationMs ?? null,
+    deliveredSeq: Number.isInteger(spec.deliveredSeq) ? spec.deliveredSeq : 0,
     resolvedModel: spec.resolvedModel ?? null, effort: spec.effort ?? null,
     pure: Boolean(spec.pure), backend: spec.backend || (spec.pure ? "exec" : "app-server"),
     autoWorktree: Boolean(spec.autoWorktree), allowSharedCheckout: Boolean(spec.allowSharedCheckout),
@@ -552,6 +918,9 @@ export class BoardStore extends EventEmitter {
       const ts = meta.createdAt || nowIso(), channels = load("channels.json") || {}, members = load("members.json") || {};
       meta.defaultModelProvider ??= null;
       meta.maxPeerWakes ??= null;
+      meta.wakeupContext ??= "full";
+      meta.maxTurnTokens ??= null;
+      meta.maxTurnDurationMs ??= null;
       const { state: ownerState, owner: ownerRec } = this.#ownerStateOfDir(dir);
       // Never rewrite or normalize a swarm that another live process currently owns.
       const mayWrite = this.normalizeOnLoad && ownerState !== "other";
@@ -596,9 +965,17 @@ export class BoardStore extends EventEmitter {
     const meta = read("meta.json"), channels = read("channels.json"), members = read("members.json");
     let changed = false;
     if (meta && typeof meta.swarmId === "string") {
-      if (meta.updatedAt !== session.meta.updatedAt || meta.title !== session.meta.title || meta.doneAt !== session.meta.doneAt) changed = true;
+      if (
+        meta.updatedAt !== session.meta.updatedAt || meta.title !== session.meta.title || meta.doneAt !== session.meta.doneAt ||
+        (meta.wakeupContext ?? "full") !== (session.meta.wakeupContext ?? "full") ||
+        (meta.maxTurnTokens ?? null) !== (session.meta.maxTurnTokens ?? null) ||
+        (meta.maxTurnDurationMs ?? null) !== (session.meta.maxTurnDurationMs ?? null)
+      ) changed = true;
       meta.defaultModelProvider ??= null;
       meta.maxPeerWakes ??= null;
+      meta.wakeupContext ??= "full";
+      meta.maxTurnTokens ??= null;
+      meta.maxTurnDurationMs ??= null;
       session.meta = meta;
     }
     if (channels && typeof channels === "object") {
@@ -799,7 +1176,7 @@ export class BoardStore extends EventEmitter {
         schemaVersion: 7, swarmId: id, title: "Untitled swarm", cwd: process.cwd(),
         contextId: typeof contextId === "string" && contextId.trim() ? contextId : null,
         defaultHarness: "codex", defaultModel: null, defaultModelProvider: null, defaultEffort: "medium", defaultPure: false, quotaTier: null,
-        maxPeerWakes: null,
+        maxPeerWakes: null, wakeupContext: "full", maxTurnTokens: null, maxTurnDurationMs: null,
         createdAt: ts, updatedAt: ts, doneAt: null, planPath: null,
       };
       const channels = { main: mainChannel(ts) }, members = { coordinator: defaultCoordinator(ts) };
@@ -816,8 +1193,8 @@ export class BoardStore extends EventEmitter {
     if (typeof title === "string" && title.trim()) session.meta.title = title.trim();
     if (typeof cwd === "string" && cwd.trim()) session.meta.cwd = path.resolve(cwd);
     if (typeof contextId === "string" && contextId.trim()) session.meta.contextId = contextId;
-    for (const k of ["quotaTier", "defaultHarness", "defaultModel", "defaultModelProvider", "defaultEffort", "defaultPure", "planPath", "maxPeerWakes"]) {
-      if (opts[k] !== undefined) session.meta[k] = opts[k];
+    for (const k of ["quotaTier", "defaultHarness", "defaultModel", "defaultModelProvider", "defaultEffort", "defaultPure", "planPath", "maxPeerWakes", "wakeupContext", "maxTurnTokens", "maxTurnDurationMs"]) {
+      if (opts[k] !== undefined) session.meta[k] = k === "wakeupContext" ? (opts[k] || "full") : opts[k];
     }
     session.meta.updatedAt = ts;
     this.#save(session, "meta.json", session.meta);
@@ -907,7 +1284,7 @@ export class BoardStore extends EventEmitter {
 
   /**
    * Patches a member. `immediate: false` lets high-frequency, non-critical patches (usage,
-   * lastActivity, lastProgressAt, read_seq, parked_on, usageTurnBaseline, ...) be coalesced into a
+   * lastActivity, lastProgressAt, read_seq, deliveredSeq, parked_on, usageTurnBaseline, ...) be coalesced into a
    * single members.json write within <= 300 ms. Any patch touching a key outside
    * NON_CRITICAL_MEMBER_KEYS (state, killed, threadId, workspace, model, ...) is always flushed
    * immediately together with everything pending.
@@ -933,19 +1310,35 @@ export class BoardStore extends EventEmitter {
     return member;
   }
 
-  appendPost(swarmId, { agent = "coordinator", channel = "main", text, kind = "post", autoPosted = false, origin = null }) {
+  appendPost(swarmId, { agent = "coordinator", channel = "main", text, kind = "post", autoPosted = false, origin = null, routing = null }) {
     const session = this.resolveSwarm(swarmId);
     if (typeof text !== "string" || !text.trim()) throw new Error("Post text cannot be empty.");
     const safeAgent = typeof agent === "string" && agent.trim() ? agent.trim() : "coordinator";
     const chName = stripChannelHash(channel) || "main";
     if (this.#requireChannel(session, chName).archived) throw new Error(`Channel "#${chName}" is archived; no more posts allowed.`);
-    const mentions = parseMentions(text);
+    const parsedRouting = normalizeRoutingEnvelope(routing);
+    let mentions;
+    if (parsedRouting?.envelope.suppressProseMentions) {
+      mentions = parsedRouting.mentions;
+    } else {
+      const prose = parseMentions(text);
+      if (parsedRouting) {
+        mentions = {
+          all: Boolean(prose.all || parsedRouting.mentions.all),
+          members: [...new Set([...prose.members, ...parsedRouting.mentions.members])],
+          channels: [...new Set([...prose.channels, ...parsedRouting.mentions.channels])],
+        };
+      } else {
+        mentions = prose;
+      }
+    }
     const normalizedOrigin = origin && typeof origin === "object" && !Array.isArray(origin) ? { ...origin } : null;
     this.#claim(session);
     const seq = ++session.head, ts = nowIso();
     const post = {
       seq, ts, agent: safeAgent, channel: chName, text, kind, autoPosted: Boolean(autoPosted), mentions,
       ...(normalizedOrigin ? { origin: normalizedOrigin } : {}),
+      ...(parsedRouting ? { routing: parsedRouting.envelope } : {}),
     };
     try {
       appendJsonl(path.join(session.dir, "board.jsonl"), post);
@@ -961,9 +1354,8 @@ export class BoardStore extends EventEmitter {
       Object.assign(sender, senderPatch);
       this.#saveMembers(session, { immediate: false, name: safeAgent, patch: senderPatch });
     }
-    const hasMention = mentions.all || mentions.members.length > 0 || mentions.channels.length > 0;
-    if (safeAgent === "coordinator" && /^\[done\](?:\s|$)/i.test(text.trim()) && !hasMention) session.meta.doneAt = ts;
-    else if (session.meta.doneAt && kind !== "stall") session.meta.doneAt = null;
+    if (safeAgent === "coordinator" && isCloseoutPost(post)) session.meta.doneAt = ts;
+    else if (session.meta.doneAt && kind !== "stall" && parsedRouting?.envelope.kind !== "monitor") session.meta.doneAt = null;
     session.meta.updatedAt = ts;
     this.#save(session, "meta.json", session.meta);
     this.#mutated(session);
@@ -994,33 +1386,50 @@ export class BoardStore extends EventEmitter {
       (!mentionsOnly && this.isPostVisibleTo(session, member.name, post));
   }
 
-  readPosts(swarmId, { viewer = "coordinator", since, seqs, limit = 20, channel } = {}) {
+  readPosts(swarmId, { viewer = "coordinator", since, beforeSeq, seqs, limit = 20, channel, updateCursor = true } = {}) {
     const session = this.resolveSwarm(swarmId);
     const chFilter = channel && channel !== "*" ? stripChannelHash(channel) : channel;
     if (chFilter && chFilter !== "*") this.#requireChannel(session, chFilter);
     const cap = Math.max(1, Math.min(200, Number.isInteger(limit) ? limit : 20));
+    const hasBefore = beforeSeq !== undefined && beforeSeq !== null;
+    const before = hasBefore ? Number(beforeSeq) : Infinity;
+    if (hasBefore && (!Number.isInteger(before) || before < 1)) throw new Error("beforeSeq must be a positive integer.");
     const inScope = (p) => (chFilter === "*" ? true : chFilter ? p.channel === chFilter : this.isPostVisibleTo(session, viewer, p));
-    let messages, hasMore = false;
-    if (Array.isArray(seqs) && seqs.length > 0) {
+    const targeted = Array.isArray(seqs);
+    let messages, hasMore = false, nextBeforeSeq = null;
+    if (targeted) {
       const wanted = new Set(seqs.map(Number).filter((n) => Number.isInteger(n) && n > 0));
-      messages = session.posts.filter((p) => wanted.has(p.seq) && (!chFilter || chFilter === "*" || p.channel === chFilter));
+      messages = wanted.size
+        ? session.posts.filter((p) => p.seq < before && wanted.has(p.seq) && (!chFilter || chFilter === "*" || p.channel === chFilter))
+        : [];
     } else {
       const hasSince = since !== undefined && since !== null, after = hasSince ? Number(since) : -1;
       if (hasSince && (!Number.isInteger(after) || after < 0)) throw new Error("since must be a non-negative integer.");
-      const filtered = session.posts.filter((p) => (!hasSince || p.seq > after) && inScope(p));
+      const filtered = session.posts.filter((p) => p.seq > after && p.seq < before && inScope(p));
       hasMore = filtered.length > cap;
       messages = hasSince ? filtered.slice(0, cap) : filtered.slice(-cap);
+      if (!hasSince && hasMore && messages.length) {
+        nextBeforeSeq = messages[0].seq;
+      }
     }
-    const isUnfiltered = !(Array.isArray(seqs) && seqs.length) && (!chFilter || chFilter === "*");
+    // History, targeted lookups (including []), and newest-first pages that
+    // omit earlier rows are not evidence that the skipped rows were consumed.
+    const isUnfiltered = !targeted && (!chFilter || chFilter === "*") && !hasBefore && nextBeforeSeq === null;
     const reader = Object.hasOwn(session.members, viewer) ? session.members[viewer] : null;
-    if (isUnfiltered && reader && messages.length && messages[messages.length - 1].seq > (reader.read_seq || 0)) {
+    if (updateCursor !== false && isUnfiltered && reader && messages.length && messages[messages.length - 1].seq > (reader.read_seq || 0)) {
       reader.read_seq = messages[messages.length - 1].seq;
       if (!this.isOwnedByOtherLiveProcess(session.swarmId)) {
         this.#saveMembers(session, { immediate: false, name: viewer, patch: { read_seq: reader.read_seq } });
       }
       this.#bump(session);
     }
-    return { swarmId: session.swarmId, head: session.head, messages, hasMore };
+    return {
+      swarmId: session.swarmId,
+      head: session.head,
+      messages,
+      hasMore,
+      ...(nextBeforeSeq !== null ? { beforeSeq: nextBeforeSeq } : {}),
+    };
   }
 
   getStatusTable(swarmId) {

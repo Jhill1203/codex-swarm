@@ -340,15 +340,17 @@ function accumulateDshUsage(prev, raw) {
   if (!raw || typeof raw !== "object") return prev;
   const inputTokens = Number(raw.inputTokens || 0);
   const cachedInputTokens = Number(raw.cacheReadTokens || 0);
+  const cacheCreationTokens = Number(raw.cacheWriteTokens || raw.cacheCreationTokens || raw.cache_creation_input_tokens || 0);
   const outputTokens = Number(raw.outputTokens || 0);
   const reasoningOutputTokens = Number(raw.reasoningTokens || 0);
   const totalTokens = Number(raw.totalTokens || (inputTokens + outputTokens));
   if (!prev) {
-    return { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, totalTokens };
+    return { inputTokens, cachedInputTokens, cacheCreationTokens, outputTokens, reasoningOutputTokens, totalTokens };
   }
   return {
     inputTokens: prev.inputTokens + inputTokens,
     cachedInputTokens: prev.cachedInputTokens + cachedInputTokens,
+    cacheCreationTokens: (prev.cacheCreationTokens || 0) + cacheCreationTokens,
     outputTokens: prev.outputTokens + outputTokens,
     reasoningOutputTokens: prev.reasoningOutputTokens + reasoningOutputTokens,
     totalTokens: prev.totalTokens + totalTokens,
@@ -479,6 +481,7 @@ function buildDshArgs({
 export class DshDriver {
   constructor(opts = {}) {
     this.harness = "dsh";
+    this.supportsSteer = false;
     this._binOpts = { explicit: opts.dshBin, envVar: "DSH_BIN" };
     this.plan = resolveBinaryPlan("dsh", this._binOpts);
     this.bin = this.plan.path || this.plan.requested || "dsh";
@@ -663,7 +666,8 @@ export class DshDriver {
     let resultError = null;
     let sawFinal = false;
     let textIdx = 0;
-    const toolCalls = new Map(); // callId -> { name, input }
+    let toolSeq = 0;
+    const toolCalls = new Map(); // callId -> { id, name, input }
 
     const emit = (ev) => {
       try { onEvent?.(ev); } catch {}
@@ -691,34 +695,40 @@ export class DshDriver {
       if (msg.type === "tool_call") {
         const tname = String(msg.tool || "");
         const input = (msg.input && typeof msg.input === "object") ? msg.input : {};
-        if (msg.callId) toolCalls.set(msg.callId, { name: tname, input });
+        const rawId = msg.callId ?? msg.toolCallId ?? msg.id ?? null;
+        const itemId = rawId !== null && rawId !== "" ? String(rawId) : `dsh-tool-${++toolSeq}`;
+        if (rawId !== null && rawId !== "") toolCalls.set(String(rawId), { id: itemId, name: tname, input });
         if (/^(bash|pwsh|shell)$/i.test(tname)) {
           emit({
             type: "item",
             phase: "started",
-            item: { type: "commandExecution", command: String(input.command || input.cmd || "") },
+            item: { id: itemId, itemId, callId: itemId, type: "commandExecution", command: String(input.command || input.cmd || "") },
           });
         } else if (/^(edit|write|apply_patch|multi_edit)$/i.test(tname)) {
           const fp = input.file_path || input.path || input.filePath || "";
           emit({
             type: "item",
             phase: "started",
-            item: { type: "fileChange", status: "in_progress", changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: "" }] : [] },
+            item: { id: itemId, itemId, callId: itemId, type: "fileChange", status: "in_progress", changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: "" }] : [] },
           });
         } else {
           const displayTool = tname.startsWith("mcp__swarm__") ? tname.slice("mcp__swarm__".length) : tname;
           emit({
             type: "item",
             phase: "started",
-            item: { type: "dynamicToolCall", tool: displayTool, arguments: input },
+            item: { id: itemId, itemId, callId: itemId, type: "dynamicToolCall", tool: displayTool, arguments: input },
           });
         }
         return;
       }
 
       if (msg.type === "tool_result") {
-        const call = toolCalls.get(msg.callId);
+        const rawId = msg.callId ?? msg.toolCallId ?? msg.id ?? null;
+        const key = rawId !== null && rawId !== "" ? String(rawId) : null;
+        const call = key ? toolCalls.get(key) : null;
         if (!call) return;
+        toolCalls.delete(key);
+        const itemId = call.id || key;
         const isErr = msg.status === "error" || Boolean(msg.error);
         const textOut = typeof msg.result === "string" ? msg.result : (msg.error?.message || "");
         const tname = String(call.name || "");
@@ -727,6 +737,9 @@ export class DshDriver {
             type: "item",
             phase: "completed",
             item: {
+              id: itemId,
+              itemId,
+              callId: itemId,
               type: "commandExecution",
               command: String(call.input?.command || call.input?.cmd || ""),
               status: isErr ? "failed" : "completed",
@@ -740,6 +753,9 @@ export class DshDriver {
             type: "item",
             phase: "completed",
             item: {
+              id: itemId,
+              itemId,
+              callId: itemId,
               type: "fileChange",
               status: isErr ? "failed" : "completed",
               changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: textOut.slice(0, 2000) }] : [],
@@ -750,6 +766,9 @@ export class DshDriver {
             type: "item",
             phase: "completed",
             item: {
+              id: itemId,
+              itemId,
+              callId: itemId,
               type: "dynamicToolCall",
               tool: tname.slice("mcp__swarm__".length),
               arguments: call.input,
@@ -763,6 +782,9 @@ export class DshDriver {
             type: "item",
             phase: "completed",
             item: {
+              id: itemId,
+              itemId,
+              callId: itemId,
               type: "dynamicToolCall",
               tool: tname,
               arguments: call.input,

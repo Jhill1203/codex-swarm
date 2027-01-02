@@ -23,14 +23,36 @@ export function sanitizeErrorMessage(message, maxChars = ERROR_MESSAGE_MAX_CHARS
   return redacted.length > maxChars ? redacted.slice(0, maxChars) : redacted;
 }
 
+function extractCacheCreation(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const raw = usage.cache_creation_input_tokens ?? usage.cacheCreationTokens ?? usage.cacheCreationInputTokens;
+  if (raw === undefined || raw === null) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.max(0, Math.round(n)) : null;
+}
+
 function normalizeUsage(usage) {
   if (!usage || typeof usage !== "object") return null;
-  return {
+  const out = {
     input_tokens: Number(usage.input_tokens ?? usage.inputTokens ?? 0) || 0,
     cached_input_tokens: Number(usage.cached_input_tokens ?? usage.cachedInputTokens ?? 0) || 0,
     output_tokens: Number(usage.output_tokens ?? usage.outputTokens ?? 0) || 0,
     reasoning_output_tokens: Number(usage.reasoning_output_tokens ?? usage.reasoningOutputTokens ?? 0) || 0,
   };
+  const cacheCreate = extractCacheCreation(usage);
+  if (cacheCreate !== null) out.cache_creation_input_tokens = cacheCreate;
+  return out;
+}
+
+function optionalFiniteNumber(val) {
+  if (val === null || val === undefined) return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function optionalNonNegInt(val) {
+  const n = optionalFiniteNumber(val);
+  return n !== undefined ? Math.max(0, Math.round(n)) : undefined;
 }
 
 let cachedBuildInfo = null;
@@ -262,6 +284,9 @@ export function recordRuntimeTurnTelemetry(dataDir, {
   peerWakeStreak = 0, usage = null, usageComplete = false, transcriptFile = null, compress = true,
   modelProvider = null, policyBlocked = false, slotGrantedAt = null, usageIsDelta = false,
   cumulativeUsage = null, errorMessage = null,
+  dispatchId = null, attempt = null, attempts = null, terminalReason = null,
+  cacheCreationTokens = null, requestedEffort = null, sentEffort = null, observedEffort = null,
+  renderedPromptBytes = null, rawPromptBytes = null,
 } = {}) {
   try {
     if (!dataDir || !swarmId || !workerName) return null;
@@ -269,6 +294,13 @@ export function recordRuntimeTurnTelemetry(dataDir, {
     const doneAt = finishedAt || new Date().toISOString();
     const normUsage = normalizeUsage(usage);
     const normCumulative = normalizeUsage(cumulativeUsage);
+    const resolvedCacheCreate = optionalNonNegInt(cacheCreationTokens) ?? extractCacheCreation(usage) ?? undefined;
+    if (normUsage && resolvedCacheCreate !== undefined && normUsage.cache_creation_input_tokens === undefined) {
+      normUsage.cache_creation_input_tokens = resolvedCacheCreate;
+    }
+    const normRenderedPromptBytes = optionalNonNegInt(renderedPromptBytes);
+    const normRawPromptBytes = optionalNonNegInt(rawPromptBytes);
+    const effectivePromptBytes = Number(promptBytes) || normRenderedPromptBytes || 0;
     const runStart = slotGrantedAt || startedAt;
     let eventsBytes = fileSizeSafe(transcriptFile);
     let eventsDiskBytes = eventsBytes;
@@ -292,12 +324,18 @@ export function recordRuntimeTurnTelemetry(dataDir, {
       workerName,
       turn,
       threadId,
+      ...(dispatchId ? { dispatchId: String(dispatchId) } : {}),
+      ...(optionalNonNegInt(attempt) !== undefined ? { attempt: optionalNonNegInt(attempt) } : {}),
+      ...(Array.isArray(attempts) ? { attempts } : optionalNonNegInt(attempts) !== undefined ? { attempts: optionalNonNegInt(attempts) } : {}),
       harness: harness || "codex",
       backend,
       dispatchOrigin,
       mode: backend === "exec" ? "exec" : backend || "app-server",
       model,
       reasoningEffort: effort,
+      ...(requestedEffort !== null && requestedEffort !== undefined ? { requestedEffort: String(requestedEffort) } : {}),
+      ...(sentEffort !== null && sentEffort !== undefined ? { sentEffort: String(sentEffort) } : {}),
+      ...(observedEffort !== null && observedEffort !== undefined ? { observedEffort: String(observedEffort) } : {}),
       sandbox,
       worktree: Boolean(worktree),
       autoWorktree: Boolean(autoWorktree),
@@ -313,7 +351,9 @@ export function recordRuntimeTurnTelemetry(dataDir, {
       timeToFirstProgressMs: msBetween(runStart, firstProgressAt),
       modelProvider: modelProvider || null,
       policyBlocked: Boolean(policyBlocked),
-      promptBytes: Number(promptBytes) || 0,
+      promptBytes: effectivePromptBytes,
+      ...(normRenderedPromptBytes !== undefined ? { renderedPromptBytes: normRenderedPromptBytes } : {}),
+      ...(normRawPromptBytes !== undefined ? { rawPromptBytes: normRawPromptBytes } : {}),
       eventsBytes,
       eventsDiskBytes,
       eventsCompressed,
@@ -322,10 +362,12 @@ export function recordRuntimeTurnTelemetry(dataDir, {
       interactiveHangSuspected: Boolean(interactiveHangSuspected),
       peerWakeStreak: Number(peerWakeStreak) || 0,
       outcome,
+      ...(terminalReason ? { terminalReason: String(terminalReason) } : {}),
       errorKind: outcome === "succeeded" ? null : errorKind,
       errorMessage: outcome === "succeeded" ? null : sanitizeErrorMessage(errorMessage),
       retryCount: Number(retryCount) || 0,
       usage: normUsage,
+      ...(resolvedCacheCreate !== undefined ? { cacheCreationTokens: resolvedCacheCreate } : {}),
       usageIsDelta: Boolean(usageIsDelta),
       cumulativeUsage: normCumulative,
       usageComplete: Boolean(usageComplete && normUsage),
@@ -338,6 +380,8 @@ export function recordRuntimeTurnTelemetry(dataDir, {
     return null;
   }
 }
+
+export const recordTurn = recordRuntimeTurnTelemetry;
 
 export function recordTurnTelemetry(dataDir, { spec, meta, receipt, runtime, compress = true } = {}) {
   try {
@@ -460,11 +504,16 @@ export function recordOpTelemetry(dataDir, {
   responseBytes = 0,
   errorMessage = null,
   wireBytes = null,
+  renderedBytes = null,
+  rawBytes = null,
 } = {}) {
   try {
     if (!dataDir || !tool) return false;
     const ts = new Date().toISOString();
     const build = getBuildInfo();
+    const normWireBytes = optionalFiniteNumber(wireBytes);
+    const normRenderedBytes = optionalFiniteNumber(renderedBytes);
+    const normRawBytes = optionalFiniteNumber(rawBytes);
     const entry = {
       schemaVersion: TELEMETRY_SCHEMA_VERSION,
       ts,
@@ -485,9 +534,9 @@ export function recordOpTelemetry(dataDir, {
       mergeCheckStatus: resultMeta.mergeCheckStatus ?? undefined,
       overlapCount: resultMeta.overlapCount ?? undefined,
       responseBytes: Number(responseBytes) || 0,
-      wireBytes: wireBytes !== null && wireBytes !== undefined && Number.isFinite(Number(wireBytes))
-        ? Number(wireBytes)
-        : undefined,
+      wireBytes: normWireBytes,
+      renderedBytes: normRenderedBytes,
+      rawBytes: normRawBytes,
       errorMessage: ok ? undefined : (sanitizeErrorMessage(errorMessage) ?? undefined),
     };
     const file = path.join(telemetryDir(dataDir), `ops-${utcDateStamp(ts)}.jsonl`);
@@ -496,6 +545,8 @@ export function recordOpTelemetry(dataDir, {
     return false;
   }
 }
+
+export const recordOp = recordOpTelemetry;
 
 function readJsonSafeLocal(p) {
   try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; }
@@ -782,6 +833,19 @@ function isCumulativeRuntimeRecord(rec) {
   return rec.backend !== undefined || rec.harness !== undefined;
 }
 
+function normalizeUsageForSummary(rec) {
+  const u = normalizeUsage(rec?.usage);
+  const topCacheCreate = optionalNonNegInt(rec?.cacheCreationTokens);
+  if (!u && topCacheCreate === undefined) return null;
+  return {
+    input_tokens: u?.input_tokens || 0,
+    cached_input_tokens: u?.cached_input_tokens || 0,
+    cache_creation_input_tokens: u?.cache_creation_input_tokens ?? topCacheCreate ?? 0,
+    output_tokens: u?.output_tokens || 0,
+    reasoning_output_tokens: u?.reasoning_output_tokens || 0,
+  };
+}
+
 function computeEffectiveTurnUsage(turns, baselineRecs = []) {
   const eff = new Map();
   const groups = new Map();
@@ -791,15 +855,15 @@ function computeEffectiveTurnUsage(turns, baselineRecs = []) {
     groups.get(key).push({ rec, counted });
   };
   for (const t of turns) {
-    const u = normalizeUsage(t.usage);
+    const u = normalizeUsageForSummary(t);
     if (!u) continue;
     if (isCumulativeRuntimeRecord(t)) addToGroup(t, true);
     else eff.set(t, u);
   }
   for (const b of baselineRecs) {
-    if (normalizeUsage(b.usage)) addToGroup(b, false);
+    if (normalizeUsageForSummary(b)) addToGroup(b, false);
   }
-  const fields = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"];
+  const fields = ["input_tokens", "cached_input_tokens", "cache_creation_input_tokens", "output_tokens", "reasoning_output_tokens"];
   for (const group of groups.values()) {
     group.sort((a, b) => {
       const d = (Number(a.rec.turn) || 0) - (Number(b.rec.turn) || 0);
@@ -808,7 +872,7 @@ function computeEffectiveTurnUsage(turns, baselineRecs = []) {
     });
     let prev = null;
     for (const { rec, counted } of group) {
-      const cur = normalizeUsage(rec.usage);
+      const cur = normalizeUsageForSummary(rec);
       let delta;
       if (!prev || cur.input_tokens < prev.input_tokens || cur.output_tokens < prev.output_tokens) {
         delta = cur; // first observation or counter reset: fresh baseline
@@ -857,6 +921,7 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
   const tDir = telemetryDir(dataDir);
   const cutoffMs = days > 0 ? Date.now() - days * 86_400_000 : 0;
   const turnsByKey = new Map();
+  const ledgerBaseKeys = new Set();
   const ops = [];
   // Out-of-window cumulative runtime records, kept only as delta baselines.
   const baselineRecs = [];
@@ -867,14 +932,22 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
       if (f.startsWith("turns-") && f.endsWith(".jsonl")) {
         if (!includeBackfill && f === "turns-backfill.jsonl") continue;
         for (const rec of readJsonlFile(path.join(tDir, f))) {
+          if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+          // Old backfill files can lack a source tag. Classify them before
+          // filtering the time window so they never become cumulative baselines.
+          const isBackfill = rec.source === "backfill" || f === "turns-backfill.jsonl";
+          if (isBackfill && !includeBackfill) continue;
+          if (isBackfill) rec.source = "backfill";
           const tsMs = Date.parse(rec.ts || rec.finishedAt || rec.startedAt || "");
           if (cutoffMs && Number.isFinite(tsMs) && tsMs < cutoffMs) {
             if (isCumulativeRuntimeRecord(rec)) baselineRecs.push(rec);
             continue;
           }
-          const key = `${rec.swarmId}::${rec.workerName}::${rec.turn}`;
+          const baseKey = `${rec.swarmId}::${rec.workerName}::${rec.turn}`;
+          if (!isBackfill) ledgerBaseKeys.add(baseKey);
+          const key = rec.dispatchId ? `${baseKey}::${rec.dispatchId}` : baseKey;
           // Prefer real-time ledger records over backfill duplicates.
-          if (!turnsByKey.has(key) || rec.source === "ledger") turnsByKey.set(key, rec);
+          if (!turnsByKey.has(key) || !isBackfill) turnsByKey.set(key, rec);
         }
       } else if (f.startsWith("ops-") && (f.endsWith(".jsonl") || f.endsWith(".jsonl.gz"))) {
         for (const rec of readJsonlFile(path.join(tDir, f))) {
@@ -886,7 +959,12 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
     }
   }
 
-  const turns = [...turnsByKey.values()];
+  // Legacy backfills lack a dispatch ID. Match them to any live dispatch for
+  // the turn, regardless of file order. ID-bearing rows already match by key.
+  const turns = [...turnsByKey.values()].filter((rec) => {
+    if (rec.source !== "backfill" || rec.dispatchId) return true;
+    return !ledgerBaseKeys.has(`${rec.swarmId}::${rec.workerName}::${rec.turn}`);
+  });
   const swarms = new Set(turns.map((t) => t.swarmId));
   const workers = new Set(turns.map((t) => `${t.swarmId}::${t.workerName}`));
   const durations = turns.map((t) => t.durationMs).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
@@ -895,8 +973,12 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
 
   let inputTokens = 0;
   let cachedTokens = 0;
+  let cacheCreationTokens = 0;
   let outputTokens = 0;
   let reasoningTokens = 0;
+  let promptBytesSum = 0;
+  let promptBytesCount = 0;
+  let maxPromptBytes = 0;
   let startupRitualTurns = 0;
   let interactiveHangTurns = 0;
   let stallTurns = 0;
@@ -906,24 +988,85 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
   let retriedTurns = 0;
   let retriedRecovered = 0;
 
+  const failedOrPausedUsage = {
+    turns: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheCreationTokens: 0,
+    uncachedInputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+  };
+  const consumerMap = new Map();
+
   const effUsage = computeEffectiveTurnUsage(turns, baselineRecs);
   const providerTokens = {};
   let policyBlocked = 0;
 
   for (const t of turns) {
     const u = effUsage.get(t);
+    const tIn = u?.input_tokens || 0;
+    const tCached = u?.cached_input_tokens || 0;
+    const tCacheCreate = u?.cache_creation_input_tokens || 0;
+    const tUncached = Math.max(0, tIn - tCached);
+    const tOut = u?.output_tokens || 0;
+    const tReason = u?.reasoning_output_tokens || 0;
     if (u) {
-      inputTokens += u.input_tokens;
-      cachedTokens += u.cached_input_tokens;
-      outputTokens += u.output_tokens;
-      reasoningTokens += u.reasoning_output_tokens;
+      inputTokens += tIn;
+      cachedTokens += tCached;
+      cacheCreationTokens += tCacheCreate;
+      outputTokens += tOut;
+      reasoningTokens += tReason;
+    }
+    const pb = Number(t.renderedPromptBytes ?? t.promptBytes ?? 0);
+    if (Number.isFinite(pb) && pb > 0) {
+      promptBytesSum += pb;
+      promptBytesCount++;
+      if (pb > maxPromptBytes) maxPromptBytes = pb;
+    }
+    if (t.outcome && t.outcome !== "succeeded") {
+      failedOrPausedUsage.turns++;
+      failedOrPausedUsage.inputTokens += tIn;
+      failedOrPausedUsage.cachedInputTokens += tCached;
+      failedOrPausedUsage.cacheCreationTokens += tCacheCreate;
+      failedOrPausedUsage.uncachedInputTokens += tUncached;
+      failedOrPausedUsage.outputTokens += tOut;
+      failedOrPausedUsage.reasoningTokens += tReason;
+    }
+    if (u) {
+      const cKey = `${t.swarmId}::${t.workerName}`;
+      let c = consumerMap.get(cKey);
+      if (!c) {
+        c = {
+          swarmId: t.swarmId || null,
+          workerName: t.workerName || "unknown",
+          harness: t.harness || "codex",
+          turns: 0,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          cacheCreationTokens: 0,
+          uncachedInputTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          billableTokens: 0,
+        };
+        consumerMap.set(cKey, c);
+      }
+      c.turns++;
+      c.inputTokens += tIn;
+      c.cachedInputTokens += tCached;
+      c.cacheCreationTokens += tCacheCreate;
+      c.uncachedInputTokens += tUncached;
+      c.outputTokens += tOut;
+      c.reasoningTokens += tReason;
+      c.billableTokens = c.uncachedInputTokens + c.outputTokens;
     }
     const prov = t.modelProvider ? String(t.modelProvider) : "unset";
     const pt = providerTokens[prov] || (providerTokens[prov] = { turns: 0, inputTokens: 0, outputTokens: 0 });
     pt.turns++;
     if (u) {
-      pt.inputTokens += u.input_tokens;
-      pt.outputTokens += u.output_tokens;
+      pt.inputTokens += tIn;
+      pt.outputTokens += tOut;
     }
     if (t.policyBlocked === true || t.errorKind === "policy_blocked") policyBlocked++;
     if ((t.startupRitualCount || 0) > 0) startupRitualTurns++;
@@ -937,6 +1080,18 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
       if (t.outcome === "succeeded") retriedRecovered++;
     }
   }
+
+  const uncachedInputTokens = Math.max(0, inputTokens - cachedTokens);
+  const cacheHitRate = inputTokens > 0 ? Number((cachedTokens / inputTokens).toFixed(4)) : null;
+  const avgPromptBytes = promptBytesCount > 0 ? Math.round(promptBytesSum / promptBytesCount) : 0;
+  const topTokenConsumers = [...consumerMap.values()]
+    .sort((a, b) =>
+      (b.billableTokens - a.billableTokens)
+      || (b.inputTokens - a.inputTokens)
+      || String(a.swarmId || "").localeCompare(String(b.swarmId || ""))
+      || String(a.workerName || "").localeCompare(String(b.workerName || ""))
+    )
+    .slice(0, 5);
 
   const outcomes = countBy(turns, (t) => t.outcome);
   const errorKinds = countBy(turns.filter((t) => t.errorKind), (t) => t.errorKind);
@@ -964,6 +1119,10 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
   );
   const wireOps = ops.filter((o) => typeof o.wireBytes === "number" && Number.isFinite(o.wireBytes));
   const opWireBytes = wireOps.length ? wireOps.reduce((s, o) => s + o.wireBytes, 0) : null;
+  const renderedOps = ops.filter((o) => typeof o.renderedBytes === "number" && Number.isFinite(o.renderedBytes));
+  const opRenderedBytes = renderedOps.length ? renderedOps.reduce((s, o) => s + o.renderedBytes, 0) : null;
+  const rawOps = ops.filter((o) => typeof o.rawBytes === "number" && Number.isFinite(o.rawBytes));
+  const opRawBytes = rawOps.length ? rawOps.reduce((s, o) => s + o.rawBytes, 0) : null;
   const dashboardOps = ops.filter((o) => o.tool === "swarm_dashboard" || o.tool === "app_get_state");
   const selectionSources = countBy(dashboardOps.filter((o) => o.selectionSource), (o) => o.selectionSource);
   const disk = scanDiskFootprint(dataDir);
@@ -1018,11 +1177,26 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
     tokens: {
       inputTokens,
       cachedTokens,
-      uncachedInputTokens: Math.max(0, inputTokens - cachedTokens),
+      cacheCreationTokens,
+      uncachedInputTokens,
       outputTokens,
       reasoningTokens,
-      cacheHitRate: inputTokens > 0 ? Number((cachedTokens / inputTokens).toFixed(4)) : null,
+      cacheHitRate,
     },
+    totals: {
+      turns: turns.length,
+      inputTokens,
+      cachedInputTokens: cachedTokens,
+      cacheCreationTokens,
+      uncachedInputTokens,
+      outputTokens,
+      reasoningTokens,
+      cacheHitRate,
+      avgPromptBytes,
+      maxPromptBytes,
+    },
+    failedOrPausedUsage,
+    topTokenConsumers,
     hygiene: {
       startupRitualTurns,
       interactiveHangTurns,
@@ -1047,6 +1221,8 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
       errorMessages: opErrorMessages,
       wireBytes: opWireBytes,
       wireBytesOps: wireOps.length,
+      renderedBytes: opRenderedBytes,
+      rawBytes: opRawBytes,
     },
     disk,
     anomalies,
@@ -1057,16 +1233,33 @@ export function formatTelemetrySummary(s) {
   const mb = (b) => `${(b / (1024 * 1024)).toFixed(1)} MB`;
   const sec = (ms) => (ms == null ? "—" : `${(ms / 1000).toFixed(1)}s`);
   const pct = (n, d) => (d > 0 ? `${((n / d) * 100).toFixed(1)}%` : "—");
+  const kb = (b) => `${(b / 1024).toFixed(1)} KB`;
+  const cacheCreateSeg = (s.totals?.cacheCreationTokens ?? s.tokens?.cacheCreationTokens ?? 0) > 0
+    ? `, cacheCreate=${(s.totals?.cacheCreationTokens ?? s.tokens.cacheCreationTokens).toLocaleString()}`
+    : "";
+  const promptSeg = (s.totals?.maxPromptBytes ?? 0) > 0
+    ? ` | promptBytes avg=${kb(s.totals.avgPromptBytes || 0)} max=${kb(s.totals.maxPromptBytes)}`
+    : "";
   const lines = [
     `Codex Swarm Telemetry Summary (window=${s.windowDays > 0 ? `${s.windowDays}d` : "all"})`,
     `- Volume: ${s.counts.turns} turns (${s.counts.ledgerTurns} live ledger, ${s.counts.backfillTurns} backfill) across ${s.counts.swarms} swarms / ${s.counts.workers} workers | ${s.counts.ops} MCP ops (${s.counts.opErrors} errors)`,
     `- Outcomes: ${JSON.stringify(s.outcomes)} | ErrorKinds: ${JSON.stringify(s.errorKinds)} | Retries: ${s.retries.totalRetries} (${s.retries.retriedRecovered}/${s.retries.retriedTurns} turns recovered)`,
     `- Latency: compute=${(s.latencyMs.totalWorkerSec / 3600).toFixed(2)}h | p50=${sec(s.latencyMs.durationP50)} p90=${sec(s.latencyMs.durationP90)} p95=${sec(s.latencyMs.durationP95)} max=${sec(s.latencyMs.durationMax)} | coldStart p50=${sec(s.latencyMs.coldStartP50)} | queueDelay p50=${sec(s.latencyMs.queueDelayP50)}`,
-    `- Tokens: in=${s.tokens.inputTokens.toLocaleString()} (cache=${s.tokens.cacheHitRate != null ? `${(s.tokens.cacheHitRate * 100).toFixed(2)}%` : "—"}, uncached=${s.tokens.uncachedInputTokens.toLocaleString()}) out=${s.tokens.outputTokens.toLocaleString()}`,
+    `- Tokens: in=${s.tokens.inputTokens.toLocaleString()} (cache=${s.tokens.cacheHitRate != null ? `${(s.tokens.cacheHitRate * 100).toFixed(2)}%` : "—"}, uncached=${s.tokens.uncachedInputTokens.toLocaleString()}${cacheCreateSeg}) out=${s.tokens.outputTokens.toLocaleString()}${promptSeg}`,
     `- Hygiene: startupRituals=${s.hygiene.startupRitualTurns} (${pct(s.hygiene.startupRitualTurns, s.counts.turns)}), interactiveHangs=${s.hygiene.interactiveHangTurns}, stalls=${s.hygiene.stallTurns}, deferredBoard=${s.hygiene.deferredBoardTurns}`,
     `- Adoption: harnesses=${JSON.stringify(s.adoption.harnesses || { codex: s.counts.turns })} | efforts=${JSON.stringify(s.adoption.efforts)} | sandboxes=${JSON.stringify(s.adoption.sandboxes)} | worktree=${s.adoption.worktreeTurns} (auto=${s.adoption.autoWorktreeTurns}) | pure=${s.adoption.pureTurns} | isolated=${s.adoption.isolatedTurns} | verifyCmd=${s.adoption.verifyCmdTurns}`,
     `- Ops: dashboardSelection=${JSON.stringify(s.ops.dashboardSelectionSources)} | tools=${JSON.stringify(s.ops.byTool)}${s.ops.wireBytes != null ? ` | wire=${mb(s.ops.wireBytes)}` : ""}`,
   ];
+  if (s.failedOrPausedUsage?.turns > 0) {
+    const fp = s.failedOrPausedUsage;
+    lines.splice(5, 0, `- Failed/Paused: ${fp.turns} turn(s) | in=${fp.inputTokens.toLocaleString()} (uncached=${fp.uncachedInputTokens.toLocaleString()}${fp.cacheCreationTokens ? `, cacheCreate=${fp.cacheCreationTokens.toLocaleString()}` : ""}) out=${fp.outputTokens.toLocaleString()}`);
+  }
+  if (Array.isArray(s.topTokenConsumers) && s.topTokenConsumers.length) {
+    const topStr = s.topTokenConsumers
+      .map((c) => `@${c.workerName}(${c.turns}t: uncached=${c.uncachedInputTokens.toLocaleString()} out=${c.outputTokens.toLocaleString()})`)
+      .join(", ");
+    lines.splice(s.failedOrPausedUsage?.turns > 0 ? 6 : 5, 0, `- Top consumers: ${topStr}`);
+  }
   if (s.providers && Object.keys(s.providers).length) {
     lines.splice(lines.length - 1, 0, `- Providers: ${JSON.stringify(s.providers)} | policyBlocked=${s.policyBlocked ?? 0}`);
   }

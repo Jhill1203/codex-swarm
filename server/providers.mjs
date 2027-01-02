@@ -12,6 +12,22 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const WIRE_API = "responses";
+export const PROVIDER_SUPPORTED_EFFORTS = Object.freeze(["low", "medium", "high"]);
+const PROVIDER_EFFORT_SET = new Set(PROVIDER_SUPPORTED_EFFORTS);
+
+/**
+ * Clamp a reasoning effort for custom Codex model providers (`hf`, `ollama`, `lmstudio`, `local`).
+ * When `providerId` is explicitly supplied and resolves to null (default OpenAI provider), returns
+ * `effort` unchanged; otherwise clamps unsupported efforts (e.g. `xhigh`/`max`/`ultra`/`persistent`)
+ * to `"high"`.
+ */
+export function clampProviderEffort(effort, providerId) {
+  if (arguments.length >= 2 && !normalizeProviderId(providerId)) return effort;
+  if (effort === null || effort === undefined || effort === "") return effort;
+  const desired = String(effort).trim().toLowerCase();
+  if (!desired) return effort;
+  return PROVIDER_EFFORT_SET.has(desired) ? desired : "high";
+}
 
 function envValue(name) {
   const v = process.env[name];

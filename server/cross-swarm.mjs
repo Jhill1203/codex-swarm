@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { maskMarkdownCodeSpans, utf8ByteLength } from "./board.mjs";
 
 export const CROSS_SWARM_SCHEMA_VERSION = 1;
 export const BRIDGE_FILENAME = "native-bridge.json";
@@ -28,10 +29,145 @@ const RETRYABLE_FS = new Set(["EPERM", "EBUSY", "EACCES"]);
 const MAX_MIRRORED_SEQS = 500;
 const MAX_DASHBOARD_MEMBERS = 64;
 const SNAPSHOT_BOARD_TAIL_BYTES = 4 * 1024 * 1024;
+const DEFAULT_COMPACT_OUTBOX_BYTES = 12_000;
+const DEFAULT_COMPACT_STATUS_POST_CHARS = 1_500;
+const DEFAULT_COMPACT_STATUS_BYTES = 8_000;
 
 let tmpCounter = 0;
 
 const nowIso = () => new Date().toISOString();
+
+function normalizePositiveInt(value, label, code) {
+  if (value === undefined || value === null) return null;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) {
+    throw makeError(`${label} must be a positive integer.`, code);
+  }
+  return n;
+}
+
+/** Surrogate-pair-safe character truncation. */
+function truncateCharsSafe(str, maxChars) {
+  const s = String(str ?? "");
+  if (!Number.isInteger(maxChars) || maxChars < 1 || s.length <= maxChars) {
+    return { text: s, truncated: false };
+  }
+  let cut = maxChars;
+  if (cut > 0) {
+    const code = s.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut--;
+  }
+  return { text: s.slice(0, cut).trimEnd(), truncated: true };
+}
+
+const jsonBytes = (value) => utf8ByteLength(JSON.stringify(value));
+
+function normalizeJsonBudget(value) {
+  const budget = normalizePositiveInt(value, "maxTotalBytes", "INVALID_MAX_TOTAL_BYTES");
+  if (budget !== null && budget < 2) throw new RangeError("maxTotalBytes must fit the JSON array brackets.");
+  return budget;
+}
+
+// Compare whole serialized candidates so quotes, control characters and
+// multi-byte text all count exactly as they will on the wire.
+function fitTextField(base, field, text, itemBudget) {
+  let best = base;
+  let lo = 1, hi = Math.min(text.length, itemBudget);
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = { ...base, [field]: truncateCharsSafe(text, mid).text };
+    if (jsonBytes(candidate) <= itemBudget) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+/**
+ * Truncates a relay preview while preserving its `@target [codex-relay:#N from @agent] ` header.
+ */
+function capRelayPreviewChars(relayText, codexSeq, maxChars) {
+  const raw = String(relayText ?? "");
+  if (!Number.isInteger(maxChars) || maxChars < 1 || raw.length <= maxChars) {
+    return { text: raw, truncated: false };
+  }
+  const suffix = `... [truncated; codex #${codexSeq || 0}]`;
+  const markerMatch = raw.match(/^(.*?\[codex-relay:[^\]]+\]\s*)/i);
+  const header = markerMatch ? markerMatch[1] : "";
+  const body = markerMatch ? raw.slice(header.length) : raw;
+  const bodyBudget = maxChars - header.length - suffix.length;
+  if (bodyBudget < 1) return truncateCharsSafe(raw, maxChars);
+  const clipped = truncateCharsSafe(body, bodyBudget);
+  return { text: `${header}${clipped.text}${suffix}`, truncated: true };
+}
+
+function buildTruncatedOutboxStub(entry, { maxPostChars, maxTotalBytes }) {
+  const { id, codexSeq, fromAgent, acked, relayText } = entry;
+  const bare = { id, truncated: true, refetchId: id, totalBytes: utf8ByteLength(relayText) };
+  const metadata = { ...bare, codexSeq, fromAgent, acked };
+  const preview = capRelayPreviewChars(relayText, codexSeq, Math.min(maxPostChars ?? 240, maxTotalBytes ?? Infinity)).text;
+  const stub = { ...metadata, preview };
+  // Only the first entry on a page can be shrunk. Include the array brackets
+  // and JSON escapes, even when only the recovery fields fit.
+  const fits = (item) => maxTotalBytes == null || jsonBytes([item]) <= maxTotalBytes;
+  if (fits(stub)) return stub;
+  if (!fits(bare)) {
+    throw new RangeError("maxTotalBytes is too small for an outbox refetch stub. Increase maxTotalBytes.");
+  }
+
+  const base = fits({ ...metadata, preview: "" }) ? metadata : bare;
+  return fitTextField(base, "preview", preview, maxTotalBytes - 2);
+}
+
+// A response preview must never mutate the mirrored board post or include a
+// second unabridged copy of it in the append callback's result.
+function capResponseText(post, maxPostChars) {
+  if (maxPostChars == null || post.text.length <= maxPostChars) return post;
+  const { codexPost: _original, ...copy } = post;
+  return { ...copy, text: truncateCharsSafe(post.text, maxPostChars).text, truncated: true };
+}
+
+function fitStatusPreview(post, itemBudget) {
+  const base = { ...post, text: "", truncated: true };
+  const minimal = { seq: post.seq, text: "", truncated: true };
+  return fitTextField(jsonBytes(base) <= itemBudget ? base : minimal, "text", post.text, itemBudget);
+}
+
+// Only the first item may be reduced to fit. Later items are omitted whole.
+// Count truncations on returned rows, including a reduction due to bytes alone.
+function selectBudgetedJsonItems(items, { maxTotalBytes, backward = false, project, fitFirst }) {
+  const selected = [];
+  let renderedBytes = 2, truncatedCount = 0;
+  for (let i = 0; i < items.length; i++) {
+    let row = project(items[backward ? items.length - 1 - i : i]);
+    let bytes = jsonBytes(row);
+    const separator = selected.length ? 1 : 0;
+    const remaining = maxTotalBytes == null ? Infinity : maxTotalBytes - renderedBytes - separator;
+    const oversized = bytes > remaining;
+    if (oversized) {
+      if (selected.length) break;
+      row = fitFirst(row, remaining);
+      bytes = jsonBytes(row);
+      if (bytes > remaining) throw new RangeError("maxTotalBytes is too small for one native post. Increase maxTotalBytes.");
+    }
+    selected.push(row);
+    renderedBytes += separator + bytes;
+    if (oversized || row.truncated) truncatedCount++;
+  }
+  if (backward) selected.reverse();
+  return {
+    items: selected,
+    // A full batch can duplicate each assignment inside the callback result.
+    // Measure rows separately to avoid allocating another copy of the batch.
+    rawBytes: items.reduce((sum, item, i) => sum + (i ? 1 : 0) + jsonBytes(item), 2),
+    renderedBytes,
+    truncatedCount,
+    droppedCount: items.length - selected.length,
+  };
+}
 
 function makeError(message, code) {
   return Object.assign(new Error(message), { code });
@@ -571,18 +707,34 @@ export function readNativeBoardSince(nativeSwarmDir, sinceSeq = 0, { limit = 100
 // 2. Cross-Swarm Mention & Routing Protocol (Loop-Proof)
 // ---------------------------------------------------------------------------
 
+// The shared mask preserves UTF-16 indices, so only matched prose needs
+// rewriting. Copy all other text, including code and CRLFs, from the source.
+function rewriteProse(text, masked, pattern, replace) {
+  let result = "", start = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (!masked.startsWith(match[0], match.index)) continue;
+    result += text.slice(start, match.index) + replace(...match);
+    start = match.index + match[0].length;
+  }
+  return result + text.slice(start);
+}
+
 /**
- * Parses cross-swarm mentions from message text while ignoring inbound provenance tags
- * (`[agy:#<seq> @agy:<agent>]`) to avoid accidental echo routing.
+ * Parses cross-swarm mentions from message text while ignoring Markdown fenced/inline code spans
+ * and inbound provenance tags (`[agy:#<seq> @agy:<agent>]`) to avoid accidental echo routing.
  */
 export function parseCrossSwarmMentions(text) {
+  return parseProseMentions(typeof text === "string" ? maskMarkdownCodeSpans(text) : "");
+}
+
+function parseProseMentions(text) {
   const toNative = new Set();
   const toCodex = new Set();
   const toCodexChannels = new Set();
   let toCodexAll = false;
   let toNativeAll = false;
 
-  if (typeof text === "string" && text) {
+  if (text) {
     const cleaned = text.replace(INBOUND_PROVENANCE_TAG_RE, " ");
     CROSS_MENTION_RE.lastIndex = 0;
     for (let m; (m = CROSS_MENTION_RE.exec(cleaned)) !== null; ) {
@@ -616,10 +768,11 @@ export function parseCrossSwarmMentions(text) {
 }
 
 /**
- * Translates an Antigravity native board post into a Codex board post with strict loop prevention
+ * Translates an Antigravity native board post into a Codex board post with strict loop prevention,
+ * explicit federation `routing` envelope (`suppressProseMentions: true`), optional `maxMirrorChars`,
  * and provenance prefix `[agy:#<seq> @agy:<agent>] `.
  */
-export function translateInboundToCodex(post, { mirrorAll = false } = {}) {
+export function translateInboundToCodex(post, { mirrorAll = false, maxMirrorChars = null } = {}) {
   const seq = Number.isInteger(Number(post?.seq)) ? Number(post.seq) : 0;
   const agent = sanitizeAgentToken(post?.agent ?? post?.sender, "unknown");
   const time = typeof post?.time === "string" ? post.time
@@ -645,29 +798,52 @@ export function translateInboundToCodex(post, { mirrorAll = false } = {}) {
     return { shouldMirror: false, text: null, origin, reason: "already_translated" };
   }
 
-  const mentions = parseCrossSwarmMentions(rawText);
+  const prose = maskMarkdownCodeSpans(rawText);
+  const mentions = parseProseMentions(prose);
   const hasCodexMention = mentions.toCodex.length > 0 || mentions.toCodexChannels.length > 0 || mentions.toCodexAll;
-  const hasSyncTag = INBOUND_SYNC_TAG_RE.test(rawText);
+  const hasSyncTag = INBOUND_SYNC_TAG_RE.test(prose);
 
   if (!mirrorAll && !hasCodexMention && !hasSyncTag) {
     return { shouldMirror: false, text: null, origin, mentions, reason: "no_target" };
   }
 
-  const rewritten = rawText.replace(CODEX_MENTION_RE, (_full, _prefix, hash, rawTarget) => {
+  const rewritten = rewriteProse(rawText, prose, CODEX_MENTION_RE, (full, _prefix, hash, rawTarget) => {
     const target = rawTarget.toLowerCase();
     if (hash === "#") {
       if (target === "main") return "@all";
-      return CHANNEL_RE.test(target) ? `@#${target}` : _full;
+      return CHANNEL_RE.test(target) ? `@#${target}` : full;
     }
-    if (target === "all") return "@all";
     return `@${target}`;
   }).trim();
 
+  const mirrorCap = normalizePositiveInt(maxMirrorChars, "maxMirrorChars", "INVALID_MAX_MIRROR_CHARS");
+  let body = rewritten;
+  let truncated = false;
+  if (mirrorCap && rewritten.length > mirrorCap) {
+    const suffix = `\n... [truncated native #${seq}; ${rewritten.length} chars total]`;
+    const clipped = truncateCharsSafe(rewritten, mirrorCap);
+    body = `${clipped.text}${suffix}`;
+    truncated = true;
+  }
+
+  const wakeTargets = [
+    ...mentions.toCodex,
+    ...mentions.toCodexChannels.map((ch) => `#${ch}`),
+  ];
+  const routing = {
+    kind: "federation",
+    suppressProseMentions: true,
+    wakeTargets,
+    all: Boolean(mentions.toCodexAll),
+  };
+
   return {
     shouldMirror: true,
-    text: `[agy:#${seq} @agy:${agent}] ${rewritten}`,
+    text: `[agy:#${seq} @agy:${agent}] ${body}`,
     origin,
     mentions,
+    routing,
+    ...(truncated ? { truncated: true, originalChars: rewritten.length } : {}),
   };
 }
 
@@ -729,7 +905,7 @@ function normalizeExplicitTargets(targets) {
   return { targets: [...out], toAll };
 }
 
-function formatRelayText({ codexSeq, fromAgent, text, targets, toAll }) {
+function formatRelayText({ codexSeq, fromAgent, text, targets, toAll, suppressProseMentions = false }) {
   const mentionTokens = [];
   if (toAll) mentionTokens.push("@all");
   for (const t of targets) {
@@ -742,9 +918,15 @@ function formatRelayText({ codexSeq, fromAgent, text, targets, toAll }) {
   const rawText = String(text || "").trim();
   const strippedLeading = rawText.replace(LEADING_NATIVE_MENTIONS_RE, "").trim();
   const bodySource = strippedLeading || rawText;
-  const cleanedBody = bodySource.replace(
-    BODY_NATIVE_MENTION_RE,
-    (full, provenance, _prefix, target) => (provenance ? provenance : `@${target.toLowerCase()}`),
+  if (suppressProseMentions) {
+    // The native board parses the entire relay as plain text. Keep ASCII @
+    // only in the approved prefix, including when the sender is a native name.
+    const inertBody = bodySource.replaceAll("@", "[at]");
+    return `${mentionPrefix} [codex-relay:#${seqNum} from ${safeFrom}] ${inertBody}`;
+  }
+  const cleanedBody = rewriteProse(
+    bodySource, maskMarkdownCodeSpans(bodySource), BODY_NATIVE_MENTION_RE,
+    (full, provenance, _prefix, target) => (provenance ? full : `@${target.toLowerCase()}`),
   );
 
   return `${mentionPrefix} [codex-relay:#${seqNum} from @${safeFrom}] ${cleanedBody}`;
@@ -786,6 +968,59 @@ function normalizeBridgeRecord(raw) {
 
 function isOutboxEntryAcked(entryId, ackedUpToId, ackedIdsSet) {
   return entryId <= ackedUpToId || ackedIdsSet.has(entryId);
+}
+
+function syncMapping({ nativeSeq, codexSeq, agent, channel, truncated }) {
+  return { nativeSeq, codexSeq, agent, channel, ...(truncated ? { truncated: true } : {}) };
+}
+
+function fitSyncMapping(row, itemBudget) {
+  const mapping = syncMapping({ ...row, truncated: true });
+  if (jsonBytes(mapping) <= itemBudget) return mapping;
+  const { nativeSeq, codexSeq } = row;
+  const minimal = { nativeSeq, codexSeq, truncated: true };
+  return jsonBytes(minimal) <= itemBudget ? minimal : { nativeSeq, codexSeq };
+}
+
+function formatSyncResult(batch) {
+  if (!batch) return { linked: false, syncedCount: 0, skippedCount: 0, inboundCursorSeq: 0, posts: [] };
+  const { rows, link, head, hasMore, compact, maxTotalBytes, maxPostChars } = batch;
+  const posts = [];
+  for (const { nativeSeq, payload, codexPost, truncated } of rows) {
+    if (!payload) continue;
+    const { agent, channel, text, origin } = payload;
+    const seq = codexPost?.seq ?? codexPost?.post?.seq;
+    const codexSeq = Number.isSafeInteger(seq) && seq > 0 ? seq : null;
+    posts.push({
+      nativeSeq, codexSeq, agent, channel, text, origin, codexPost: codexPost ?? null,
+      ...(truncated ? { truncated: true } : {}),
+    });
+  }
+
+  const result = {
+    linked: true,
+    syncedCount: posts.length,
+    skippedCount: rows.length - posts.length,
+    inboundCursorSeq: rows.at(-1)?.nativeSeq ?? link.inboundCursorSeq,
+    nativeHead: head,
+    hasMore,
+    posts,
+  };
+  if (!compact && !maxTotalBytes && !maxPostChars && !posts.some((p) => p.truncated)) return result;
+
+  const page = selectBudgetedJsonItems(posts, {
+    maxTotalBytes,
+    project: compact ? syncMapping : (post) => capResponseText(post, maxPostChars),
+    fitFirst: fitSyncMapping,
+  });
+  return {
+    ...result,
+    posts: page.items,
+    postsDroppedCount: page.droppedCount,
+    postsTruncatedCount: page.truncatedCount,
+    rawBytes: page.rawBytes,
+    renderedBytes: page.renderedBytes,
+  };
 }
 
 export class CrossSwarmBridge {
@@ -850,7 +1085,7 @@ export class CrossSwarmBridge {
       const text = typeof rec.text === "string" ? rec.text : "";
       const relayText = typeof rec.relayText === "string" && rec.relayText
         ? rec.relayText
-        : formatRelayText({ codexSeq, fromAgent, text, targets, toAll });
+        : formatRelayText({ codexSeq, fromAgent, text, targets, toAll, suppressProseMentions: rec.suppressProseMentions });
       byId.set(id, {
         id,
         createdAt: typeof rec.createdAt === "string" ? rec.createdAt : null,
@@ -1005,14 +1240,55 @@ export class CrossSwarmBridge {
     const hasDir = typeof sessionDirOrOpts === "string";
     const sessionDir = this.#resolveSessionDir(hasDir ? sessionDirOrOpts : undefined);
     const opts = (hasDir ? maybeOpts : sessionDirOrOpts) || {};
+    const compact = Boolean(opts.compact);
+    const hasExplicitIncludePosts = opts.includePosts !== undefined && opts.includePosts !== null;
+    const includePosts = hasExplicitIncludePosts ? Boolean(opts.includePosts) : !compact;
+    const maxPostChars = normalizePositiveInt(opts.maxPostChars, "maxPostChars", "INVALID_MAX_POST_CHARS");
+    const maxTotalBytes = normalizeJsonBudget(opts.maxTotalBytes);
+
     const { state } = this.#readBridgeState(sessionDir);
     const link = state?.linked ? state : null;
     const outboxData = this.#readOutboxData(sessionDir);
     const effectiveAck = this.#effectiveAckState(state, outboxData);
     const pendingOutboxCount = this.#countPendingOutbox(outboxData.entries, effectiveAck);
-    const nativeSnapshot = link?.nativeSwarmDir
-      ? readNativeSwarmSnapshot(link.nativeSwarmDir, { maxPosts: opts.maxPosts ?? 100 })
-      : null;
+
+    let nativeSnapshot = null;
+    let postsMeta = null;
+    if (link?.nativeSwarmDir) {
+      const requestedMaxPosts = includePosts ? (opts.maxPosts ?? 100) : 0;
+      const rawSnap = readNativeSwarmSnapshot(link.nativeSwarmDir, { maxPosts: requestedMaxPosts });
+      let recentPosts = rawSnap.recentPosts;
+      if (includePosts && (maxPostChars || maxTotalBytes || compact)) {
+        const charCap = maxPostChars ?? (compact ? DEFAULT_COMPACT_STATUS_POST_CHARS : null);
+        const { items, ...metrics } = selectBudgetedJsonItems(recentPosts, {
+          maxTotalBytes: maxTotalBytes ?? (compact ? DEFAULT_COMPACT_STATUS_BYTES : null),
+          backward: true,
+          project: (post) => capResponseText(post, charCap),
+          fitFirst: fitStatusPreview,
+        });
+        recentPosts = items;
+        postsMeta = metrics;
+      }
+
+      if (compact) {
+        const workers = rawSnap.members.filter((m) => m.role !== "coordinator");
+        const live = workers.filter((m) => !m.killed);
+        nativeSnapshot = {
+          exists: rawSnap.exists,
+          nativeSwarmDir: rawSnap.nativeSwarmDir,
+          title: rawSnap.title,
+          head: rawSnap.head,
+          liveCount: live.length,
+          workingCount: live.filter((m) => m.state === "working").length,
+          members: rawSnap.members.slice(0, MAX_DASHBOARD_MEMBERS),
+          hasPlan: Boolean(rawSnap.plan),
+          recentPosts,
+          updatedAt: rawSnap.updatedAt,
+        };
+      } else {
+        nativeSnapshot = recentPosts === rawSnap.recentPosts ? rawSnap : { ...rawSnap, recentPosts };
+      }
+    }
 
     return {
       linked: Boolean(link),
@@ -1021,6 +1297,7 @@ export class CrossSwarmBridge {
       pendingOutboxCount,
       totalOutboxCount: outboxData.entries.length,
       lastSyncedAt: link?.lastSyncedAt || null,
+      ...(postsMeta ? { postsMeta } : {}),
     };
   }
 
@@ -1076,179 +1353,93 @@ export class CrossSwarmBridge {
     };
   }
 
-  /**
-   * Synchronously reads new Antigravity native posts after `inboundCursorSeq`, translates and
-   * deduplicates them, invokes `appendCodexPostFn`, and persists the updated cursor atomically.
-   */
-  syncInbound(sessionDirOrFn, maybeFnOrOpts, maybeOpts) {
+  // Both sync paths validate the response budget before any append, wake or
+  // cursor update. Only maxMirrorChars is allowed to change the stored payload.
+  #prepareInboundSync(sessionDirOrFn, maybeFnOrOpts, maybeOpts) {
     const hasDir = typeof sessionDirOrFn === "string";
     const sessionDir = this.#resolveSessionDir(hasDir ? sessionDirOrFn : undefined);
-    const appendCodexPostFn = hasDir ? maybeFnOrOpts : sessionDirOrFn;
+    const append = hasDir ? maybeFnOrOpts : sessionDirOrFn;
     const opts = (hasDir ? maybeOpts : maybeFnOrOpts) || {};
-
-    if (typeof appendCodexPostFn !== "function") {
+    if (typeof append !== "function") {
       throw makeError("appendCodexPostFn must be a function.", "INVALID_CALLBACK");
     }
-
+    const maxTotalBytes = normalizeJsonBudget(opts.maxTotalBytes);
+    const maxPostChars = normalizePositiveInt(opts.maxPostChars, "maxPostChars", "INVALID_MAX_POST_CHARS");
+    const maxMirrorChars = normalizePositiveInt(opts.maxMirrorChars, "maxMirrorChars", "INVALID_MAX_MIRROR_CHARS");
     const link = this.getLink(sessionDir);
-    if (!link) {
-      return { linked: false, syncedCount: 0, skippedCount: 0, inboundCursorSeq: 0, posts: [] };
-    }
+    if (!link) return null;
 
     const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? Math.min(opts.limit, 1000) : 100;
-    const effectiveMirrorAll = opts.mirrorAll !== undefined ? Boolean(opts.mirrorAll) : Boolean(link.mirrorAll);
+    const mirrorAll = opts.mirrorAll !== undefined ? Boolean(opts.mirrorAll) : Boolean(link.mirrorAll);
     const channel = opts.channel ? normalizeChannelName(opts.channel, link.channel) : link.channel;
-    const { posts: nativePosts, head, hasMore } = readNativeBoardSince(link.nativeSwarmDir, link.inboundCursorSeq, { limit });
+    const { posts, head, hasMore } = readNativeBoardSince(link.nativeSwarmDir, link.inboundCursorSeq, { limit });
+    const mirrored = new Set(link.mirroredNativeSeqs);
+    const rows = posts.map((post) => {
+      const nativeSeq = post.seq;
+      if (mirrored.has(nativeSeq)) return { nativeSeq };
+      const translated = translateInboundToCodex(post, { mirrorAll, maxMirrorChars });
+      if (!translated.shouldMirror) return { nativeSeq };
+      const { text, origin, routing, truncated } = translated;
+      const agent = opts.useCoordinatorAgent ? "coordinator" : `agy:${origin.agent}`;
+      return { nativeSeq, truncated, payload: { agent, channel, text, kind: "federated", origin, routing } };
+    });
 
-    const mirroredSet = new Set(link.mirroredNativeSeqs || []);
-    let nextCursor = link.inboundCursorSeq;
-    let syncedCount = 0;
-    let skippedCount = 0;
-    const mirroredPosts = [];
-
-    try {
-      for (const nativePost of nativePosts) {
-        if (mirroredSet.has(nativePost.seq)) {
-          skippedCount++;
-          if (nativePost.seq > nextCursor) nextCursor = nativePost.seq;
-          continue;
-        }
-        const translated = translateInboundToCodex(nativePost, { mirrorAll: effectiveMirrorAll });
-        if (!translated.shouldMirror) {
-          skippedCount++;
-          if (nativePost.seq > nextCursor) nextCursor = nativePost.seq;
-          continue;
-        }
-        const agent = opts.useCoordinatorAgent ? "coordinator" : `agy:${translated.origin.agent}`;
-        const codexPost = appendCodexPostFn({
-          agent,
-          channel,
-          text: translated.text,
-          kind: "federated",
-          origin: translated.origin,
-        });
-        mirroredSet.add(nativePost.seq);
-        if (nativePost.seq > nextCursor) nextCursor = nativePost.seq;
-        syncedCount++;
-        mirroredPosts.push({
-          nativeSeq: nativePost.seq,
-          agent,
-          channel,
-          text: translated.text,
-          origin: translated.origin,
-          codexPost: codexPost ?? null,
-        });
-      }
-    } finally {
-      if (nextCursor > link.inboundCursorSeq || syncedCount > 0 || skippedCount > 0 || !link.lastSyncedAt) {
-        const ts = nowIso();
-        const updated = normalizeBridgeRecord({
-          ...link,
-          inboundCursorSeq: nextCursor,
-          mirroredNativeSeqs: [...mirroredSet],
-          lastSyncedAt: ts,
-          updatedAt: ts,
-        });
-        writeJsonAtomic(this.#bridgePath(sessionDir), updated, { backup: true });
+    // The callback assigns the Codex sequence. Reserve its maximum safe width
+    // for the first mapping. Later rows can be omitted from the response.
+    const first = rows.find((row) => row.payload);
+    if (first && maxTotalBytes != null) {
+      const minimum = [{ nativeSeq: first.nativeSeq, codexSeq: Number.MAX_SAFE_INTEGER }];
+      if (jsonBytes(minimum) > maxTotalBytes) {
+        throw new RangeError("maxTotalBytes is too small to guarantee one native-to-Codex sequence mapping.");
       }
     }
-
-    return {
-      linked: true,
-      syncedCount,
-      skippedCount,
-      inboundCursorSeq: nextCursor,
-      nativeHead: head,
-      hasMore,
-      posts: mirroredPosts,
-    };
+    return { sessionDir, link, append, rows, completed: 0, head, hasMore, compact: Boolean(opts.compact), maxPostChars, maxTotalBytes };
   }
 
-  /**
-   * Async variant of `syncInbound` for callers whose `appendCodexPostFn` returns a Promise.
-   */
-  async syncInboundAsync(sessionDirOrFn, maybeFnOrOpts, maybeOpts) {
-    const hasDir = typeof sessionDirOrFn === "string";
-    const sessionDir = this.#resolveSessionDir(hasDir ? sessionDirOrFn : undefined);
-    const appendCodexPostFn = hasDir ? maybeFnOrOpts : sessionDirOrFn;
-    const opts = (hasDir ? maybeOpts : maybeFnOrOpts) || {};
+  // On callback failure, checkpoint only the acknowledged prefix. The failing
+  // row stays eligible for retry, including after an asynchronous rejection.
+  #checkpointInboundSync({ sessionDir, link, rows, completed }) {
+    if (!completed && link.lastSyncedAt) return;
+    const delivered = rows.slice(0, completed);
+    const ts = nowIso();
+    const updated = normalizeBridgeRecord({
+      ...link,
+      inboundCursorSeq: delivered.at(-1)?.nativeSeq ?? link.inboundCursorSeq,
+      mirroredNativeSeqs: [...link.mirroredNativeSeqs, ...delivered.filter((row) => row.payload).map((row) => row.nativeSeq)],
+      lastSyncedAt: ts,
+      updatedAt: ts,
+    });
+    writeJsonAtomic(this.#bridgePath(sessionDir), updated, { backup: true });
+  }
 
-    if (typeof appendCodexPostFn !== "function") {
-      throw makeError("appendCodexPostFn must be a function.", "INVALID_CALLBACK");
-    }
-
-    const link = this.getLink(sessionDir);
-    if (!link) {
-      return { linked: false, syncedCount: 0, skippedCount: 0, inboundCursorSeq: 0, posts: [] };
-    }
-
-    const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? Math.min(opts.limit, 1000) : 100;
-    const effectiveMirrorAll = opts.mirrorAll !== undefined ? Boolean(opts.mirrorAll) : Boolean(link.mirrorAll);
-    const { posts: nativePosts, head, hasMore } = readNativeBoardSince(link.nativeSwarmDir, link.inboundCursorSeq, { limit });
-
-    const mirroredSet = new Set(link.mirroredNativeSeqs || []);
-    let nextCursor = link.inboundCursorSeq;
-    let syncedCount = 0;
-    let skippedCount = 0;
-    const mirroredPosts = [];
-
+  syncInbound(sessionDirOrFn, maybeFnOrOpts, maybeOpts) {
+    const batch = this.#prepareInboundSync(sessionDirOrFn, maybeFnOrOpts, maybeOpts);
+    if (!batch) return formatSyncResult(null);
+    const { append } = batch;
     try {
-      for (const nativePost of nativePosts) {
-        if (mirroredSet.has(nativePost.seq)) {
-          skippedCount++;
-          if (nativePost.seq > nextCursor) nextCursor = nativePost.seq;
-          continue;
-        }
-        const translated = translateInboundToCodex(nativePost, { mirrorAll: effectiveMirrorAll });
-        if (!translated.shouldMirror) {
-          skippedCount++;
-          if (nativePost.seq > nextCursor) nextCursor = nativePost.seq;
-          continue;
-        }
-        const agent = opts.useCoordinatorAgent ? "coordinator" : `agy:${translated.origin.agent}`;
-        const channel = opts.channel ? normalizeChannelName(opts.channel, link.channel) : link.channel;
-        const codexPost = await appendCodexPostFn({
-          agent,
-          channel,
-          text: translated.text,
-          kind: "federated",
-          origin: translated.origin,
-        });
-        mirroredSet.add(nativePost.seq);
-        if (nativePost.seq > nextCursor) nextCursor = nativePost.seq;
-        syncedCount++;
-        mirroredPosts.push({
-          nativeSeq: nativePost.seq,
-          agent,
-          channel,
-          text: translated.text,
-          origin: translated.origin,
-          codexPost: codexPost ?? null,
-        });
+      for (const row of batch.rows) {
+        if (row.payload) row.codexPost = append(row.payload);
+        batch.completed++;
       }
     } finally {
-      if (nextCursor > link.inboundCursorSeq || syncedCount > 0 || skippedCount > 0 || !link.lastSyncedAt) {
-        const ts = nowIso();
-        const updated = normalizeBridgeRecord({
-          ...link,
-          inboundCursorSeq: nextCursor,
-          mirroredNativeSeqs: [...mirroredSet],
-          lastSyncedAt: ts,
-          updatedAt: ts,
-        });
-        writeJsonAtomic(this.#bridgePath(sessionDir), updated, { backup: true });
-      }
+      this.#checkpointInboundSync(batch);
     }
+    return formatSyncResult(batch);
+  }
 
-    return {
-      linked: true,
-      syncedCount,
-      skippedCount,
-      inboundCursorSeq: nextCursor,
-      nativeHead: head,
-      hasMore,
-      posts: mirroredPosts,
-    };
+  async syncInboundAsync(sessionDirOrFn, maybeFnOrOpts, maybeOpts) {
+    const batch = this.#prepareInboundSync(sessionDirOrFn, maybeFnOrOpts, maybeOpts);
+    if (!batch) return formatSyncResult(null);
+    const { append } = batch;
+    try {
+      for (const row of batch.rows) {
+        if (row.payload) row.codexPost = await append(row.payload);
+        batch.completed++;
+      }
+    } finally {
+      this.#checkpointInboundSync(batch);
+    }
+    return formatSyncResult(batch);
   }
 
   /**
@@ -1268,6 +1459,7 @@ export class CrossSwarmBridge {
       kind = "post",
       origin = null,
       originSystem = null,
+      routing = null,
       requireLinked = false,
     } = payload;
 
@@ -1297,13 +1489,24 @@ export class CrossSwarmBridge {
       return { queued: false, entries: [], reason: "loop_marker" };
     }
 
-    const parsed = parseCrossSwarmMentions(text);
-    const explicit = normalizeExplicitTargets(targets);
+    // Honor explicit routing envelope: never reparse suppressed prose (e.g. briefs, monitor/auto posts, [done]).
+    const suppressProse = Boolean(routing?.suppressProseMentions) || kind === "brief";
+    const parsed = suppressProse
+      ? { toNative: [], toNativeAll: false }
+      : parseCrossSwarmMentions(text);
+    const nativeWakeTargets = Array.isArray(routing?.wakeTargets)
+      ? routing.wakeTargets.filter((t) => typeof t === "string" && /^@?(?:agy|native):/i.test(t.trim()))
+      : [];
+    const explicit = normalizeExplicitTargets([
+      ...(Array.isArray(targets) ? targets : (typeof targets === "string" ? targets.split(/[\s,]+/) : [])),
+      ...(Array.isArray(routing?.nativeTargets) ? routing.nativeTargets : []),
+      ...nativeWakeTargets,
+    ]);
     const mergedTargets = [...new Set([...parsed.toNative, ...explicit.targets])];
-    const toAll = Boolean(parsed.toNativeAll || explicit.toAll);
+    const toAll = Boolean(parsed.toNativeAll || explicit.toAll || routing?.nativeAll);
 
     if (mergedTargets.length === 0 && !toAll) {
-      return { queued: false, entries: [], reason: "no_native_targets" };
+      return { queued: false, entries: [], reason: suppressProse ? "suppressed_prose" : "no_native_targets" };
     }
 
     const outboxData = this.#readOutboxData(sessionDir);
@@ -1326,6 +1529,7 @@ export class CrossSwarmBridge {
       text,
       targets: mergedTargets,
       toAll,
+      suppressProseMentions: suppressProse,
     });
 
     const entry = {
@@ -1336,6 +1540,7 @@ export class CrossSwarmBridge {
       channel: safeChannel,
       targets: mergedTargets,
       toAll,
+      ...(suppressProse ? { suppressProseMentions: true } : {}),
       text: text.trim(),
       relayText,
     };
@@ -1347,6 +1552,15 @@ export class CrossSwarmBridge {
   /**
    * Returns pending (or all if `includeAcked: true`) outbound entries formatted with `relayText`
    * ready for Antigravity's sanctioned `post_message` tool.
+   *
+   * Safe delivery contract:
+   * - Never returns a clipped `relayText` as if it were complete.
+   * - When an entry exceeds `maxPostChars` or `maxTotalBytes` (and `full !== true`), returns a
+   *   non-relayable stub `{ id, truncated: true, refetchId: id, totalBytes }` with metadata and a
+   *   preview when they fit. Reject budgets too small for even the recovery fields.
+   * - `refetchIds` lists all stubs. `nextAfterId` stops before the first undelivered entry.
+   * - Recover via `pullOutbox({ ids: [id], full: true })`. A targeted lookup leaves
+   *   the sequential cursor alone because intervening pending entries may have been skipped.
    */
   pullOutbox(sessionDirOrOpts, maybeOpts) {
     const hasDir = typeof sessionDirOrOpts === "string";
@@ -1358,6 +1572,21 @@ export class CrossSwarmBridge {
     }
     const includeAcked = Boolean(opts.includeAcked);
     const limit = Number.isInteger(opts.limit) && opts.limit >= 0 ? Math.min(opts.limit, 500) : 50;
+    const compact = Boolean(opts.compact);
+    const wantFull = Boolean(opts.full);
+    const maxPostChars = wantFull ? null : normalizePositiveInt(opts.maxPostChars, "maxPostChars", "INVALID_MAX_POST_CHARS");
+    const maxTotalBytes = wantFull ? null : normalizeJsonBudget(opts.maxTotalBytes);
+
+    let filterIds = null;
+    if (opts.ids !== undefined && opts.ids !== null) {
+      if (!Array.isArray(opts.ids)) throw makeError("ids must be an array of positive integers.", "INVALID_OUTBOX_IDS");
+      filterIds = new Set();
+      for (const rawId of opts.ids) {
+        const n = Number(rawId);
+        if (!Number.isInteger(n) || n < 1) throw makeError(`Invalid outbox id "${rawId}".`, "INVALID_OUTBOX_IDS");
+        filterIds.add(n);
+      }
+    }
 
     const { state } = this.#readBridgeState(sessionDir);
     const outboxData = this.#readOutboxData(sessionDir);
@@ -1371,20 +1600,67 @@ export class CrossSwarmBridge {
     for (const e of allEntries) {
       const acked = isOutboxEntryAcked(e.id, ackedUpTo, ackedSet);
       if (!acked) totalPending++;
+      if (filterIds) {
+        if (!filterIds.has(e.id)) continue;
+        if (!includeAcked && !wantFull && acked) continue;
+        matched.push({ ...e, acked });
+        continue;
+      }
       if (e.id <= afterId) continue;
       if (!includeAcked && acked) continue;
       matched.push({ ...e, acked });
     }
 
-    const entries = limit === 0 ? [] : matched.slice(0, limit);
+    const limitSliced = limit === 0 ? [] : matched.slice(0, limit);
+    const rawBytes = utf8ByteLength(JSON.stringify(limitSliced));
+    const effTotalBytes = wantFull ? null : (maxTotalBytes ?? (compact ? DEFAULT_COMPACT_OUTBOX_BYTES : null));
+
+    const projectComplete = (e) => (compact
+      ? { id: e.id, codexSeq: e.codexSeq, fromAgent: e.fromAgent, relayText: e.relayText, acked: e.acked }
+      : e);
+
+    const entries = [];
+    const refetchIds = [];
+    let usedBytes = 2; // "[]"
+    let nextAfterId = afterId;
+
+    for (const e of limitSliced) {
+      const first = entries.length === 0;
+      const exceedsChars = maxPostChars !== null && e.relayText.length > maxPostChars;
+      let item = exceedsChars
+        ? buildTruncatedOutboxStub(e, { maxPostChars, maxTotalBytes: first ? effTotalBytes : null })
+        : projectComplete(e);
+      let itemBytes = utf8ByteLength(JSON.stringify(item)) + (first ? 0 : 1);
+      const exceedsBytes = effTotalBytes !== null && usedBytes + itemBytes > effTotalBytes;
+      if (exceedsBytes) {
+        if (!first) break; // Defer intact until it has its own page.
+        item = buildTruncatedOutboxStub(e, { maxPostChars, maxTotalBytes: effTotalBytes });
+        itemBytes = utf8ByteLength(JSON.stringify(item));
+      }
+
+      entries.push(item);
+      usedBytes += itemBytes;
+      if (item.truncated) refetchIds.push(e.id);
+      else if (!refetchIds.length && !filterIds) nextAfterId = e.id;
+      if (exceedsBytes) break; // Keep a byte-oversized first entry on its own page.
+    }
+
     const headId = allEntries.length ? allEntries[allEntries.length - 1].id : 0;
+    const truncatedCount = refetchIds.length;
+    const droppedCount = limitSliced.length - entries.length;
+    const hasMore = entries.length < matched.length || truncatedCount > 0;
+    const renderedBytes = usedBytes;
+    const hasPhaseAOpts = Boolean(compact || maxPostChars || maxTotalBytes || wantFull || filterIds);
 
     return {
       entries,
       totalPending,
-      hasMore: matched.length > entries.length,
+      hasMore,
       ackedOutboxUpToId: ackedUpTo,
       headId,
+      ...(hasPhaseAOpts
+        ? { nextAfterId, truncatedCount, refetchIds, droppedCount, rawBytes, renderedBytes }
+        : {}),
     };
   }
 

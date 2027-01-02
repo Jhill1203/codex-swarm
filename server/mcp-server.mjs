@@ -2,6 +2,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  selectByteBudgetedPosts,
+  utf8ByteLength,
+} from "./board.mjs";
 import { sanitizeFederatedSender } from "./cross-swarm.mjs";
 import {
   getMaxConcurrentConfig,
@@ -12,8 +16,8 @@ import {
 } from "./quota-tiers.mjs";
 import {
   addCustomRule,
+  formatRulesSummary,
   getCustomRules,
-  MAX_WORKER_RULES_BYTES,
   removeCustomRule,
   resetCustomRules,
   setCustomRules,
@@ -36,6 +40,9 @@ const SERVER_VERSION = PLUGIN_VERSION;
 export const APP_URI = "ui://codex-swarm/dashboard.html";
 export const APP_MIME_TYPE = "text/html;profile=mcp-app";
 const PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"]);
+
+const DEFAULT_COMPACT_POST_CHARS = 2_000;
+const DEFAULT_COMPACT_TOTAL_BYTES = 12_000;
 
 const DASHBOARD_CAPABILITIES = Object.freeze({
   resetThread: true,
@@ -67,6 +74,7 @@ const TOOL_ALLOWED_ACTIONS = Object.freeze({
 const S = { type: "string" }, B = { type: "boolean" };
 const I = (minimum, maximum) => ({ type: "integer", minimum, ...(maximum ? { maximum } : {}) });
 const QUOTA_TIER = { type: "string", enum: Object.keys(QUOTA_TIERS) };
+const WAKEUP_CONTEXT = { type: "string", enum: ["full", "triggers"] };
 const APP_ONLY = { ui: { visibility: ["app"] } };
 const toolDef = (name, description, properties, required, extra) => ({
   name, description, inputSchema: { type: "object", properties, ...(required ? { required } : {}) }, ...extra,
@@ -75,31 +83,33 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "codex_swarm",
-    "Manage a multi-harness swarm session (codex, claude, pi, omp, dsh): title (create/rename with cwd, contextId, defaultHarness, defaultModel, defaultModelProvider, defaultEffort, defaultPure, maxPeerWakes, tier), status (roster/slots or listAll), models (list models/providers/harnesses), set_tier, set_concurrency (1..64 or reset=true), or delete (requires explicit swarmId; pass discard=true to wipe unintegrated worktrees).",
+    "Manage swarm session, status, models, quota/concurrency, or delete.",
     {
       action: { type: "string", enum: ["title", "status", "models", "set_tier", "set_concurrency", "delete"] },
       swarmId: S, contextId: S, title: S, cwd: S, newSwarm: B,
       defaultHarness: S, harness: S, defaultModel: S, defaultModelProvider: S, modelProvider: S,
       defaultEffort: S, defaultPure: B, maxPeerWakes: I(1, 50),
+      wakeupContext: WAKEUP_CONTEXT, maxTurnTokens: I(1), maxTurnDurationMs: I(1),
       tier: S, maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B, discard: B,
-      listAll: B, all: B,
+      listAll: B, all: B, compact: B, verbose: B,
     },
     ["action"]
   ),
   toolDef(
     "codex_worker_add",
-    `Add worker(s) to a swarm using harness='codex'|'claude'|'pi'|'omp'|'dsh' (single, n copies 1..${MAX_CONCURRENT_LIMIT}, tasks list, or same-harness fork). Supports modelProvider ('hf'|'ollama'|'lmstudio'|'local' or 'hf/...' model slugs). Concurrent Git writers auto-isolate into managed worktrees; non-Git writers serialize unless allowSharedCheckout=true. Set pure=true for zero-memory one-shot mode.`,
+    "Spawn worker(s), task slices, or forks across harnesses.",
     {
       swarmId: S, contextId: S, name: S, brief: S, role: S, cwd: S,
       harness: S, n: I(1, MAX_CONCURRENT_LIMIT), tasks: S, fork: S, channels: S,
       workspace: S, sandbox: S, model: S, modelProvider: S, effort: S,
       pure: B, allowSharedCheckout: B,
+      wakeupContext: WAKEUP_CONTEXT, maxTurnTokens: I(1), maxTurnDurationMs: I(1),
     },
     ["name", "brief"]
   ),
   toolDef(
     "codex_worker_control",
-    "Control worker(s): model (hot-swap model/effort/provider; pass resetThread=true when changing Codex provider), reset_thread (drop stale/policy-blocked thread keeping worktree/board/transcript), interrupt (stop active turn keeping thread), or kill (permanent termination; unintegrated worktrees are safely retained unless discard=true).",
+    "Switch model/provider, reset_thread, interrupt, or kill worker(s).",
     {
       action: { type: "string", enum: ["model", "interrupt", "kill", "reset_thread"] },
       swarmId: S, contextId: S, name: S, model: S, modelProvider: S, effort: S, reason: S,
@@ -109,7 +119,7 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_swarm_ops",
-    "Manage area channels (channel), Git worktrees (merge_check|integrate|prune_worktrees), or read-only Antigravity native /swarm federation (link_native|unlink_native|sync_native|native_status|pull_native_outbox|ack_native_outbox).",
+    "Channels, Git worktrees, or read-only Antigravity native federation.",
     {
       action: {
         type: "string",
@@ -122,27 +132,35 @@ export const TOOLS = [
       workers: S, dryRun: B, includeUntracked: B, strategy: S, force: B,
       conversationId: S, nativeSwarmDir: S, appDataDir: S, mirrorAll: B, useCoordinatorAgent: B,
       afterId: I(0), includeAcked: B, limit: I(1, 500), upToId: I(0), ids: { type: "array", items: I(1) },
+      compact: B, full: B, includePosts: B, maxPostChars: I(1), maxTotalBytes: I(1), maxMirrorChars: I(1),
     },
     ["action"]
   ),
   toolDef(
     "codex_post_message",
-    "Post to the shared Codex swarm board. Tag @name, @group, @#channel, @all (or @agy:<agent> when linked to a native Antigravity swarm). Post '[done] <summary>' without '@' to mark swarm complete.",
+    "Post to board (@name, @#ch, @all, @agy:<agent>, or '[done] ...').",
     { swarmId: S, contextId: S, text: S, channel: S, fromAgent: S, originSystem: S }, ["text"]
   ),
   toolDef(
     "codex_read_board",
-    "Read Codex swarm board messages oldest-first (by since, seqs, or latest limit), or set status=true for the live member cursor table.",
-    { swarmId: S, contextId: S, since: I(0), seqs: { type: "array", items: I(1) }, limit: I(1, 200), channel: S, status: B }
+    "Read board posts oldest-first or live member status.",
+    {
+      swarmId: S, contextId: S, since: I(0), beforeSeq: I(1), seqs: { type: "array", items: I(1) }, limit: I(1, 200), channel: S, status: B,
+      compact: B, full: B, summary: B, maxPostChars: I(1), maxTotalBytes: I(1), offsetBytes: I(0), maxBytes: I(1),
+    }
   ),
   toolDef(
     "codex_swarm_wait",
-    "Event-driven zero-polling sleep until a matching Codex swarm board message arrives after `since` (default mentions_only=true). Returns matching messages immediately on wake.",
-    { swarmId: S, contextId: S, since: I(0), mentions_only: B, timeoutSec: I(1, 145) }, ["since"]
+    "Sleep until matching board post arrives after since.",
+    {
+      swarmId: S, contextId: S, since: I(0), mentions_only: B, timeoutSec: I(1, 145),
+      compact: B, full: B, summary: B, maxPostChars: I(1), maxTotalBytes: I(1), offsetBytes: I(0), maxBytes: I(1),
+    },
+    ["since"]
   ),
   toolDef(
     "codex_telemetry",
-    "Inspect structured turn/ops telemetry summary (latency, tokens, cache hit rate, pure/auto-worktree adoption, startup rituals, error kinds, disk footprint), compact large JSONL logs to .gz, or backfill historical turns.",
+    "Summarize telemetry, compact logs, or backfill turns.",
     {
       action: { type: "string", enum: ["summary", "compact", "backfill"] },
       days: I(0, 365), dryRun: B, minBytes: I(1024), format: { type: "string", enum: ["text", "json"] },
@@ -150,7 +168,7 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_rules",
-    "Read, distill/add, replace, remove, or reset personal custom swarm rules stored in gitignored rules/AGENTS.local.md (trigger: always_on, auto-loaded by Antigravity and preserved across plugin updates; optional ## Worker Rules section also applies to non-pure workers).",
+    "Manage custom rules in rules/AGENTS.local.md.",
     {
       action: { type: "string", enum: ["get", "add", "set", "remove", "reset"] },
       rule: S, title: S, scope: { type: "string", enum: ["coordinator", "worker"] },
@@ -160,7 +178,7 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_swarm_dashboard",
-    "Open or refresh the Codex Swarm live dashboard in Antigravity's side pane or sidebar (Global Fleet, Session-Bound Overview, Agents Conversation Stream, Channels/Board, 1..64 Concurrency Cap).",
+    "Open Codex Swarm live dashboard.",
     { swarmId: S, contextId: S, swarmLimit: I(1, 200) }, null,
     {
       title: "Codex Swarm",
@@ -175,28 +193,28 @@ export const TOOLS = [
       },
     }
   ),
-  toolDef("app_get_state", "Fetch dashboard state snapshot (app-only).", { swarmId: S, contextId: S, swarmLimit: I(1, 200), ifNoneMatchRev: S }, null, { _meta: APP_ONLY }),
-  toolDef("app_read_worker", "Fetch live streaming output, transcript, and optional Git snapshot for one worker (app-only).", { swarmId: S, name: S, includeGit: B }, ["name"], { _meta: APP_ONLY }),
-  toolDef("app_post_message", "Post a coordinator board message from the dashboard UI (app-only).", { swarmId: { type: "string", minLength: 1 }, channel: S, text: S }, ["swarmId", "text"], { _meta: APP_ONLY }),
-  toolDef("app_worker_action", "Kill, interrupt, reset thread, or hot-swap model/effort/provider for a worker from the dashboard UI (app-only).", {
+  toolDef("app_get_state", "Dashboard state (app-only).", { swarmId: S, contextId: S, swarmLimit: I(1, 200), ifNoneMatchRev: S }, null, { _meta: APP_ONLY }),
+  toolDef("app_read_worker", "Worker stream, transcript, and Git (app-only).", { swarmId: S, name: S, includeGit: B }, ["name"], { _meta: APP_ONLY }),
+  toolDef("app_post_message", "Post board message (app-only).", { swarmId: { type: "string", minLength: 1 }, channel: S, text: S }, ["swarmId", "text"], { _meta: APP_ONLY }),
+  toolDef("app_worker_action", "Worker control action (app-only).", {
     swarmId: { type: "string", minLength: 1 },
     action: { type: "string", enum: ["kill", "model", "interrupt", "reset_thread"] },
     name: S, model: { type: ["string", "null"] }, modelProvider: { type: ["string", "null"] },
     effort: { type: ["string", "null"] }, discard: B, reason: S, resetThread: B,
   }, ["swarmId", "action", "name"], { _meta: APP_ONLY }),
-  toolDef("app_set_tier", "Update global concurrency quota tier from the dashboard UI (app-only).", { tier: QUOTA_TIER }, ["tier"], { _meta: APP_ONLY }),
-  toolDef("app_set_concurrency", "Update custom global concurrency cap (1..64) or reset to tier default from the dashboard UI (app-only).", {
+  toolDef("app_set_tier", "Set quota tier (app-only).", { tier: QUOTA_TIER }, ["tier"], { _meta: APP_ONLY }),
+  toolDef("app_set_concurrency", "Set concurrency cap (app-only).", {
     maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B,
   }, null, { _meta: APP_ONLY }),
-  toolDef("app_delete_swarm", "Delete a swarm session and clean up its workers/worktrees from the dashboard UI (app-only).", {
+  toolDef("app_delete_swarm", "Delete swarm (app-only).", {
     swarmId: { type: "string", minLength: 1 }, contextId: S, discard: B,
   }, ["swarmId"], { _meta: APP_ONLY }),
-  toolDef("app_get_telemetry", "Fetch telemetry summary or compact historical logs from the dashboard UI (app-only).", {
+  toolDef("app_get_telemetry", "Telemetry summary or log compaction (app-only).", {
     action: { type: "string", enum: ["summary", "compact"] },
     days: I(0, 365), dryRun: B, minBytes: I(1024),
   }, null, { _meta: APP_ONLY }),
-  toolDef("app_get_rules", "Fetch personal custom swarm rules from rules/AGENTS.local.md (app-only).", {}, null, { _meta: APP_ONLY }),
-  toolDef("app_save_rules", "Save, add, or reset personal custom swarm rules in rules/AGENTS.local.md from the dashboard UI (app-only).", {
+  toolDef("app_get_rules", "Read custom rules (app-only).", {}, null, { _meta: APP_ONLY }),
+  toolDef("app_save_rules", "Save custom rules (app-only).", {
     content: S, action: S, rule: S, title: S, scope: S,
   }, null, { _meta: APP_ONLY }),
 ];
@@ -406,10 +424,14 @@ export async function buildWorkerDetailAsync(runtime, { swarmId, name, includeGi
   };
 }
 
-function formatCursorRow(m) {
+function formatCursorRow(m, { compact = false } = {}) {
   const state = m.retrying ? `retrying(${m.retryCount})` : m.queued ? `${m.state}(queued${m.queueReason ? `:${m.queueReason}` : ""})` : m.state;
-  const parked = m.parked_on ? `${m.parked_on.mode}@#${m.parked_on.since}` : "-";
   const lastPost = m.last_post_seq ? `#${m.last_post_seq} (${(m.last_post_time || "").slice(11, 19)})` : "—";
+  if (compact) {
+    const err = m.lastError ? ` !${m.lastError.code}` : "";
+    return `- @${m.name} [${state}] read=#${m.read_seq || 0} post=${lastPost}${err}`;
+  }
+  const parked = m.parked_on ? `${m.parked_on.mode}@#${m.parked_on.since}` : "-";
   const ws = m.workspace?.mode === "worktree" ? ` ${m.autoWorktree ? "auto-wt" : "wt"}:${m.workspace.branch || "detached"}` : "";
   const harnessTag = m.role === "coordinator" ? "" : ` harness=${m.harness || "codex"}`;
   const pureTag = m.pure ? " pure" : "";
@@ -422,8 +444,188 @@ function formatCursorRow(m) {
   return `- @${m.name} [${state}]${harnessTag} model=${mdl}${pureTag}${policyTag} ch=[${m.channels.join(",")}]${ws} parked=${parked} read=#${m.read_seq || 0} post=${lastPost}${err}${act}`;
 }
 
-const formatPosts = (posts) =>
-  posts.map((p) => `#${p.seq} [${(p.ts || "").slice(11, 19)}] #${p.channel} @${p.agent}${p.autoPosted ? " (auto)" : ""}: ${p.text}`);
+const formatPostLine = (p) =>
+  `#${p.seq} [${(p.ts || "").slice(11, 19)}] #${p.channel} @${p.agent}${p.autoPosted ? " (auto)" : ""}: ${p.text}`;
+
+const formatPostSummaryLine = (p) =>
+  `#${p.seq} [${(p.ts || "").slice(11, 19)}] #${p.channel} @${p.agent} (${p.sourceBytes}B): ${p.text}`;
+
+// Reject impossible inputs before waiting for a post. Even an empty JSON
+// string needs two bytes. The selector checks the actual first post later.
+function validateBoardLimits(args) {
+  for (const [key, min] of [["maxTotalBytes", 2], ["maxPostChars", 1], ["maxBytes", 1], ["offsetBytes", 0]]) {
+    if (args[key] != null && (!Number.isSafeInteger(args[key]) || args[key] < min)) {
+      throw new RangeError(`${key} must be an integer >= ${min}.`);
+    }
+  }
+}
+
+/**
+ * Measure the same formatted strings we send. JSON array framing covers the
+ * escaped newlines between posts as well as all escapes inside each line.
+ */
+function renderBoardMessagesText(res, args, { direction, emptyText }) {
+  const { messages } = res;
+  const windowed = args.offsetBytes > 0 || args.maxBytes != null;
+  const summary = Boolean(args.summary) && !windowed;
+  const full = Boolean(args.full) && !summary;
+  const defaultBudget = args.compact && (!full || windowed) ? DEFAULT_COMPACT_TOTAL_BYTES : null;
+  const maxTotalBytes = args.maxTotalBytes ?? defaultBudget;
+  const maxPostChars = summary ? (args.maxPostChars ?? 120)
+    : full || windowed ? null : (args.maxPostChars ?? (args.compact ? DEFAULT_COMPACT_POST_CHARS : null));
+  const format = summary ? formatPostSummaryLine : formatPostLine;
+  const source = summary ? messages.map((p) => ({ ...p, sourceBytes: utf8ByteLength(p.text) })) : messages;
+  const budgeted = summary || windowed || maxPostChars != null || maxTotalBytes != null
+    ? selectByteBudgetedPosts(source, {
+      maxTotalBytes, maxPostChars, summary, full, direction, serializeItem: format,
+      offsetBytes: windowed ? args.offsetBytes : 0,
+      maxBytes: windowed ? args.maxBytes : null,
+    })
+    : { posts: messages, truncatedCount: 0, droppedSeqs: [], nextSince: messages.at(-1)?.seq ?? null };
+  const { posts, nextSince, truncatedCount, droppedSeqs } = budgeted;
+  const beforeSeq = budgeted.beforeSeq ?? res.beforeSeq ?? null;
+  const meta = [];
+  if (summary) meta.push("summary");
+  if (windowed && args.offsetBytes > 0) meta.push(`offsetBytes=${args.offsetBytes}`);
+  if (!summary && truncatedCount) meta.push(`${truncatedCount} truncated`);
+  if (droppedSeqs.length) {
+    meta.push(`${droppedSeqs.length} ${summary ? "omitted" : "deferred"}`);
+    if (direction === "forward" && nextSince != null) meta.push(`nextSince=#${nextSince}`);
+  }
+  if (beforeSeq != null) meta.push(`beforeSeq=#${beforeSeq}`);
+
+  let body = posts.length ? posts.map(format).join("\n") : emptyText;
+  if (!posts.length && maxTotalBytes != null && utf8ByteLength(JSON.stringify(body)) > maxTotalBytes) body = "";
+  return { body, emptyText, count: posts.length, note: meta.length ? ` [${meta.join(", ")}]` : "", nextSince, beforeSeq };
+}
+
+/** Only commit a successfully rendered, unfiltered page. Never rewind a concurrent read. */
+function finishBoardReply(runtime, args, res, rendered, header, rawHeader) {
+  const { body, emptyText, nextSince, beforeSeq } = rendered;
+  const text = `${header}\n${body}`;
+  let reply = text;
+  if (header !== rawHeader || !body) {
+    // Avoid constructing a second, potentially very large, unabridged reply for metrics.
+    const rawBytes = utf8ByteLength(rawHeader) + (res.messages.length
+      ? res.messages.reduce((n, p) => n + 1 + utf8ByteLength(formatPostLine(p)), 0)
+      : 1 + utf8ByteLength(emptyText));
+    reply = withMetricMeta(text, undefined, rawBytes);
+  }
+
+  const filtered = Array.isArray(args.seqs) || args.beforeSeq != null || (args.channel && args.channel !== "*");
+  if (!filtered && beforeSeq == null && nextSince != null && !runtime.cliMode && args.updateCursor !== false) {
+    const coord = runtime.board.sessions.get(res.swarmId)?.members?.coordinator;
+    if (coord && nextSince > (coord.read_seq || 0) && !runtime.board.isOwnedByOtherLiveProcess(res.swarmId)) {
+      runtime.board.updateMember(res.swarmId, "coordinator", { read_seq: nextSince }, { immediate: false });
+    }
+  }
+  return reply;
+}
+
+function formatRateLimitsLine(rateLimits) {
+  if (!rateLimits) return null;
+  if (typeof rateLimits === "string") return rateLimits.trim() || null;
+  if (typeof rateLimits !== "object") return String(rateLimits);
+  const parts = [];
+  const fmtBucket = (label, b) => {
+    if (!b || typeof b !== "object") return;
+    const used = b.usedPercent ?? b.used_percent ?? b.percentUsed;
+    const rem = b.remaining ?? b.remainingRequests ?? b.remainingTokens;
+    const lim = b.limit ?? b.max ?? b.limitRequests ?? b.limitTokens;
+    const win = b.windowDurationMins ? `${b.windowDurationMins}m` : (b.window || "");
+    const segs = [];
+    if (used !== undefined && used !== null) segs.push(`${Number(used).toFixed(0)}% used`);
+    if (rem !== undefined && lim !== undefined) segs.push(`${rem}/${lim} left`);
+    else if (rem !== undefined) segs.push(`${rem} left`);
+    if (win) segs.push(win);
+    if (b.resetsAt || b.resetAt) segs.push(`resets ${String(b.resetsAt || b.resetAt).slice(0, 19)}`);
+    if (segs.length) parts.push(`${label}(${segs.join(", ")})`);
+  };
+  if (rateLimits.planType || rateLimits.plan_type) parts.push(`plan=${rateLimits.planType || rateLimits.plan_type}`);
+  fmtBucket("primary", rateLimits.primary);
+  fmtBucket("secondary", rateLimits.secondary);
+  if (!parts.length) {
+    for (const [k, v] of Object.entries(rateLimits)) {
+      if (v && typeof v === "object") fmtBucket(k, v);
+      else if (v !== null && v !== undefined && v !== "") parts.push(`${k}=${v}`);
+      if (parts.length >= 4) break;
+    }
+  }
+  if (parts.length) return parts.join(" | ");
+  const raw = JSON.stringify(rateLimits);
+  return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw;
+}
+
+function formatMergeCheckText(report) {
+  if (!report || typeof report !== "object") return String(report ?? "");
+  const workers = Array.isArray(report.workers) ? report.workers : [];
+  const overlaps = Array.isArray(report.overlaps) ? report.overlaps : [];
+  const baseShort = report.baseCommit ? String(report.baseCommit).slice(0, 12) : "mixed/none";
+  const lines = [
+    `merge_check: status=${report.status} | base=${baseShort} | workers=${workers.length} | overlaps=${overlaps.length}`,
+  ];
+  for (const w of workers) {
+    const err = w.error ? ` error="${w.error}"` : "";
+    const unmerged = w.unmergedPaths?.length ? ` unmerged=[${w.unmergedPaths.join(", ")}]` : "";
+    const count = Number.isInteger(w.fileCount) ? w.fileCount : (w.paths?.length || 0);
+    const sample = Array.isArray(w.paths) && w.paths.length
+      ? ` (${w.paths.slice(0, 8).join(", ")}${w.paths.length > 8 ? `, +${w.paths.length - 8} more` : ""})`
+      : "";
+    lines.push(`- @${w.name}: ${count} file(s)${sample}${unmerged}${err}`);
+  }
+  for (const o of overlaps) {
+    lines.push(`! overlap @${o.a} <-> @${o.b} (${o.count || o.paths?.length || 0}): ${(o.paths || []).join(", ")}`);
+  }
+  if (Array.isArray(report.manualReviewRequired) && report.manualReviewRequired.length) {
+    lines.push(`Manual review required: ${report.manualReviewRequired.map((n) => `@${n}`).join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
+function formatIntegrateText(report) {
+  if (!report || typeof report !== "object") return String(report ?? "");
+  const integrated = Array.isArray(report.integrated) ? report.integrated : [];
+  const retained = Array.isArray(report.retained) ? report.retained : [];
+  const conflicts = Array.isArray(report.conflicts) ? report.conflicts : [];
+  const tracked = Array.isArray(report.trackedFiles) ? report.trackedFiles : [];
+  const untracked = Array.isArray(report.untrackedCopied)
+    ? report.untrackedCopied
+    : (Array.isArray(report.untrackedFiles) ? report.untrackedFiles : []);
+  const mode = report.dryRun ? "dry-run " : "";
+  const headNote = report.newHead
+    ? ` head=${String(report.targetHead || "").slice(0, 8)}->${String(report.newHead).slice(0, 8)}`
+    : (report.targetHead ? ` head=${String(report.targetHead).slice(0, 8)}` : "");
+  const lines = [
+    `integrate (${mode}strategy=${report.strategy || "patch"}): ${report.ok ? "ok" : "failed"}${headNote} | integrated=${integrated.length} [${integrated.join(", ") || "none"}] | retained=${retained.length}${retained.length ? ` [${retained.map((r) => r.name || r).join(", ")}]` : ""}`,
+  ];
+  if (tracked.length || untracked.length) {
+    const allFiles = [...tracked, ...untracked.map((f) => `${f} (new)`)];
+    lines.push(`Files (${tracked.length} tracked, ${untracked.length} untracked): ${allFiles.slice(0, 20).join(", ")}${allFiles.length > 20 ? `, +${allFiles.length - 20} more` : ""}`);
+  }
+  if (typeof report.diffStat === "string" && report.diffStat.trim()) {
+    const statLine = report.diffStat.trim().split(/\r?\n/).at(-1);
+    if (statLine) lines.push(`Diff: ${statLine.trim()}`);
+  }
+  for (const c of conflicts) {
+    lines.push(`! conflict @${c.worker || "unknown"}${c.path ? ` (${c.path})` : ""}: ${c.reason || "conflict"}`);
+  }
+  if (report.rolledBack !== undefined) lines.push(`Rollback: ${report.rolledBack ? "clean" : "incomplete"}`);
+  if (report.recoveryHint) lines.push(`Hint: ${report.recoveryHint}`);
+  return lines.join("\n");
+}
+
+function formatPruneWorktreesText(report) {
+  if (!report || typeof report !== "object") return String(report ?? "");
+  const removed = Array.isArray(report.removed) ? report.removed : [];
+  const retained = Array.isArray(report.retained) ? report.retained : [];
+  const errors = Array.isArray(report.errors) ? report.errors : [];
+  const trashCount = Array.isArray(report.trashRemoved) ? report.trashRemoved.length : (Number(report.trashRemoved) || 0);
+  const lines = [
+    `prune_worktrees (force=${Boolean(report.force)}): ${report.ok ? "ok" : "errors"} | removed=${removed.length}${removed.length ? ` [${removed.map((r) => r.name).join(", ")}]` : ""} | retained=${retained.length}${retained.length ? ` [${retained.map((r) => `${r.name}:${r.reason}`).join(", ")}]` : ""} | trashRemoved=${trashCount}`,
+  ];
+  for (const e of errors) lines.push(`! error ${e.name || e.worktreeRoot || ""}: ${e.error}`);
+  return lines.join("\n");
+}
 
 function formatSlotHeader({ quotaTier, maxConcurrentConfig, slots }) {
   const capLabel = maxConcurrentConfig?.source === "settings"
@@ -434,6 +636,15 @@ function formatSlotHeader({ quotaTier, maxConcurrentConfig, slots }) {
   return `Tier: ${quotaTier.id} (${capLabel}) | Slots: ${slots.active}/${slots.max}${slots.queued ? ` (+${slots.queued} queued)` : ""}`;
 }
 
+function withMetricMeta(text, structuredContent, rawBytes, renderedBytes = utf8ByteLength(text)) {
+  const out = structuredContent === undefined ? { text } : { text, structuredContent };
+  Object.defineProperty(out, "_opMetrics", {
+    value: { rawBytes, renderedBytes },
+    enumerable: false,
+  });
+  return out;
+}
+
 async function handleSwarmTool(runtime, args, toolName = "swarm") {
   const allowed = TOOL_ALLOWED_ACTIONS[toolName];
   if (allowed && !allowed.has(args.action)) {
@@ -442,7 +653,7 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
   switch (args.action) {
     case "title": {
       const meta = runtime.setTitle({ ...args, quotaTier: args.quotaTier ?? args.tier });
-      return `Swarm "${meta.title}" (${meta.swarmId})\ncwd: ${meta.cwd}\ndefaultHarness: ${meta.defaultHarness || "codex"}${meta.defaultModelProvider ? `\ndefaultModelProvider: ${meta.defaultModelProvider}` : ""}${meta.defaultModel ? `\ndefaultModel: ${meta.defaultModel}` : ""}${meta.defaultPure ? "\ndefaultPure: true (zero-memory)" : ""}${meta.maxPeerWakes ? `\nmaxPeerWakes: ${meta.maxPeerWakes}` : ""}${meta.contextId ? `\ncontextId: ${meta.contextId}` : ""}`;
+      return `Swarm "${meta.title}" (${meta.swarmId})\ncwd: ${meta.cwd}\ndefaultHarness: ${meta.defaultHarness || "codex"}${meta.defaultModelProvider ? `\ndefaultModelProvider: ${meta.defaultModelProvider}` : ""}${meta.defaultModel ? `\ndefaultModel: ${meta.defaultModel}` : ""}${meta.defaultPure ? "\ndefaultPure: true (zero-memory)" : ""}${meta.wakeupContext && meta.wakeupContext !== "full" ? `\nwakeupContext: ${meta.wakeupContext}` : ""}${meta.maxPeerWakes ? `\nmaxPeerWakes: ${meta.maxPeerWakes}` : ""}${meta.contextId ? `\ncontextId: ${meta.contextId}` : ""}`;
     }
     case "status": {
       const st = runtime.getStatus(args.swarmId, { contextId: args.contextId, listAll: Boolean(args.listAll) });
@@ -455,7 +666,8 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
       const wt = st.worktreeOverview;
       const wtLine = wt ? `Worktrees: ${wt.status}${wt.overlaps.length ? ` (${wt.overlaps.length} overlap)` : ""}` : null;
       const hdr = `Swarm: "${st.meta.title}" (${st.swarmId}) | cwd=${st.meta.cwd} | head=#${st.head} | killed=${st.killedCount}${st.meta.defaultPure ? " [PURE]" : ""}${st.meta.doneAt ? " [DONE]" : ""}`;
-      return [slotLine, hdr, chLine, ...(wtLine ? [wtLine] : []), ...st.members.map(formatCursorRow)].join("\n");
+      const isCompact = Boolean(args.compact) && !args.verbose;
+      return [slotLine, hdr, ...(isCompact ? [] : [chLine]), ...(wtLine ? [wtLine] : []), ...st.members.map((m) => formatCursorRow(m, { compact: isCompact }))].join("\n");
     }
     case "models": {
       const res = await runtime.listModels({ all: Boolean(args.all), harness: args.harness || null, modelProvider: args.modelProvider || null });
@@ -471,7 +683,8 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
         `Default model (${res.harness || "codex"}${res.modelProvider ? `/${res.modelProvider}` : ""}): ${res.defaultModel || res.defaultLabel || "(default)"}`,
       ];
       if (res.error) lines.push(`Note: ${res.error}`);
-      if (res.rateLimits) lines.push(`Rate limits: ${JSON.stringify(res.rateLimits)}`);
+      const quotaLine = formatRateLimitsLine(res.rateLimits);
+      if (quotaLine) lines.push(`Rate limits: ${quotaLine}`);
       else if (res.quotaNote) lines.push(`Quota note: ${res.quotaNote}`);
       for (const m of res.models || []) {
         lines.push(`- ${m.slug}${m.isDefault ? " (default)" : ""}${m.isGroup ? " [group]" : ""}${m.modelProvider ? ` [provider=${m.modelProvider}]` : ""}${m.reasoningLevels?.length ? ` effort=[${m.reasoningLevels.join(",")}]` : ""}`);
@@ -506,7 +719,7 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
       if (args.op === "list") {
         return res.channels.map((c) => `- #${c.name} subs=${c.subscriberCount} posts=${c.postCount}${c.archived ? " [archived]" : ""}${c.fromSeq ? ` from=#${c.fromSeq}` : ""}${c.topic ? ` — ${c.topic}` : ""}`).join("\n");
       }
-      return `Channel ${args.op} ok: ${JSON.stringify(res)}`;
+      return `Channel ${args.op} ok: #${res.channel || res.name || args.channel}${res.channels ? ` [${res.channels.join(",")}]` : ""}`;
     }
     case "kill": {
       const res = await runtime.killWorkers(args.swarmId, "coordinator", {
@@ -523,15 +736,18 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
     }
     case "merge_check": {
       const report = await runtime.runMergeCheckAsync(args.swarmId, args);
-      return { text: JSON.stringify(report, null, 2), structuredContent: report };
+      const text = formatMergeCheckText(report);
+      return withMetricMeta(text, report, utf8ByteLength(JSON.stringify(report, null, 2)));
     }
     case "integrate": {
       const report = await runtime.runIntegrateAsync(args.swarmId, args);
-      return { text: JSON.stringify(report, null, 2), structuredContent: report };
+      const text = formatIntegrateText(report);
+      return withMetricMeta(text, report, utf8ByteLength(JSON.stringify(report, null, 2)));
     }
     case "prune_worktrees": {
       const report = await runtime.pruneWorktrees(args.swarmId ?? null, { force: Boolean(args.force), contextId: args.contextId ?? null });
-      return { text: JSON.stringify(report, null, 2), structuredContent: report };
+      const text = formatPruneWorktreesText(report);
+      return withMetricMeta(text, report, utf8ByteLength(JSON.stringify(report, null, 2)));
     }
     case "link_native": {
       const res = runtime.linkNativeSwarm(args.swarmId, {
@@ -556,11 +772,19 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
       };
     }
     case "native_status": {
-      const res = runtime.getNativeSwarmStatus(args.swarmId, { maxPosts: args.limit ?? 100, contextId: args.contextId ?? null });
+      const res = runtime.getNativeSwarmStatus(args.swarmId, {
+        maxPosts: args.limit ?? 100,
+        compact: args.compact,
+        includePosts: args.includePosts,
+        maxPostChars: args.maxPostChars,
+        maxTotalBytes: args.maxTotalBytes,
+        contextId: args.contextId ?? null,
+      });
       const summary = res.linked
         ? `Linked to ${res.link.conversationId || res.link.nativeSwarmDir} (title="${res.nativeSnapshot?.title || "—"}", head=#${res.nativeSnapshot?.head || 0}, cursor=#${res.link.inboundCursorSeq}, pendingOutbox=${res.pendingOutboxCount})`
         : `Not linked to a native Antigravity swarm (pendingOutbox=${res.pendingOutboxCount}).`;
-      return { text: `Native federation status (${res.swarmId}): ${summary}`, structuredContent: res };
+      const text = `Native federation status (${res.swarmId}): ${summary}`;
+      return withMetricMeta(text, res, res.postsMeta?.rawBytes ?? utf8ByteLength(text), res.postsMeta?.renderedBytes ?? utf8ByteLength(text));
     }
     case "sync_native": {
       const res = runtime.syncNativeSwarm(args.swarmId, {
@@ -568,26 +792,38 @@ async function handleSwarmTool(runtime, args, toolName = "swarm") {
         mirrorAll: args.mirrorAll,
         channel: args.channel,
         useCoordinatorAgent: Boolean(args.useCoordinatorAgent),
+        compact: Boolean(args.compact),
+        maxMirrorChars: args.maxMirrorChars,
+        maxPostChars: args.maxPostChars,
+        maxTotalBytes: args.maxTotalBytes,
         contextId: args.contextId ?? null,
       });
-      return {
-        text: res.linked
-          ? `Synced native swarm into ${res.swarmId}: mirrored=${res.syncedCount}, skipped=${res.skippedCount}, cursor=#${res.inboundCursorSeq}${res.hasMore ? " (more available)" : ""}.`
-          : `Swarm ${res.swarmId} is not linked to a native Antigravity swarm.`,
-        structuredContent: res,
-      };
+      const text = res.linked
+        ? `Synced native swarm into ${res.swarmId}: mirrored=${res.syncedCount}, skipped=${res.skippedCount}, cursor=#${res.inboundCursorSeq}${res.hasMore ? " (more available)" : ""}.`
+        : `Swarm ${res.swarmId} is not linked to a native Antigravity swarm.`;
+      return withMetricMeta(text, res, res.rawBytes ?? utf8ByteLength(text), res.renderedBytes ?? utf8ByteLength(text));
     }
     case "pull_native_outbox": {
+      const parsedIds = Array.isArray(args.ids)
+        ? args.ids.map(Number)
+        : typeof args.ids === "string"
+          ? parseStringList(args.ids, false).map(Number)
+          : undefined;
       const res = runtime.pullNativeOutbox(args.swarmId, {
         afterId: args.afterId ?? 0,
         includeAcked: Boolean(args.includeAcked),
         limit: args.limit ?? 50,
+        compact: args.compact,
+        full: Boolean(args.full),
+        ids: parsedIds,
+        maxPostChars: args.maxPostChars,
+        maxTotalBytes: args.maxTotalBytes,
         contextId: args.contextId ?? null,
       });
-      return {
-        text: `Native outbox (${res.swarmId}): ${res.entries.length} entry(s) returned (${res.totalPending} pending total, headId=${res.headId}).`,
-        structuredContent: res,
-      };
+      const nextNote = res.hasMore && res.nextAfterId !== undefined ? `, nextAfterId=${res.nextAfterId}` : "";
+      const refetchNote = Array.isArray(res.refetchIds) && res.refetchIds.length ? `, refetchIds=[${res.refetchIds.join(",")}]` : "";
+      const text = `Native outbox (${res.swarmId}): ${res.entries.length} entry(s) returned (${res.totalPending} pending total, headId=${res.headId}${nextNote}${refetchNote}).`;
+      return withMetricMeta(text, res, res.rawBytes ?? utf8ByteLength(text), res.renderedBytes ?? utf8ByteLength(text));
     }
     case "ack_native_outbox": {
       const parsedIds = Array.isArray(args.ids)
@@ -658,16 +894,7 @@ function parseStringList(val, splitNewlines = false) {
 const rulesOptionsFor = (runtime) => (runtime?.rulesFile ? { rulesFile: runtime.rulesFile } : {});
 
 function formatCustomRulesResult(action, res) {
-  if (action === "get") {
-    const status = res.exists ? "active" : "not configured";
-    const lines = [
-      `Custom rules: ${res.path} (${status}, ${res.bytes}/${res.maxBytes} bytes${res.items.length ? `, ${res.items.length} rule(s)` : ""})`,
-      ...res.items.map((it) => `  ${it.index}. [${it.section}] ${it.text}`),
-    ];
-    if (res.workerRules) lines.push(`Worker rules: ${res.workerRules.split("\n").length} line(s), ${Buffer.byteLength(res.workerRules, "utf8")}/${MAX_WORKER_RULES_BYTES} bytes`);
-    if (!res.items.length && res.body) lines.push("--- body ---", res.body);
-    return lines.join("\n");
-  }
+  if (action === "get") return formatRulesSummary(res);
   if (action === "add") {
     return res.duplicate
       ? `Duplicate rule ignored (already present in ${res.path}).`
@@ -682,7 +909,7 @@ function formatCustomRulesResult(action, res) {
     return `Removed rule "${res.removed}" (${res.items.length} remaining; ${res.exists ? `${res.bytes}/${res.maxBytes} bytes` : "file deleted"}).`;
   }
   if (action === "reset") return `Custom rules reset (${res.path} removed).`;
-  return JSON.stringify(res);
+  return formatRulesSummary(res);
 }
 
 export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait = false } = {}) {
@@ -723,17 +950,34 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
     }
     case "codex_read_board":
     case "read_board": {
-      const res = runtime.readBoard(args.swarmId, { ...args, viewer: "coordinator" });
+      validateBoardLimits(args);
+      const res = runtime.readBoard(args.swarmId, { ...args, viewer: "coordinator", updateCursor: false });
       if (args.status) {
-        return [`Swarm "${res.title}" (${res.swarmId}) | head=#${res.head} | live=${res.members.length} killed=${res.killedCount}${res.doneAt ? " [DONE]" : ""}`, ...res.members.map(formatCursorRow)].join("\n");
+        const isCompact = Boolean(args.compact);
+        const body = res.members.map((m) => formatCursorRow(m, { compact: isCompact })).join("\n");
+        if (args.maxTotalBytes != null && utf8ByteLength(JSON.stringify(body)) > args.maxTotalBytes) {
+          throw new RangeError("maxTotalBytes is too small for the status table. Use compact or increase maxTotalBytes.");
+        }
+        return `Swarm "${res.title}" (${res.swarmId}) | head=#${res.head} | live=${res.members.length} killed=${res.killedCount}${res.doneAt ? " [DONE]" : ""}\n${body}`;
       }
-      return [`Board (${res.swarmId}) | head=#${res.head} | showing ${res.messages.length} post(s)${res.hasMore ? " (more available)" : ""}:`, ...(res.messages.length ? formatPosts(res.messages) : ["(no matching posts)"])].join("\n");
+      const direction = args.since != null && !Array.isArray(args.seqs) ? "forward" : "backward";
+      const rendered = renderBoardMessagesText(res, args, { direction, emptyText: "(no matching posts)" });
+      const prefix = `Board (${res.swarmId}) | head=#${res.head} | showing `;
+      const suffix = ` post(s)${res.hasMore ? " (more available)" : ""}`;
+      const rawHeader = `${prefix}${res.messages.length}${suffix}:`;
+      const header = rendered.note ? `${prefix}${rendered.count}/${res.messages.length}${suffix}${rendered.note}:` : rawHeader;
+      return finishBoardReply(runtime, args, res, rendered, header, rawHeader);
     }
     case "codex_swarm_wait":
     case "swarm_wait": {
-      const res = await runtime.waitForBoard(args.swarmId, { ...args, maxTimeoutSec: allowLongWait ? 3600 : 145 });
+      validateBoardLimits(args);
+      const res = await runtime.waitForBoard(args.swarmId, {
+        ...args, updateCursor: false, maxTimeoutSec: allowLongWait ? 3600 : 145,
+      });
       const working = res.status.members.filter((m) => m.role !== "coordinator" && m.state === "working").map((m) => m.name);
-      return [`codex_swarm_wait ${res.timedOut ? "TIMED OUT" : `WOKE (${res.messages.length} new)`} | swarm=${res.swarmId} head=#${res.head} | working=[${working.join(",")}]`, ...(res.messages.length ? formatPosts(res.messages) : ["(no new matching posts)"])].join("\n");
+      const rendered = renderBoardMessagesText(res, args, { direction: "forward", emptyText: "(no new matching posts)" });
+      const rawHeader = `codex_swarm_wait ${res.timedOut ? "TIMED OUT" : `WOKE (${res.messages.length} new)`} | swarm=${res.swarmId} head=#${res.head} | working=[${working.join(",")}]`;
+      return finishBoardReply(runtime, args, res, rendered, rawHeader + rendered.note, rawHeader);
     }
     case "codex_rules": {
       const rulesOpts = rulesOptionsFor(runtime);
@@ -745,7 +989,8 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       else if (action === "remove") res = removeCustomRule({ index: args.index, match: args.match }, rulesOpts);
       else if (action === "reset") res = resetCustomRules(rulesOpts);
       else throw new Error(`Unsupported codex_rules action "${action}".`);
-      return { text: formatCustomRulesResult(action, res), structuredContent: res };
+      const text = formatCustomRulesResult(action, res);
+      return withMetricMeta(text, res, utf8ByteLength(JSON.stringify(res)));
     }
     case "codex_telemetry":
     case "swarm_telemetry": {
@@ -771,7 +1016,9 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       const lines = [formatSlotHeader(state)];
       if (cur) {
         const live = cur.members.filter((m) => !m.killed && m.role !== "coordinator");
-        lines.push(`Active: "${cur.meta.title}" (${cur.meta.swarmId}) | head=#${cur.board.at(-1)?.seq || 0} | live=${live.length}`, ...live.map(formatCursorRow));
+        const working = live.filter((m) => m.state === "working").length;
+        const nativeNote = cur.nativeSwarm?.linked ? ` | native=${cur.nativeSwarm.conversationId || "linked"}(outbox=${cur.nativeSwarm.pendingOutbox})` : "";
+        lines.push(`Active: "${cur.meta.title}" (${cur.meta.swarmId}) | head=#${cur.board.at(-1)?.seq || 0} | live=${live.length} (working=${working})${nativeNote}`);
       } else if (state.selectionError === "SWARM_NOT_FOUND") {
         lines.push(`Swarm ${state.requestedSwarmId} not found.`);
       } else if (state.selectionSource === "context_unbound") {
@@ -779,7 +1026,8 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       } else {
         lines.push("No active Codex swarms yet.");
       }
-      return { text: lines.join("\n"), structuredContent: state };
+      const text = lines.join("\n");
+      return withMetricMeta(text, state, utf8ByteLength(JSON.stringify(state)));
     }
     case "app_get_state": {
       const state = buildDashboardState(runtime, args);
@@ -862,11 +1110,15 @@ async function executeToolTracked(runtime, name, rawArgs = {}, opts = {}) {
     if (!skipTelemetryTool && !isFastPoll) {
       const text = typeof raw === "string" ? raw : (raw?.text || "");
       const sc = raw && typeof raw === "object" ? raw.structuredContent : undefined;
+      const opMetrics = raw && typeof raw === "object" ? raw._opMetrics : null;
       const resultPayload = sc !== undefined
         ? { content: [{ type: "text", text }], isError: false, structuredContent: sc }
         : { content: [{ type: "text", text }], isError: false };
       let wireBytes = null;
       try { wireBytes = Buffer.byteLength(JSON.stringify(resultPayload), "utf8"); } catch {}
+      const textBytes = Buffer.byteLength(text, "utf8");
+      const renderedBytes = opMetrics?.renderedBytes ?? textBytes;
+      const rawBytes = opMetrics?.rawBytes ?? (sc !== undefined ? (wireBytes ?? textBytes) : textBytes);
       recordOpTelemetry(runtime.dataDir, {
         tool: name,
         durationMs,
@@ -881,8 +1133,10 @@ async function executeToolTracked(runtime, name, rawArgs = {}, opts = {}) {
           mergeCheckStatus: sc.status,
           overlapCount: Array.isArray(sc.overlaps) ? sc.overlaps.length : undefined,
         } : {},
-        responseBytes: Buffer.byteLength(text, "utf8"),
+        responseBytes: textBytes,
         wireBytes,
+        renderedBytes,
+        rawBytes,
       });
     }
     return raw;
@@ -901,6 +1155,8 @@ async function executeToolTracked(runtime, name, rawArgs = {}, opts = {}) {
         args: rawArgs,
         responseBytes: 0,
         wireBytes,
+        renderedBytes: 0,
+        rawBytes: 0,
       });
     }
     throw err;
@@ -1035,7 +1291,13 @@ async function runCli(dataDir, argv) {
     else if (cmd === "backfill_telemetry") { toolName = "codex_telemetry"; toolArgs = { action: "backfill", ...parsed }; }
     else if (cmd === "rules") { toolName = "codex_rules"; toolArgs = { action: "get", ...parsed }; }
     const out = await executeToolTracked(runtime, toolName, toolArgs, { allowLongWait: true });
-    console.log(typeof out === "string" ? out : out.text);
+    const isJsonCliOp = (toolName === "codex_swarm_ops" || toolName === "swarm")
+      && ["merge_check", "integrate", "prune_worktrees"].includes(toolArgs?.action);
+    if (isJsonCliOp && out && typeof out === "object" && out.structuredContent !== undefined) {
+      console.log(JSON.stringify(out.structuredContent, null, 2));
+    } else {
+      console.log(typeof out === "string" ? out : out.text);
+    }
   } finally {
     await runtime.close();
   }

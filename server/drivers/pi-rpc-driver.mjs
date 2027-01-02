@@ -30,7 +30,7 @@ function normalizePiUsage(u) {
   if (!u || typeof u !== "object") return null;
   const rawInput = Number(u.input || u.inputTokens || 0);
   const cacheRead = Number(u.cacheRead || u.cachedInputTokens || 0);
-  const cacheWrite = Number(u.cacheWrite || 0);
+  const cacheWrite = Number(u.cacheWrite || u.cacheCreationTokens || u.cache_creation_input_tokens || 0);
   const inputTokens = rawInput + cacheRead + cacheWrite;
   const outputTokens = Number(u.output || u.outputTokens || 0);
   const totalTokens = Number(u.totalTokens || (inputTokens + outputTokens));
@@ -38,6 +38,7 @@ function normalizePiUsage(u) {
   return {
     inputTokens,
     cachedInputTokens: cacheRead,
+    cacheCreationTokens: cacheWrite,
     outputTokens,
     reasoningOutputTokens: Number(u.reasoningOutputTokens || 0),
     totalTokens,
@@ -103,6 +104,15 @@ function samePath(a, b) {
   const na = path.resolve(String(a));
   const nb = path.resolve(String(b));
   return process.platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+function hashEnvEntries(extraEnv) {
+  if (!extraEnv || typeof extraEnv !== "object") return "";
+  const entries = Object.entries(extraEnv)
+    .filter(([k]) => typeof k === "string" && k)
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (!entries.length) return "";
+  return crypto.createHash("sha256").update(JSON.stringify(entries)).digest("hex");
 }
 
 function findSessionFileById(dir, id) {
@@ -383,6 +393,7 @@ export class PiRpcDriver {
   constructor(harness, opts = {}) {
     if (harness !== "pi" && harness !== "omp") throw new Error(`Unsupported PiRpcDriver harness "${harness}".`);
     this.harness = harness;
+    this.supportsSteer = true;
     this._binOpts = {
       explicit: harness === "omp" ? opts.ompBin : opts.piBin,
       envVar: harness === "omp" ? "OMP_BIN" : "PI_BIN",
@@ -619,10 +630,36 @@ export class PiRpcDriver {
     bridgeToken,
     extraEnv,
   }) {
-    if (pure || modelReset) this.resetWorkerProcess(workerKey);
+    const desiredModel = qualifyModel(model, modelProvider) || null;
+    const desiredThinking = normalizeEffortForHarness(this.harness, effort) || null;
+    const desiredEnvSig = hashEnvEntries(extraEnv);
     const existing = this.procs.get(workerKey);
-    if (existing && existing.usable) return { proc: existing, fresh: false, forkParentRef: null };
-    if (existing) this.procs.delete(workerKey);
+    if (pure) {
+      this.resetWorkerProcess(workerKey);
+    } else if (modelReset && existing && existing.usable) {
+      const cfg = existing.launchConfig;
+      const sameCwd = !cwd || !cfg?.cwd || samePath(cfg.cwd, cwd);
+      const sameSandbox = (cfg?.sandbox || null) === (sandbox || null);
+      const sameThinking = (cfg?.thinking || null) === desiredThinking;
+      const sameEnv = (cfg?.envSig || "") === desiredEnvSig;
+      const sameSession = (!threadId && !cfg?.threadId)
+        || (Boolean(threadId) && Boolean(cfg?.threadId) && (samePath(cfg.threadId, threadId) || cfg.threadId === threadId));
+      const modelMatches = desiredModel === null
+        ? cfg?.model === null
+        : Boolean(
+            (cfg?.model && cfg.model.toLowerCase() === desiredModel.toLowerCase())
+            || (cfg?.resolvedModel && cfg.resolvedModel.toLowerCase() === desiredModel.toLowerCase())
+          );
+      // Avoid cold-restarting a warm Pi/OMP RPC process on an equivalent no-op model/effort swap.
+      if (!(sameCwd && sameSandbox && sameThinking && sameEnv && sameSession && modelMatches)) {
+        this.resetWorkerProcess(workerKey);
+      }
+    } else if (modelReset) {
+      this.resetWorkerProcess(workerKey);
+    }
+    const reusable = this.procs.get(workerKey);
+    if (reusable && reusable.usable) return { proc: reusable, fresh: false, forkParentRef: null };
+    if (reusable) this.procs.delete(workerKey);
 
     const plan = this._ensurePlan();
     if (!plan.available) throw new Error(`${this.harness} CLI is not available: ${plan.reason || "binary not found"}`);
@@ -692,6 +729,15 @@ export class PiRpcDriver {
       throw err;
     }
     if (proc.spawnError) throw new Error(`Failed to spawn ${this.harness} (${plan.path}): ${proc.spawnError.message}`);
+    proc.launchConfig = {
+      model: desiredModel,
+      resolvedModel: desiredModel,
+      thinking: desiredThinking,
+      sandbox: sandbox || null,
+      cwd: cwd ? path.resolve(cwd) : null,
+      threadId: resumeSession || null,
+      envSig: desiredEnvSig,
+    };
     proc.onClosed = () => {
       if (this.procs.get(workerKey) === proc) this.procs.delete(workerKey);
     };
@@ -838,10 +884,15 @@ export class PiRpcDriver {
             finalSessionRef = ref;
             emit({ type: "threadStarted", threadId: finalSessionRef });
           }
+          if (proc.launchConfig && finalSessionRef) proc.launchConfig.threadId = finalSessionRef;
           const mObj = st.data.model;
           if (mObj?.id) {
             resolvedModel = mObj.provider ? `${mObj.provider}/${mObj.id}` : mObj.id;
+            if (proc.launchConfig) proc.launchConfig.resolvedModel = resolvedModel;
             emit({ type: "resolvedModel", model: resolvedModel });
+          }
+          if (proc.launchConfig && typeof st.data.thinkingLevel === "string" && st.data.thinkingLevel.trim()) {
+            proc.launchConfig.thinking = normalizeEffortForHarness(this.harness, st.data.thinkingLevel);
           }
         }
       } catch (err) {
@@ -865,6 +916,7 @@ export class PiRpcDriver {
           usage = {
             inputTokens: usage.inputTokens + delta.inputTokens,
             cachedInputTokens: usage.cachedInputTokens + delta.cachedInputTokens,
+            cacheCreationTokens: (usage.cacheCreationTokens || 0) + (delta.cacheCreationTokens || 0),
             outputTokens: usage.outputTokens + delta.outputTokens,
             reasoningOutputTokens: usage.reasoningOutputTokens + delta.reasoningOutputTokens,
             totalTokens: usage.totalTokens + delta.totalTokens,
@@ -872,6 +924,7 @@ export class PiRpcDriver {
         }
         emit({ type: "usage", usage });
       };
+      let toolSeq = 0;
 
       // Settle this turn exactly once (active.finish is idempotent).
       const settle = (override = null) => {
@@ -975,27 +1028,33 @@ export class PiRpcDriver {
           noteActivity();
           const toolName = String(msg.toolName || msg.name || "");
           const args = msg.args || msg.arguments || {};
-          activeTools.set(msg.toolCallId || toolName, { toolName, args });
+          const rawId = msg.toolCallId ?? msg.callId ?? msg.id ?? null;
+          const itemId = rawId !== null && rawId !== "" ? String(rawId) : `${this.harness}-tool-${++toolSeq}`;
+          const key = rawId !== null && rawId !== "" ? String(rawId) : toolName;
+          activeTools.set(key, { id: itemId, toolName, args });
           if (toolName === "bash") {
-            emit({ type: "item", phase: "started", item: { type: "commandExecution", command: String(args.command || "") } });
+            emit({ type: "item", phase: "started", item: { id: itemId, itemId, toolCallId: itemId, type: "commandExecution", command: String(args.command || "") } });
           } else if (/^(edit|write|ast_edit)$/i.test(toolName)) {
             const fp = args.path || args.file || "";
             emit({
               type: "item",
               phase: "started",
-              item: { type: "fileChange", status: "in_progress", changes: fp ? [{ path: fp, kind: toolName.toLowerCase(), diff: "" }] : [] },
+              item: { id: itemId, itemId, toolCallId: itemId, type: "fileChange", status: "in_progress", changes: fp ? [{ path: fp, kind: toolName.toLowerCase(), diff: "" }] : [] },
             });
           } else {
-            emit({ type: "item", phase: "started", item: { type: "dynamicToolCall", tool: toolName, arguments: args } });
+            emit({ type: "item", phase: "started", item: { id: itemId, itemId, toolCallId: itemId, type: "dynamicToolCall", tool: toolName, arguments: args } });
           }
           return;
         }
 
         if (msg.type === "tool_execution_end") {
           noteActivity();
-          const key = msg.toolCallId || String(msg.toolName || msg.name || "");
-          const call = activeTools.get(key) || { toolName: String(msg.toolName || msg.name || ""), args: {} };
+          const rawId = msg.toolCallId ?? msg.callId ?? msg.id ?? null;
+          const key = rawId !== null && rawId !== "" ? String(rawId) : String(msg.toolName || msg.name || "");
+          const call = activeTools.get(key) || { id: rawId !== null && rawId !== "" ? String(rawId) : null, toolName: String(msg.toolName || msg.name || ""), args: {} };
           activeTools.delete(key);
+          const itemId = call.id || (rawId !== null && rawId !== "" ? String(rawId) : null);
+          const idFields = itemId ? { id: itemId, itemId, toolCallId: itemId } : {};
           const toolName = call.toolName;
           const isErr = Boolean(msg.isError);
           const outText = typeof msg.result === "string"
@@ -1008,6 +1067,7 @@ export class PiRpcDriver {
               type: "item",
               phase: "completed",
               item: {
+                ...idFields,
                 type: "commandExecution",
                 command: String(call.args?.command || ""),
                 status: isErr ? "failed" : "completed",
@@ -1021,6 +1081,7 @@ export class PiRpcDriver {
               type: "item",
               phase: "completed",
               item: {
+                ...idFields,
                 type: "fileChange",
                 status: isErr ? "failed" : "completed",
                 changes: fp ? [{ path: fp, kind: toolName.toLowerCase(), diff: outText.slice(0, 2000) }] : [],
@@ -1031,6 +1092,7 @@ export class PiRpcDriver {
               type: "item",
               phase: "completed",
               item: {
+                ...idFields,
                 type: "dynamicToolCall",
                 tool: toolName,
                 arguments: call.args,
@@ -1044,6 +1106,7 @@ export class PiRpcDriver {
               type: "item",
               phase: "completed",
               item: {
+                ...idFields,
                 type: "dynamicToolCall",
                 tool: toolName,
                 arguments: call.args,

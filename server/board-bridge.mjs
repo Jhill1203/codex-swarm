@@ -104,7 +104,14 @@ export class BoardBridge {
     };
     const send = (obj) => {
       try {
-        if (!conn.destroyed) conn.end(JSON.stringify(obj) + "\n");
+        if (!conn.destroyed) {
+          // Keep wire envelope minimal & deterministic ({ success, text } only; never leak internal metadata).
+          const wire = {
+            success: obj?.success !== false,
+            text: typeof obj === "string" ? obj : String(obj?.text ?? JSON.stringify(obj ?? {})),
+          };
+          conn.end(JSON.stringify(wire) + "\n");
+        }
       } catch {}
     };
     conn.setEncoding("utf8");
