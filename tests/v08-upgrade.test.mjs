@@ -573,6 +573,9 @@ test("6. (procGeneration, threadId, turnId) correlation, appServer exit isolatio
   fs.mkdirSync(workDir);
 
   const rt = makeRuntime(t, dataDir, binDir);
+  // An automatic retry can restart the mock before w-crash is killed.
+  // Keep its thread available to resume and delete across that restart.
+  await rt.appServer.ensureEnv({ MOCK_STATE_FILE: path.join(dir, "mock-state.json") });
   const meta = rt.setTitle({ title: "Correlation & Watchdog", cwd: workDir, contextId: "ctx-corr" });
   const swarmId = meta.swarmId;
 

@@ -270,10 +270,15 @@ test("4. live steering, interrupt, same-harness fork (cross-harness rejected), a
       harness: "pi",
       brief: "[[SLOW:8000]] [[REPLY:should-not-finish]]",
     });
-    await waitFor(() => rt.board.sessions.get(swarmId).members.p1.state === "working" && rt.drivers.pi.activeTurns.has(`${swarmId}:p1`), 25_000);
+    // Pi registers activeTurns before spawning the child. Its first delta
+    // confirms the slow prompt is running before we send the interrupt.
+    await waitFor(() => rt.board.sessions.get(swarmId).members.p1.state === "working"
+      && rt.drivers.pi.activeTurns.has(`${swarmId}:p1`)
+      && rt.getLiveText(swarmId, "p1").includes("thinking..."), 25_000);
     const intRes = await rt.interruptWorker(swarmId, "coordinator", { name: "p1" });
     assert.deepEqual(intRes.interrupted, ["p1"]);
     await waitFor(() => rt.board.sessions.get(swarmId).members.p1.state === "waiting", 25_000);
+    assert.ok(!rt.board.sessions.get(swarmId).posts.some((p) => p.agent === "p1" && p.text.includes("should-not-finish")));
   } finally {
     delete process.env.MOCK_CLAUDE_LOG;
     delete process.env.MOCK_PI_RPC_LOG;

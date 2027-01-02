@@ -44,7 +44,15 @@ const sandboxObj = (m) => m === "danger-full-access" ? { type: "dangerFullAccess
 const makeTurn = (id, status, extra = {}) => ({ id, items: [], itemsView: "notLoaded", status, error: null, startedAt: null, completedAt: null, durationMs: null, ...extra });
 const makeModel = (id, isDefault) => ({ id, model: id, displayName: id, isDefault, hidden: false, defaultReasoningEffort: "low", supportedReasoningEfforts: EFFORTS });
 const joinInput = (input) => (input || []).map((x) => x.text || "").join("\n");
-const threadReply = (t, extra = {}) => ({ thread: { id: t.id }, model: t.model, sandbox: sandboxObj(t.sandbox), ...extra });
+const threadReply = (operation, t, extra = {}) => {
+  const modelProvider = t.modelProvider || "mock";
+  // Fault injection is limited to the nested reply field. Keep the actual
+  // thread and the top-level ownership report intact for the other RPCs.
+  const override = process.env[`MOCK_THREAD_${operation.toUpperCase()}_NESTED_PROVIDER`];
+  const thread = { id: t.id, modelProvider: override || modelProvider };
+  if (override === "missing") delete thread.modelProvider;
+  return { thread, modelProvider, model: t.model, sandbox: sandboxObj(t.sandbox), ...extra };
+};
 const buildError = (code) => /^\d{3}$/.test(code)
   ? { message: `unexpected status ${code}`, codexErrorInfo: { httpConnectionFailed: { httpStatusCode: Number(code) } }, additionalDetails: null, misalignment: null }
   : { message: `mock error: ${code}`, codexErrorInfo: code, additionalDetails: null, misalignment: null };
@@ -173,7 +181,7 @@ const HANDLERS = {
     logRpc("thread/start", p);
     if (p.dynamicTools && !experimentalApi) return fail(id, -32600, "dynamicTools requires experimentalApi");
     const t = createThread({ cwd: p.cwd || process.cwd(), sandbox: p.sandbox || "read-only", model: p.model || DEFAULT_MODEL, modelProvider: p.modelProvider || "mock", config: p.config || null, dynamicTools: p.dynamicTools || [] });
-    ok(id, threadReply(t, { modelProvider: t.modelProvider, approvalPolicy: p.approvalPolicy || "never", approvalsReviewer: "user", cwd: t.cwd, reasoningEffort: "low" }));
+    ok(id, threadReply("start", t, { approvalPolicy: p.approvalPolicy || "never", approvalsReviewer: "user", cwd: t.cwd, reasoningEffort: "low" }));
   },
   "thread/fork": (id, p) => {
     logRpc("thread/fork", p);
@@ -182,7 +190,7 @@ const HANDLERS = {
     const child = createThread({ cwd: p.cwd || parent.cwd, sandbox: p.sandbox || parent.sandbox, model: p.model || parent.model, modelProvider: p.modelProvider || parent.modelProvider || "mock", config: p.config || parent.config || null, dynamicTools: [...parent.dynamicTools], history: [...parent.history], forkParent: parent.id });
     parent.children.add(child.id);
     saveState();
-    ok(id, threadReply(child, { modelProvider: child.modelProvider }));
+    ok(id, threadReply("fork", child));
   },
   "thread/resume": (id, p) => {
     logRpc("thread/resume", p);
@@ -190,7 +198,7 @@ const HANDLERS = {
     if (!t) return;
     Object.assign(t, { ...(p.model && { model: p.model }), ...(p.modelProvider && { modelProvider: p.modelProvider }), ...(p.config && { config: p.config }), ...(p.cwd && { cwd: p.cwd }), ...(p.sandbox && { sandbox: p.sandbox }) });
     saveState();
-    ok(id, threadReply(t, { modelProvider: t.modelProvider || "mock" }));
+    ok(id, threadReply("resume", t));
   },
   "thread/delete": (id, p) => {
     const t = getThread(id, p.threadId);

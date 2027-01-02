@@ -262,7 +262,16 @@ test("5. automatic write isolation (Git auto-worktree + merge_check + integrate 
     assert.equal(m.autoWorktree, true);
     assert.ok(fs.existsSync(m.workspace.worktreeRoot));
   }
-  await new Promise((r) => setTimeout(r, 250));
+  // Windows process startup can outlast a fixed delay, especially during a parallel suite.
+  const authors = rt.board.resolveSwarm(meta.swarmId).members;
+  const authorsIdle = () => added.members.every(({ name }) => {
+    const m = authors[name];
+    const ws = rt.workers.get(`${meta.swarmId}:${name}`);
+    return m.turns >= 1 && m.state === "waiting" && !m.retrying && ws && !ws.loop && !ws.active && !ws.wakeups.size;
+  });
+  const deadline = Date.now() + 25_000;
+  while (!authorsIdle() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(authorsIdle(), "both authors must complete their turns before merge_check");
 
   // Simulate disjoint edits (tracked + untracked) in each worktree and integrate.
   fs.writeFileSync(path.join(added.members[0].workspace.worktreeRoot, "a.txt"), "from A\n");
